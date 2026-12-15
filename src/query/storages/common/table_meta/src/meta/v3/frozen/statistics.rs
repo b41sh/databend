@@ -59,6 +59,7 @@ impl From<Statistics> for crate::meta::Statistics {
             partition_stats: None,
             virtual_block_count: None,
             virtual_segment_schema: None,
+            virtual_layouts_v2: None,
             additional_stats_meta: None,
         }
     }

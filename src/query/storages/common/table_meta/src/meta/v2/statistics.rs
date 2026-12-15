@@ -38,6 +38,7 @@ use serde::de::Error;
 
 use crate::meta::Location;
 use crate::meta::RawBlockHLL;
+use crate::meta::VirtualSegmentLayoutsV2;
 use crate::meta::supported_stat_type;
 use crate::meta::v0;
 
@@ -403,6 +404,12 @@ pub struct Statistics {
     #[serde(default)]
     pub virtual_segment_schema: Option<VirtualSegmentSchema>,
 
+    /// Segment-local layouts of shredded Variant virtual columns, referenced by
+    /// `BlockMeta::virtual_block_meta_v2`. Must be cleared when segment
+    /// statistics are merged into a snapshot summary.
+    #[serde(default)]
+    pub virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+
     pub additional_stats_meta: Option<AdditionalStatsMeta>,
 }
 
@@ -643,6 +650,7 @@ impl Statistics {
             partition_stats: None,
             virtual_block_count: None,
             virtual_segment_schema: None,
+            virtual_layouts_v2: None,
             additional_stats_meta: None,
         }
     }
@@ -663,7 +671,7 @@ impl Statistics {
 /// to serialize a `Scalar` that is not supported by `IndexScalar`.
 /// Callers should ensure that all `Scalar` values used for serialization are within
 /// the supported subset of `IndexScalar`.
-fn serialize_index_scalar<S>(scalar: &Scalar, serializer: S) -> Result<S::Ok, S::Error>
+pub(crate) fn serialize_index_scalar<S>(scalar: &Scalar, serializer: S) -> Result<S::Ok, S::Error>
 where S: serde::Serializer {
     match IndexScalar::try_from(scalar.clone()) {
         Ok(index_scalar) => serde::Serialize::serialize(&index_scalar, serializer),
@@ -678,7 +686,7 @@ where S: serde::Serializer {
 ///
 /// This function first deserializes the value into `IndexScalar` and then converts it
 /// to `Scalar`.
-fn deserialize_index_scalar<'de, D>(deserializer: D) -> Result<Scalar, D::Error>
+pub(crate) fn deserialize_index_scalar<'de, D>(deserializer: D) -> Result<Scalar, D::Error>
 where D: serde::Deserializer<'de> {
     let index_scalar = <IndexScalar as serde::Deserialize>::deserialize(deserializer)?;
     Scalar::try_from(index_scalar)

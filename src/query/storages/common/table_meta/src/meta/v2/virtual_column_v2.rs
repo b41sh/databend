@@ -1,0 +1,435 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Metadata of virtual columns stored as shredded Parquet Variant sidecars.
+//!
+//! A segment owns a small table of layouts. Each layout describes the shredded
+//! shape of one or more source Variant columns and assigns every Parquet leaf of
+//! the sidecar a leaf ordinal. A block refers to one layout and records where
+//! each leaf ordinal is stored in its own sidecar. Paths are stored only in the
+//! layout, so blocks of a segment share them.
+
+use std::ops::Range;
+
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
+use databend_common_frozen_api::FrozenAPI;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::meta::Compression;
+use crate::meta::Location;
+use crate::meta::v2::statistics::deserialize_index_scalar;
+use crate::meta::v2::statistics::serialize_index_scalar;
+
+/// Version of the layout and block metadata defined in this module.
+pub const VIRTUAL_LAYOUT_V2_FORMAT_VERSION: u16 = 1;
+
+/// Segment-local table of shredded Variant layouts.
+///
+/// Usually holds one layout. Compaction may keep blocks written with different
+/// layouts in one segment; each block selects its layout by index.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualSegmentLayoutsV2 {
+    pub format_version: u16,
+    /// Version of the Databend Variant codec used for residual `value` leaves.
+    pub codec_version: u16,
+    pub layouts: Vec<VirtualLayoutV2>,
+}
+
+/// Shredded shape of all source Variant columns in one sidecar.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualLayoutV2 {
+    /// Hash of the canonical Parquet schema. Writers and readers compare it
+    /// with the sidecar schema rebuilt from this layout.
+    pub schema_fingerprint: [u8; 16],
+    /// Number of Parquet leaves in the sidecar. Leaf ordinals follow the
+    /// depth-first order of the Parquet schema.
+    pub leaf_count: u32,
+    /// Object field names, referenced by `VirtualPathStepV2::Field`.
+    pub names: Vec<String>,
+    /// Sorted by `source_column_id`, in the order of the sidecar root fields.
+    pub sources: Vec<VirtualSourceLayoutV2>,
+    /// Nodes of all sources in preorder. A node id is its index here, so a
+    /// parent always precedes its children.
+    pub nodes: Vec<VirtualLayoutNodeV2>,
+}
+
+/// Root of one source Variant column in a layout.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualSourceLayoutV2 {
+    pub source_column_id: ColumnId,
+    pub root_node: u32,
+    /// Leaf of the Variant field-name dictionary shared by residual values.
+    pub metadata_leaf: u32,
+}
+
+/// One node of a shredded Variant schema.
+///
+/// Every node has a `value` leaf holding values that do not match its shape,
+/// and object fields that are not shredded. Only scalar nodes have a
+/// `typed_value` leaf; the `typed_value` of objects and lists is a group.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualLayoutNodeV2 {
+    pub parent: Option<u32>,
+    pub step: VirtualPathStepV2,
+    pub shape: VirtualNodeShapeV2,
+    pub value_leaf: u32,
+    pub typed_value_leaf: Option<u32>,
+}
+
+/// How a node is reached from its parent. Array indexes of all rows are
+/// normalized to `ListElement`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub enum VirtualPathStepV2 {
+    Root,
+    /// Index into `VirtualLayoutV2::names`.
+    Field(u32),
+    ListElement,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub enum VirtualNodeShapeV2 {
+    Object,
+    List,
+    Scalar(VirtualTypedKindV2),
+}
+
+/// Jsonb values stored in the `typed_value` leaf of a scalar node.
+///
+/// Only values of exactly this kind, including its parameters, are shredded.
+/// Every other value, including Jsonb null, Decimal256, Interval and other
+/// timezone offsets, is kept in the `value` leaf by the Databend Variant codec,
+/// so a layout never changes the type of a stored value.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub enum VirtualTypedKindV2 {
+    /// Parquet BOOLEAN.
+    Boolean,
+    /// Parquet BYTE_ARRAY (STRING).
+    String,
+    /// Parquet BYTE_ARRAY. Stored verbatim, never interpreted by the codec.
+    Binary,
+    /// Parquet INT64. Negative Int64 and UInt64 up to `i64::MAX`; the sign of
+    /// the stored value selects the Jsonb number type when it is decoded.
+    Integer,
+    /// Parquet INT64. Every Int64, decoded as Int64.
+    Int64,
+    /// Parquet INT64. UInt64 up to `i64::MAX`, decoded as UInt64.
+    UInt64,
+    /// Parquet DOUBLE, bit-exact.
+    Float64,
+    /// Parquet DECIMAL(18, scale). Only Decimal64 values with this scale.
+    Decimal64 { scale: u8 },
+    /// Parquet DECIMAL(38, scale). Only Decimal128 values with this scale.
+    Decimal128 { scale: u8 },
+    /// Parquet DATE, days since epoch.
+    Date,
+    /// Parquet TIMESTAMP(MICROS, UTC).
+    Timestamp,
+    /// Parquet TIMESTAMP(MICROS, local).
+    TimestampNtz,
+    /// Parquet TIMESTAMP(MICROS, UTC) of TimestampTz values with this offset in
+    /// seconds; the offset is restored when the value is decoded.
+    TimestampTz { offset: i32 },
+}
+
+/// Block-level metadata of a shredded Variant sidecar.
+///
+/// Must be `None` in any block whose data is rewritten. While the source
+/// columns are kept in the block, a reader that ignores this field still
+/// returns correct results from the source columns.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualBlockMetaV2 {
+    /// Index into `VirtualSegmentLayoutsV2::layouts` of the owning segment.
+    pub layout_index: u16,
+    pub location: Location,
+    pub file_size: u64,
+    pub compression: Compression,
+    /// Must equal `BlockMeta::row_count`.
+    pub row_count: u64,
+    pub leaves: VirtualLeafMetasV2,
+    /// Source columns removed from the data block, so the sidecar is their only
+    /// copy. Always empty until removing source columns is supported, which
+    /// also requires a segment format that older binaries reject.
+    #[serde(default)]
+    pub authoritative_sources: Vec<ColumnId>,
+    // TODO(virtual-column-v2): add per-block residual path summaries to skip
+    // blocks for sparse paths that are not shredded.
+}
+
+/// Column chunk metadata of all leaves of a sidecar, indexed by leaf ordinal.
+///
+/// Stored column-wise to avoid repeating field names per leaf.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualLeafMetasV2 {
+    /// Start of leaf 0. When `offsets` is `None`, the column chunks are
+    /// contiguous and leaf `i` starts where leaf `i - 1` ends.
+    pub first_offset: u64,
+    /// Explicit start of every leaf, for sidecars whose chunks are not contiguous.
+    pub offsets: Option<Vec<u64>>,
+    pub lens: Vec<u64>,
+    /// Parquet values of each leaf. A leaf below a list counts list levels, so
+    /// it can differ from the block row count.
+    pub num_values: Vec<u64>,
+    pub null_counts: Vec<u64>,
+    /// Sorted by `leaf`. Only for `typed_value` leaves whose paired `value` leaf
+    /// is entirely NULL; otherwise residual values could match any predicate.
+    pub typed_stats: Vec<VirtualTypedLeafStatsV2>,
+}
+
+/// Min and max of a `typed_value` leaf. Below a list they are element-level.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualTypedLeafStatsV2 {
+    pub leaf: u32,
+    #[serde(
+        serialize_with = "serialize_index_scalar",
+        deserialize_with = "deserialize_index_scalar"
+    )]
+    pub min: Scalar,
+    #[serde(
+        serialize_with = "serialize_index_scalar",
+        deserialize_with = "deserialize_index_scalar"
+    )]
+    pub max: Scalar,
+}
+
+impl VirtualSegmentLayoutsV2 {
+    pub fn layout(&self, index: u16) -> Option<&VirtualLayoutV2> {
+        self.layouts.get(index as usize)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.format_version != VIRTUAL_LAYOUT_V2_FORMAT_VERSION {
+            return Err(ErrorCode::Unimplemented(format!(
+                "Unsupported virtual column layout format version {}",
+                self.format_version
+            )));
+        }
+        if self.layouts.len() > u16::MAX as usize + 1 {
+            return Err(invalid_layout("too many layouts in a segment"));
+        }
+        self.layouts.iter().try_for_each(VirtualLayoutV2::validate)
+    }
+}
+
+impl VirtualLayoutV2 {
+    pub fn node(&self, id: u32) -> Option<&VirtualLayoutNodeV2> {
+        self.nodes.get(id as usize)
+    }
+
+    pub fn source(&self, source_column_id: ColumnId) -> Option<&VirtualSourceLayoutV2> {
+        self.sources
+            .binary_search_by_key(&source_column_id, |source| source.source_column_id)
+            .ok()
+            .map(|index| &self.sources[index])
+    }
+
+    pub fn field_name(&self, step: &VirtualPathStepV2) -> Option<&str> {
+        match step {
+            VirtualPathStepV2::Field(name) => self.names.get(*name as usize).map(String::as_str),
+            VirtualPathStepV2::Root | VirtualPathStepV2::ListElement => None,
+        }
+    }
+
+    /// Checks the node tree and that every leaf ordinal is used exactly once.
+    /// The match with the physical Parquet schema is checked by fingerprint.
+    pub fn validate(&self) -> Result<()> {
+        let mut leaves = vec![false; self.leaf_count as usize];
+        let mut use_leaf = |leaf: u32| match leaves.get_mut(leaf as usize) {
+            Some(used) if !*used => {
+                *used = true;
+                Ok(())
+            }
+            Some(_) => Err(invalid_layout(format!("leaf {leaf} is used twice"))),
+            None => Err(invalid_layout(format!("leaf {leaf} is out of range"))),
+        };
+
+        if !self
+            .sources
+            .windows(2)
+            .all(|pair| pair[0].source_column_id < pair[1].source_column_id)
+        {
+            return Err(invalid_layout("sources are not sorted and unique"));
+        }
+        let mut roots = vec![false; self.nodes.len()];
+        for source in &self.sources {
+            use_leaf(source.metadata_leaf)?;
+            match roots.get_mut(source.root_node as usize) {
+                Some(root) if !*root => *root = true,
+                _ => return Err(invalid_layout("invalid or shared source root node")),
+            }
+        }
+
+        for (id, node) in self.nodes.iter().enumerate() {
+            let parent_shape = match node.parent {
+                Some(parent) if (parent as usize) < id => Some(&self.nodes[parent as usize].shape),
+                Some(_) => return Err(invalid_layout("parent does not precede node")),
+                None => None,
+            };
+            if roots[id] != node.parent.is_none() {
+                return Err(invalid_layout(format!(
+                    "node {id}: source roots must be exactly the nodes without a parent"
+                )));
+            }
+            let step_matches_parent = match (&node.step, parent_shape) {
+                (VirtualPathStepV2::Root, None) => true,
+                (VirtualPathStepV2::Field(name), Some(VirtualNodeShapeV2::Object)) => {
+                    (*name as usize) < self.names.len()
+                }
+                (VirtualPathStepV2::ListElement, Some(VirtualNodeShapeV2::List)) => true,
+                _ => false,
+            };
+            if !step_matches_parent {
+                return Err(invalid_layout(format!("invalid step of node {id}")));
+            }
+            use_leaf(node.value_leaf)?;
+            match (&node.shape, node.typed_value_leaf) {
+                (VirtualNodeShapeV2::Scalar(_), Some(leaf)) => use_leaf(leaf)?,
+                (VirtualNodeShapeV2::Object | VirtualNodeShapeV2::List, None) => (),
+                _ => return Err(invalid_layout(format!("invalid typed leaf of node {id}"))),
+            }
+        }
+
+        if leaves.iter().any(|used| !used) {
+            return Err(invalid_layout("some leaves are not assigned"));
+        }
+        // Object fields of one parent must be unique; readers look them up by name.
+        let mut fields = self
+            .nodes
+            .iter()
+            .filter_map(|node| match node.step {
+                VirtualPathStepV2::Field(name) => Some((node.parent, &self.names[name as usize])),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        if fields.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(invalid_layout("duplicate object field"));
+        }
+        Ok(())
+    }
+}
+
+impl VirtualBlockMetaV2 {
+    /// Checks this block against the layout table of its segment.
+    pub fn validate(&self, layouts: &VirtualSegmentLayoutsV2, block_row_count: u64) -> Result<()> {
+        let layout = layouts
+            .layout(self.layout_index)
+            .ok_or_else(|| invalid_block_meta("unknown layout index"))?;
+        if self.row_count != block_row_count {
+            return Err(invalid_block_meta("row count differs from the block"));
+        }
+        let leaves = &self.leaves;
+        let leaf_count = layout.leaf_count as usize;
+        if leaves.lens.len() != leaf_count
+            || leaves.num_values.len() != leaf_count
+            || leaves.null_counts.len() != leaf_count
+            || leaves.offsets.as_ref().is_some_and(|offsets| offsets.len() != leaf_count)
+        {
+            return Err(invalid_block_meta("leaf count differs from the layout"));
+        }
+        if leaves
+            .null_counts
+            .iter()
+            .zip(&leaves.num_values)
+            .any(|(nulls, values)| nulls > values)
+        {
+            return Err(invalid_block_meta("null count exceeds value count"));
+        }
+        if leaves.ranges()?.iter().any(|range| range.end > self.file_size) {
+            return Err(invalid_block_meta("leaf range exceeds the file size"));
+        }
+
+        if !leaves.typed_stats.windows(2).all(|pair| pair[0].leaf < pair[1].leaf) {
+            return Err(invalid_block_meta("typed stats are not sorted and unique"));
+        }
+        for stats in &leaves.typed_stats {
+            let node = layout
+                .nodes
+                .iter()
+                .find(|node| node.typed_value_leaf == Some(stats.leaf))
+                .ok_or_else(|| invalid_block_meta("stats of a leaf that is not typed"))?;
+            let value = node.value_leaf as usize;
+            if leaves.null_counts[value] != leaves.num_values[value] {
+                return Err(invalid_block_meta("typed stats with residual values"));
+            }
+        }
+
+        if !self
+            .authoritative_sources
+            .iter()
+            .all(|id| layout.source(*id).is_some())
+        {
+            return Err(invalid_block_meta("authoritative source is not in the layout"));
+        }
+        Ok(())
+    }
+}
+
+impl VirtualLeafMetasV2 {
+    pub fn len(&self) -> usize {
+        self.lens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lens.is_empty()
+    }
+
+    /// Byte ranges of all leaves in the sidecar, indexed by leaf ordinal.
+    pub fn ranges(&self) -> Result<Vec<Range<u64>>> {
+        let overflow = || invalid_block_meta("leaf range overflows");
+        match &self.offsets {
+            Some(offsets) => offsets
+                .iter()
+                .zip(&self.lens)
+                .map(|(offset, len)| Ok(*offset..offset.checked_add(*len).ok_or_else(overflow)?))
+                .collect(),
+            None => {
+                let mut start = self.first_offset;
+                self.lens
+                    .iter()
+                    .map(|len| {
+                        let end = start.checked_add(*len).ok_or_else(overflow)?;
+                        let range = start..end;
+                        start = end;
+                        Ok(range)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub fn typed_stats(&self, leaf: u32) -> Option<&VirtualTypedLeafStatsV2> {
+        self.typed_stats
+            .binary_search_by_key(&leaf, |stats| stats.leaf)
+            .ok()
+            .map(|index| &self.typed_stats[index])
+    }
+}
+
+fn invalid_layout(message: impl AsRef<str>) -> ErrorCode {
+    ErrorCode::StorageOther(format!(
+        "Invalid virtual column layout: {}",
+        message.as_ref()
+    ))
+}
+
+fn invalid_block_meta(message: impl AsRef<str>) -> ErrorCode {
+    ErrorCode::StorageOther(format!(
+        "Invalid virtual block meta: {}",
+        message.as_ref()
+    ))
+}

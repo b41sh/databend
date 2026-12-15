@@ -30,6 +30,8 @@ use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Statistics;
+use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
 
 pub fn vec<T>(v: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
     v.capacity() * size_of::<T>() + v.iter().map(heap).sum::<usize>()
@@ -86,6 +88,25 @@ pub(crate) fn cluster_statistics(c: &ClusterStatistics) -> usize {
     vec(&c.min, scalar) + vec(&c.max, scalar) + option(&c.pages, |p| vec(p, scalar))
 }
 
+fn virtual_layouts_v2(l: &VirtualSegmentLayoutsV2) -> usize {
+    vec(&l.layouts, |layout| {
+        vec(&layout.names, |name| name.capacity())
+            + vec(&layout.sources, none)
+            + vec(&layout.nodes, none)
+    })
+}
+
+fn virtual_block_meta_v2(v: &VirtualBlockMetaV2) -> usize {
+    let leaves = &v.leaves;
+    location(&v.location)
+        + option(&leaves.offsets, |offsets| vec(offsets, none))
+        + vec(&leaves.lens, none)
+        + vec(&leaves.num_values, none)
+        + vec(&leaves.null_counts, none)
+        + vec(&leaves.typed_stats, |s| scalar(&s.min) + scalar(&s.max))
+        + vec(&v.authoritative_sources, none)
+}
+
 pub(crate) fn statistics(s: &Statistics) -> usize {
     hash_map(&s.col_stats, |_, c| column_statistics(c))
         + option(&s.virtual_col_stats, |m| {
@@ -97,6 +118,7 @@ pub(crate) fn statistics(s: &Statistics) -> usize {
         + option(&s.virtual_segment_schema, |v| {
             vec(&v.column_paths, |p| vec(&p.paths, none))
         })
+        + option(&s.virtual_layouts_v2, virtual_layouts_v2)
         + option(&s.additional_stats_meta, |a| {
             location(&a.location) + option(&a.hll, Vec::capacity)
         })
@@ -164,6 +186,7 @@ pub(crate) fn block_meta(b: &BlockMeta) -> usize {
         + option(&b.virtual_path_statistics, |m| {
             hash_map(m, |_, s| vec(&s.path_counts, none))
         })
+        + option(&b.virtual_block_meta_v2, virtual_block_meta_v2)
         + vec(&b.column_groups, |g| {
             location(&g.location)
                 + hash_map(&g.leaf_column_metas, |_, _| 0)

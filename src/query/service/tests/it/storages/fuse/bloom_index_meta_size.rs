@@ -350,6 +350,7 @@ fn build_test_segment_info(
         spatial_stats: None,
         vector_stats: None,
         virtual_path_statistics: None,
+        virtual_block_meta_v2: None,
         column_groups: Vec::new(),
         virtual_block_meta: None,
         compression: Compression::Lz4,
@@ -380,6 +381,7 @@ fn build_test_segment_info(
         partition_stats: None,
         virtual_block_count: None,
         virtual_segment_schema: None,
+        virtual_layouts_v2: None,
         additional_stats_meta: None,
     };
 

@@ -301,6 +301,7 @@ pub fn merge_statistics_mut(
     // Segment-local virtual ids have meaning only together with the schema of a
     // single segment. Cross-segment summaries cannot merge them by column id.
     l.virtual_segment_schema = None;
+    l.virtual_layouts_v2 = None;
     l.virtual_col_stats = None;
     l.additional_stats_meta = None;
     if l.row_count == 0 {
@@ -358,6 +359,7 @@ pub fn deduct_statistics_mut(l: &mut Statistics, r: &Statistics) {
     // Segment-local virtual ids and statistics cannot be reconstructed by
     // subtracting one cross-segment summary from another.
     l.virtual_segment_schema = None;
+    l.virtual_layouts_v2 = None;
     l.virtual_col_stats = None;
     // Exact partition identity cannot be reconstructed after subtraction.
     l.partition_stats = None;
@@ -519,6 +521,7 @@ pub fn reduce_block_metas<T: Borrow<BlockMeta>>(
         partition_stats: merged_partition_stats,
         virtual_block_count: merged_virtual_block_count,
         virtual_segment_schema: None,
+        virtual_layouts_v2: None,
         additional_stats_meta: None,
     })
 }

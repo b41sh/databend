@@ -50,6 +50,7 @@ use crate::meta::StatisticsOfVectorColumns;
 use crate::meta::VectorColumnStatistics;
 use crate::meta::VectorDistanceType;
 use crate::meta::Versioned;
+use crate::meta::VirtualBlockMetaV2;
 use crate::meta::v0;
 use crate::meta::v1;
 
@@ -443,6 +444,10 @@ pub struct BlockMeta {
     /// Block-local JSON path statistics keyed by source Variant column id.
     #[serde(default)]
     pub virtual_path_statistics: Option<HashMap<ColumnId, VirtualColumnPathStatistics>>,
+    /// Shredded Parquet Variant sidecar. Its layout is in the segment summary's
+    /// `virtual_layouts_v2`. Independent of `virtual_block_meta`.
+    #[serde(default)]
+    pub virtual_block_meta_v2: Option<VirtualBlockMetaV2>,
     /// Group files of a split block. Empty for a legacy block, whose columns all live in the
     /// file at `location`.
     ///
@@ -504,6 +509,7 @@ impl BlockMeta {
             spatial_stats,
             vector_stats: None,
             virtual_path_statistics: None,
+            virtual_block_meta_v2: None,
             column_groups: Vec::new(),
             virtual_block_meta,
             compression,
@@ -676,6 +682,7 @@ impl BlockMeta {
             spatial_stats: None,
             vector_stats: None,
             virtual_path_statistics: None,
+            virtual_block_meta_v2: None,
             column_groups: Vec::new(),
             virtual_block_meta: None,
             create_on: None,
@@ -713,6 +720,7 @@ impl BlockMeta {
             spatial_stats: None,
             vector_stats: None,
             virtual_path_statistics: None,
+            virtual_block_meta_v2: None,
             column_groups: Vec::new(),
             virtual_block_meta: None,
             create_on: None,

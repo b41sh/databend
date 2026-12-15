@@ -535,6 +535,8 @@ impl MergeTasks {
             }
             statistics.virtual_segment_schema =
                 build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
+            // TODO(virtual-column-v2): merge the input segments' `virtual_layouts_v2`
+            // and remap `layout_index` of retained blocks' `virtual_block_meta_v2`.
             statistics.virtual_col_stats = if blocks.iter().all(|b| b.virtual_block_meta.is_some())
             {
                 Some(generate_virtual_column_statistics(

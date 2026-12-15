@@ -63,6 +63,8 @@ impl SegmentBuilder for RowOrientedSegmentBuilder {
             super::reduce_block_metas(&builder.blocks_metas, thresholds, cluster_key_info)?;
         stat.additional_stats_meta = additional_stats_meta;
         stat.virtual_segment_schema = virtual_schema;
+        // TODO(virtual-column-v2): collect the layouts referenced by the blocks'
+        // `virtual_block_meta_v2` into `stat.virtual_layouts_v2`.
         let segment = SegmentInfo::new(builder.blocks_metas, stat);
         Ok(segment)
     }

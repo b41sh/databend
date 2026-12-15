@@ -947,6 +947,8 @@ impl WriteSegmentCtx {
         let mut new_summary =
             reduce_block_metas(&blocks, self.thresholds, self.cluster_key_info.as_ref())?;
         new_summary.virtual_segment_schema = virtual_schema;
+        // TODO(virtual-column-v2): keep the layouts of retained blocks'
+        // `virtual_block_meta_v2` in `new_summary.virtual_layouts_v2`.
         if force_all_blocks_perfect {
             // To fix issue #13217.
             if new_summary.block_count > new_summary.perfect_block_count {
