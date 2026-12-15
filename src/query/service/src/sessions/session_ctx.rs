@@ -409,6 +409,7 @@ impl SessionContext {
             txn_mgr: self.txn_mgr(),
             temp_tbl_mgr: self.temp_tbl_mgr(),
             s3_storage_class: self.get_settings().get_s3_storage_class()?,
+            resolved_temp_tables: Default::default(),
         })
     }
 
@@ -417,7 +418,7 @@ impl SessionContext {
     }
 
     pub fn set_client_session_id(&mut self, id: String) {
-        *self.client_session_id.write() = Some(id.to_string());
+        *self.client_session_id.write() = Some(id);
     }
 
     pub fn get_current_workload_group(&self) -> Option<String> {

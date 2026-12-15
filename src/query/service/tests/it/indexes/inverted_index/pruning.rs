@@ -73,6 +73,7 @@ async fn apply_block_pruning(
 
     FusePruner::create(
         &ctx,
+        Default::default(),
         dal,
         schema,
         push_down,
@@ -549,6 +550,7 @@ async fn test_block_pruner() -> anyhow::Result<()> {
         table: test_tbl_name.to_string(),
         index_name: index_name.clone(),
         segment_locs: None,
+        limit: None,
     };
     let interpreter = RefreshTableIndexInterpreter::try_create(ctx.clone(), refresh_index_plan)?;
     let _ = interpreter

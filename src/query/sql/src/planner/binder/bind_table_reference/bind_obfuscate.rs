@@ -72,8 +72,15 @@ impl Binder {
             self.metadata.clone(),
             &[],
         );
-        let mut named_args =
-            bind_table_args("obfuscate", &mut scalar_binder, &[], named_params, &None)?.named;
+        let mut named_args = bind_table_args(
+            "obfuscate",
+            &mut scalar_binder,
+            &[],
+            named_params,
+            &None,
+            &self.definition_scope,
+        )?
+        .named;
         let seed = match named_args.remove("seed") {
             Some(v) => u64_value(&v).ok_or(ErrorCode::BadArguments("invalid seed"))?,
             None => {
@@ -262,7 +269,7 @@ fn build_subquery(
         .collect::<Vec<_>>();
 
     let from = if train_list.is_empty() {
-        vec![table.clone()]
+        vec![table]
     } else {
         vec![table.clone(), TableReference::Subquery {
             span: None,

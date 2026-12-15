@@ -19,7 +19,6 @@ use std::collections::HashSet;
 use databend_common_exception::Result;
 use databend_common_expression::BlockThresholds;
 use databend_common_expression::ColumnId;
-use databend_common_expression::Scalar;
 use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
@@ -30,11 +29,15 @@ use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
 use databend_storages_common_table_meta::meta::VirtualColumnMeta;
+use databend_storages_common_table_meta::meta::merge_column_statistics;
 pub use databend_storages_common_table_meta::meta::reduce_cluster_statistics;
 use databend_storages_common_table_meta::meta::validate_segment_partition_statistics;
 
 const VIRTUAL_COLUMN_JSONB_TYPE: u8 = 0;
 
+/// Reduces column statistics of blocks or summaries. A column keeps statistics only
+/// when every input has them: those of some inputs do not describe the values of the
+/// others, so pruning and min/max would be wrong, while an unknown column is safe.
 pub fn reduce_block_statistics<T: Borrow<StatisticsOfColumns>>(
     stats_of_columns: &[T],
 ) -> StatisticsOfColumns {
@@ -57,6 +60,7 @@ pub fn reduce_block_statistics<T: Borrow<StatisticsOfColumns>>(
     let len = col_to_stats_lit.len();
     col_to_stats_lit
         .iter()
+        .filter(|(_, stats)| stats.len() == stats_of_columns.len())
         .fold(HashMap::with_capacity(len), |mut acc, (id, stats)| {
             let col_stats = reduce_column_statistics(stats);
             acc.insert(*id, col_stats);
@@ -64,37 +68,10 @@ pub fn reduce_block_statistics<T: Borrow<StatisticsOfColumns>>(
         })
 }
 
+/// Reduce the statistics of one column over several sets of rows, see
+/// [`merge_column_statistics`].
 pub fn reduce_column_statistics<T: Borrow<ColumnStatistics>>(stats: &[T]) -> ColumnStatistics {
-    let mut min_stats = Vec::with_capacity(stats.len());
-    let mut max_stats = Vec::with_capacity(stats.len());
-    let mut ndvs = Vec::with_capacity(stats.len());
-    let mut null_count = 0;
-    let mut in_memory_size = 0;
-
-    for col_stats in stats.iter() {
-        let col_stats = col_stats.borrow();
-        min_stats.push(col_stats.min().clone());
-        max_stats.push(col_stats.max().clone());
-        ndvs.push(col_stats.distinct_of_values);
-        null_count += col_stats.null_count;
-        in_memory_size += col_stats.in_memory_size;
-    }
-
-    let min = min_stats
-        .into_iter()
-        .filter(|s| !s.is_null())
-        .min_by(|x, y| x.cmp(y))
-        .unwrap_or(Scalar::Null);
-
-    let max = max_stats
-        .into_iter()
-        .filter(|s| !s.is_null())
-        .max_by(|x, y| x.cmp(y))
-        .unwrap_or(Scalar::Null);
-    let distinct_of_values = ndvs
-        .into_iter()
-        .try_fold(0, |acc, ndv| ndv.map(|v| acc + v));
-    ColumnStatistics::new(min, max, null_count, in_memory_size, distinct_of_values)
+    merge_column_statistics(stats.iter().map(|stats| stats.borrow()))
 }
 
 // Generate virtual column statistics from virtual column meta.
@@ -310,7 +287,11 @@ pub fn merge_statistics_mut(
         l.cluster_stats = r.cluster_stats.clone();
         l.partition_stats = r.partition_stats.clone();
     } else {
-        l.col_stats = reduce_block_statistics(&[&l.col_stats, &r.col_stats]);
+        // A summary without rows holds no values to describe, and must not drop
+        // the column statistics of the other one.
+        if r.row_count != 0 {
+            l.col_stats = reduce_block_statistics(&[&l.col_stats, &r.col_stats]);
+        }
         l.spatial_stats = reduce_spatial_statistics(&[&l.spatial_stats, &r.spatial_stats]);
         l.cluster_stats =
             reduce_cluster_statistics(&[&l.cluster_stats, &r.cluster_stats], cluster_key_info);
@@ -333,6 +314,8 @@ pub fn merge_statistics_mut(
         l.inverted_index_size.unwrap_or_default() + r.inverted_index_size.unwrap_or_default();
     let vector_index_size =
         l.vector_index_size.unwrap_or_default() + r.vector_index_size.unwrap_or_default();
+    let spatial_index_size =
+        l.spatial_index_size.unwrap_or_default() + r.spatial_index_size.unwrap_or_default();
     let virtual_column_size =
         l.virtual_column_size.unwrap_or_default() + r.virtual_column_size.unwrap_or_default();
 
@@ -340,6 +323,7 @@ pub fn merge_statistics_mut(
     l.ngram_index_size = Option::from(ngram_index_size).filter(|&x| x > 0);
     l.inverted_index_size = Option::from(inverted_index_size).filter(|&x| x > 0);
     l.vector_index_size = Option::from(vector_index_size).filter(|&x| x > 0);
+    l.spatial_index_size = Option::from(spatial_index_size).filter(|&x| x > 0);
     l.virtual_column_size = Option::from(virtual_column_size).filter(|&x| x > 0);
 
     let virtual_block_count =
@@ -369,19 +353,32 @@ pub fn deduct_statistics_mut(l: &mut Statistics, r: &Statistics) {
     l.uncompressed_byte_size -= r.uncompressed_byte_size;
     l.compressed_byte_size -= r.compressed_byte_size;
     l.index_size -= r.index_size;
-    for (id, col_stats) in &mut l.col_stats {
-        if let Some(r_col_stats) = r.col_stats.get(id) {
-            // The MinMax of a column cannot be recalculated by the right statistics,
-            // so we skip deduct the MinMax statistics here.
-            col_stats.null_count -= r_col_stats.null_count;
-            col_stats.in_memory_size -= r_col_stats.in_memory_size;
-            col_stats.distinct_of_values =
-                match (col_stats.distinct_of_values, r_col_stats.distinct_of_values) {
-                    (Some(l), Some(r)) => l.checked_sub(r),
-                    _ => None,
-                };
-        }
-    }
+    // Only statistics of the same rows can be subtracted: a column is unknown when `r`
+    // has rows but no statistics of it, or counts more than `l` (statistics written by
+    // older versions can miss rows that do not store a column).
+    l.col_stats.retain(|id, col_stats| {
+        let Some(r_col_stats) = r.col_stats.get(id) else {
+            return r.row_count == 0;
+        };
+        let (Some(null_count), Some(in_memory_size)) = (
+            col_stats.null_count.checked_sub(r_col_stats.null_count),
+            col_stats
+                .in_memory_size
+                .checked_sub(r_col_stats.in_memory_size),
+        ) else {
+            return false;
+        };
+        // The MinMax of a column cannot be recalculated by the right statistics,
+        // so we skip deduct the MinMax statistics here.
+        col_stats.null_count = null_count;
+        col_stats.in_memory_size = in_memory_size;
+        col_stats.distinct_of_values =
+            match (col_stats.distinct_of_values, r_col_stats.distinct_of_values) {
+                (Some(l), Some(r)) => l.checked_sub(r),
+                _ => None,
+            };
+        true
+    });
     l.spatial_stats = None;
 
     let bloom_index_size =

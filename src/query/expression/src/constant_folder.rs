@@ -23,6 +23,7 @@ use crate::FunctionContext;
 use crate::FunctionEval;
 use crate::FunctionRegistry;
 use crate::Scalar;
+use crate::ScalarRef;
 use crate::expression::Cast;
 use crate::expression::Constant;
 use crate::expression::Expr;
@@ -30,7 +31,13 @@ use crate::expression::FunctionCall;
 use crate::expression::LambdaFunctionCall;
 use crate::property::Domain;
 use crate::type_check::check_function;
+use crate::types::ArgType;
 use crate::types::DataType;
+use crate::types::NullableType;
+use crate::types::NumberDataType;
+use crate::types::NumberType;
+use crate::types::ReturnType;
+use crate::with_integer_mapped_type;
 
 mod fold_rules;
 mod monotonicity;
@@ -665,7 +672,7 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
                                 call.span,
                                 "if",
                                 call.id.params(),
-                                &simplified_args,
+                                simplified_args.clone(),
                                 self.fn_registry,
                             ) {
                                 Ok(Expr::FunctionCall(mut call)) => {
@@ -704,6 +711,14 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
                         })),
                         None,
                     );
+                }
+
+                if call.function.signature.name == "contains"
+                    && let Some(rewritten) =
+                        self.try_rewrite_contains_int_cast_to_string(call, &args_expr)
+                {
+                    let (folded, domain) = self.fold_once(Cow::Owned(rewritten));
+                    return (FoldResult::Changed(folded.into_expr()), domain);
                 }
 
                 if matches!(call.function.eval, FunctionEval::SRF { .. }) {
@@ -771,6 +786,99 @@ impl<'a, Index: ColumnIndex> ConstantFolder<'a, Index> {
         debug_assert_eq!(&data_type, result_type);
 
         (result, domain)
+    }
+
+    /// Rewrite `contains(const_string_array, CAST(int_expr AS STRING))` into
+    /// `contains(const_int_array, int_expr)`, keeping only canonical integer strings
+    /// (`parsed.to_string() == raw`) and preserving `NULL` semantics.
+    fn try_rewrite_contains_int_cast_to_string<'e>(
+        &self,
+        call: &FunctionCall<Index>,
+        args_expr: &[FoldResult<'e, Index>],
+    ) -> Option<Expr<Index>> {
+        let [haystack, needle] = args_expr else {
+            return None;
+        };
+        let (
+            Expr::Constant(Constant {
+                span: arr_span,
+                scalar: Scalar::Array(arr_col),
+                data_type: arr_ty,
+            }),
+            Expr::Cast(Cast {
+                is_try: false,
+                expr: inner,
+                dest_type,
+                ..
+            }),
+        ) = (haystack.as_ref(), needle.as_ref())
+        else {
+            return None;
+        };
+        let (DataType::Array(elem_ty), DataType::Number(num_ty)) = (
+            arr_ty.remove_nullable(),
+            inner.data_type().remove_nullable(),
+        ) else {
+            return None;
+        };
+        if elem_ty.remove_nullable() != DataType::String
+            || dest_type.remove_nullable() != DataType::String
+            || !num_ty.is_integer()
+        {
+            return None;
+        }
+
+        let elem_nullable = elem_ty.is_nullable();
+        let new_arr_col = with_integer_mapped_type!(|NUM_TYPE| match num_ty {
+            NumberDataType::NUM_TYPE => {
+                type N = NumberType<NUM_TYPE>;
+                let mut items = Vec::with_capacity(arr_col.len());
+                for item in arr_col.iter() {
+                    match item {
+                        ScalarRef::Null if elem_nullable => items.push(None),
+                        ScalarRef::String(s) => items.extend(
+                            s.parse::<NUM_TYPE>()
+                                .ok()
+                                .filter(|v| v.to_string() == s)
+                                .map(Some),
+                        ),
+                        _ => return None,
+                    }
+                }
+                if elem_nullable {
+                    NullableType::<N>::upcast_column(NullableType::<N>::column_from_iter(
+                        items.into_iter(),
+                        &[],
+                    ))
+                } else {
+                    N::upcast_column(items.into_iter().flatten().collect::<Vec<_>>().into())
+                }
+            }
+            _ => return None,
+        });
+
+        let mut ty = DataType::Number(num_ty);
+        if elem_nullable {
+            ty = ty.wrap_nullable();
+        }
+        let mut new_arr_ty = DataType::Array(Box::new(ty));
+        if arr_ty.is_nullable() {
+            new_arr_ty = new_arr_ty.wrap_nullable();
+        }
+        let new_arr = Expr::Constant(Constant {
+            span: *arr_span,
+            scalar: Scalar::Array(new_arr_col),
+            data_type: new_arr_ty,
+        });
+        let rewritten = check_function(
+            call.span,
+            "contains",
+            call.id.params(),
+            vec![new_arr, (**inner).clone()],
+            self.fn_registry,
+        )
+        .ok()?;
+        (rewritten.data_type() == &call.return_type).then_some(rewritten)
     }
 
     /// Rebuilds a call over its folded arguments, with `domain` as its domain. A call whose
@@ -878,8 +986,8 @@ mod tests {
             data_type: DataType::Number(NumberDataType::Int64),
             display_name: "x".to_string(),
         });
-        let inner = check_function(None, "plus", &[], &[int64(1), int64(2)], &registry).unwrap();
-        let expr = check_function(None, "plus", &[], &[inner, x], &registry).unwrap();
+        let inner = check_function(None, "plus", &[], vec![int64(1), int64(2)], &registry).unwrap();
+        let expr = check_function(None, "plus", &[], vec![inner, x], &registry).unwrap();
         let domains = HashMap::from([(
             0,
             Domain::Number(crate::types::number::NumberDomain::Int64(SimpleDomain {

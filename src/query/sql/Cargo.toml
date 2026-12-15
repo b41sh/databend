@@ -20,6 +20,7 @@ databend-common-config = { workspace = true }
 databend-common-exception = { workspace = true }
 databend-common-expression = { workspace = true }
 databend-common-functions = { workspace = true }
+databend-common-io = { workspace = true }
 databend-common-license = { workspace = true }
 databend-common-management = { workspace = true }
 databend-common-meta-api = { workspace = true }
@@ -46,6 +47,7 @@ anyhow = { workspace = true }
 async-backtrace = { workspace = true }
 async-recursion = { workspace = true }
 async-trait = { workspace = true }
+borsh = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 cidr = { workspace = true }

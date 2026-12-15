@@ -17,7 +17,7 @@ use databend_common_expression::Expr;
 use databend_common_expression::RemoteExpr;
 use databend_common_sql::ColumnEntry;
 use databend_common_sql::MetadataRef;
-use databend_common_sql::TypeCheck;
+use databend_common_sql::plans::RuntimeFilterOp;
 use databend_common_sql::plans::ScalarExpr;
 
 /// Type a probe key that reached a scan and name its column as the scan reads it.
@@ -41,23 +41,20 @@ pub(crate) fn resolve_runtime_filter_probe_expr(
     }
 
     let metadata = metadata.read();
-    let probe_key = scalar
-        .as_raw_expr()
-        .type_check(&*metadata)?
-        .project_column_ref(|column| {
-            let entry = metadata.column(column.index);
-            if let ColumnEntry::BaseTableColumn(base_column) = entry {
-                if base_column.path_indices.is_none() {
-                    let table = metadata.table(base_column.table_index);
-                    let schema = table.table().schema_with_stream();
-                    if let Ok(field) = schema.field_of_column_id(base_column.column_id) {
-                        return Ok(field.name().clone());
-                    }
+    let probe_key = scalar.type_check_with_metadata(&metadata, &|column| {
+        let entry = metadata.column(column.index);
+        if let ColumnEntry::BaseTableColumn(base_column) = entry {
+            if base_column.path_indices.is_none() {
+                let table = metadata.table(base_column.table_index);
+                let schema = table.table().schema_with_stream();
+                if let Ok(field) = schema.field_of_column_id(base_column.column_id) {
+                    return Ok(field.name().clone());
                 }
-                return Ok(base_column.column_name.clone());
             }
-            Ok(column.column_name.clone())
-        })?;
+            return Ok(base_column.column_name.clone());
+        }
+        Ok(column.column_name.clone())
+    })?;
 
     Ok(Some(probe_key))
 }
@@ -79,6 +76,19 @@ pub struct PhysicalRuntimeFilters {
 pub struct PhysicalRuntimeFilter {
     /// Unique identifier for this runtime filter
     pub id: usize,
+
+    /// Comparison operator evaluated as `probe_key <op> build_key`.
+    #[serde(default)]
+    pub op: RuntimeFilterOp,
+
+    /// Position of this equi-join key in the join `build_keys` list (for exact composite lookup).
+    #[serde(default)]
+    pub build_key_index: Option<usize>,
+
+    /// True for a range filter whose build side is a scalar subquery (`LeftSingle`): a build
+    /// side with more than one row must suppress pruning rather than mask the cardinality error.
+    #[serde(default)]
+    pub single_row_build: bool,
 
     /// The build key expression used to construct the filter
     pub build_key: RemoteExpr,

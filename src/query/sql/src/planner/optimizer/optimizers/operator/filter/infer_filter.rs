@@ -81,16 +81,20 @@ impl<'a> InferFilterOptimizer<'a> {
                         func.arguments[0].clone(),
                         func.arguments[1].clone(),
                     );
+                    let mut changed = false;
                     if left != func.arguments[0] {
                         func.arguments[0] = left;
+                        changed = true;
                     }
                     if right != func.arguments[1] {
                         func.arguments[1] = right;
+                        changed = true;
                     }
-                    *func.return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                        &func.arguments[0],
-                        &func.arguments[1],
-                    ]);
+                    // A comparison is not always null only where an argument is: comparing a
+                    // variant with a number casts the variant with `TRY_CAST`.
+                    if changed {
+                        func.refresh_return_type()?;
+                    }
                 }
             }
         }
@@ -125,10 +129,8 @@ impl<'a> InferFilterOptimizer<'a> {
                                 self.is_falsy = true;
                                 continue;
                             }
-                            let (is_adjusted, constant) = adjust_scalar(
-                                constant.value.clone(),
-                                func.arguments[0].data_type().as_ref(),
-                            );
+                            let (is_adjusted, constant) =
+                                adjust_constant(constant, func.arguments[0].data_type().as_ref());
                             if is_adjusted {
                                 if !self.add_expr_predicate(&func.arguments[0], Predicate {
                                     op,
@@ -149,10 +151,8 @@ impl<'a> InferFilterOptimizer<'a> {
                                 self.is_falsy = true;
                                 continue;
                             }
-                            let (is_adjusted, constant) = adjust_scalar(
-                                constant.value.clone(),
-                                func.arguments[1].data_type().as_ref(),
-                            );
+                            let (is_adjusted, constant) =
+                                adjust_constant(constant, func.arguments[1].data_type().as_ref());
                             if is_adjusted {
                                 if !self.add_expr_predicate(&func.arguments[1], Predicate {
                                     op: op.reverse(),
@@ -385,6 +385,7 @@ impl<'a> InferFilterOptimizer<'a> {
         for (index, expr) in self.exprs.iter().enumerate() {
             let parent_index = Self::find(&mut parents, index);
             let parent_predicates = &self.expr_predicates[parent_index];
+            let absorbed = parent_predicates.absorbed();
             for predicate in parent_predicates.predicates() {
                 // A transitive class can connect types whose pairwise common type
                 // would round or overflow. Keep the constraint on safely comparable
@@ -397,17 +398,17 @@ impl<'a> InferFilterOptimizer<'a> {
                 {
                     continue;
                 }
-                let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [expr]);
-                result.push(ScalarExpr::FunctionCall(FunctionCall {
-                    span: None,
-                    func_name: String::from(predicate.op.to_func_name()),
-                    params: vec![],
-                    arguments: vec![
+                result.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                    None,
+                    String::from(predicate.op.to_func_name()),
+                    vec![],
+                    vec![
                         expr.clone(),
-                        ScalarExpr::ConstantExpr(predicate.constant.clone()),
+                        ScalarExpr::ConstantExpr(
+                            predicate.clone().with_span_if(!absorbed).constant,
+                        ),
                     ],
-                    return_type: Box::new(return_type),
-                }));
+                )?));
             }
         }
 
@@ -429,21 +430,15 @@ impl<'a> InferFilterOptimizer<'a> {
                             {
                                 continue;
                             }
-                            let return_type =
-                                ScalarExpr::passthrough_nullable_type(DataType::Boolean, [
-                                    &self.exprs[equal_indexes[i]],
-                                    &self.exprs[equal_indexes[j]],
-                                ]);
-                            result.push(ScalarExpr::FunctionCall(FunctionCall {
-                                span: None,
-                                func_name: String::from(ComparisonOp::Equal.to_func_name()),
-                                params: vec![],
-                                arguments: vec![
+                            result.push(ScalarExpr::FunctionCall(FunctionCall::new(
+                                None,
+                                String::from(ComparisonOp::Equal.to_func_name()),
+                                vec![],
+                                vec![
                                     self.exprs[equal_indexes[i]].clone(),
                                     self.exprs[equal_indexes[j]].clone(),
                                 ],
-                                return_type: Box::new(return_type),
-                            }));
+                            )?));
                         }
                     }
                 }
@@ -543,7 +538,13 @@ impl<'a> InferFilterOptimizer<'a> {
                     }
                 }
                 // We only derive new predicates when the predicate contains columns only from one side of the join.
-                if has_left && !has_right || !has_left && has_right {
+                // The derived predicate must stay on one side too: replacing `l.a` by `r.a` and
+                // `l.b` by `l.c` turns `l.a >= l.b` into `r.a >= l.c`, which spans both sides.
+                let new_columns = new_predicate.used_columns();
+                if (has_left && !has_right || !has_left && has_right)
+                    && (new_columns.is_subset(join_prop.left_columns)
+                        || new_columns.is_subset(join_prop.right_columns))
+                {
                     can_replace = true;
                 }
             } else if replace.column_set.len() == 1 {
@@ -570,6 +571,15 @@ impl<'a> InferFilterOptimizer<'a> {
 struct Predicate {
     op: ComparisonOp,
     constant: ConstantExpr,
+}
+
+impl Predicate {
+    fn with_span_if(mut self, keep_span: bool) -> Self {
+        if !keep_span {
+            self.constant.span = None;
+        }
+        self
+    }
 }
 
 // Exact comparison keys, independent of integer width or Decimal precision. Never use
@@ -727,9 +737,25 @@ impl ExprConstraints {
             Self::Empty => None,
             Self::Exact(constraints) | Self::Float(constraints) => Some(*constraints),
         };
-        constraints
-            .into_iter()
-            .flat_map(PredicateConstraints::into_predicates)
+        constraints.into_iter().flat_map(|constraints| {
+            let inputs = constraints.inputs;
+            let predicates = constraints.into_predicates().collect::<Vec<_>>();
+            let absorbed = predicates.len() < inputs;
+            predicates
+                .into_iter()
+                .map(move |predicate| predicate.with_span_if(!absorbed))
+        })
+    }
+
+    /// Whether a predicate added was absorbed by another, see `PredicateConstraints::inputs`.
+    /// Call it after `prune_exclusions`.
+    fn absorbed(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Exact(constraints) | Self::Float(constraints) => {
+                constraints.predicates().count() < constraints.inputs
+            }
+        }
     }
 }
 
@@ -740,12 +766,17 @@ struct PredicateConstraints {
     upper: Option<(PredicateValue, Predicate)>,
     excluded: BTreeMap<PredicateValue, Predicate>,
     is_falsy: bool,
+    /// The number of predicates added. When fewer are kept, the ones kept were chosen by
+    /// comparing the values, so their constants lose their spans: the plan cache, which replaces
+    /// the constants of a literal by its span, must then not replace them.
+    inputs: usize,
 }
 
 impl PredicateConstraints {
     // Each insertion compares only the equality and the two tightest bounds, with
     // O(log n) exclusion lookups. Do not rescan all exclusions when a bound changes.
     fn add(&mut self, value: PredicateValue, predicate: Predicate) -> bool {
+        self.inputs += 1;
         if self.is_falsy {
             return false;
         }
@@ -906,6 +937,16 @@ impl<'a> JoinProperty<'a> {
     }
 }
 
+/// `adjust_scalar` of the value of `constant`, keeping its span: the adjusted constant is the
+/// same value converted.
+fn adjust_constant(constant: &ConstantExpr, data_type: &DataType) -> (bool, ConstantExpr) {
+    let (is_adjusted, adjusted) = adjust_scalar(constant.value.clone(), data_type);
+    (is_adjusted, ConstantExpr {
+        span: constant.span,
+        ..adjusted
+    })
+}
+
 pub fn adjust_scalar(scalar: Scalar, data_type: &DataType) -> (bool, ConstantExpr) {
     match data_type {
         DataType::Number(NumberDataType::UInt8)
@@ -1032,6 +1073,7 @@ pub fn adjust_scalar(scalar: Scalar, data_type: &DataType) -> (bool, ConstantExp
 
 #[cfg(test)]
 mod tests {
+    use databend_common_ast::Span;
     use databend_common_expression::types::DecimalScalar;
     use databend_common_expression::types::DecimalSize;
     use itertools::Itertools;
@@ -1076,15 +1118,9 @@ mod tests {
     }
 
     fn comparison(left: ScalarExpr, op: ComparisonOp, right: ScalarExpr) -> ScalarExpr {
-        let return_type = ScalarExpr::passthrough_nullable_type(DataType::Boolean, [&left, &right]);
-        FunctionCall {
-            span: None,
-            func_name: op.to_func_name().to_string(),
-            params: vec![],
-            arguments: vec![left, right],
-            return_type: Box::new(return_type),
-        }
-        .into()
+        FunctionCall::new(None, op.to_func_name(), vec![], vec![left, right])
+            .unwrap()
+            .into()
     }
 
     fn filter(column: &ScalarExpr, op: ComparisonOp, value: Scalar) -> ScalarExpr {
@@ -1739,5 +1775,67 @@ mod tests {
         let mut constraints = ExprConstraints::default();
         assert!(constraints.add(predicate(ComparisonOp::Equal, five)));
         assert!(!constraints.add(predicate(ComparisonOp::NotEqual, five_different_scale)));
+    }
+
+    /// The spans of the constants of the predicates `optimize` returns for `predicates`.
+    fn constant_spans(predicates: Vec<ScalarExpr>) -> Vec<Span> {
+        let mut spans = InferFilterOptimizer::new(None)
+            .optimize(predicates)
+            .unwrap()
+            .into_iter()
+            .filter_map(|predicate| match predicate {
+                ScalarExpr::FunctionCall(func) => match &func.arguments[1] {
+                    ScalarExpr::ConstantExpr(constant) => Some(constant.span),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        spans.sort();
+        spans
+    }
+
+    // A constant keeps the span of its literal unless a predicate was absorbed, which makes the
+    // constants kept depend on the values of the others: the plan cache must not replace them.
+    #[test]
+    fn test_constant_spans_unless_absorbed() {
+        let col = column(0, DataType::Number(NumberDataType::Int32));
+        let spanned = |op, value, start: u32| {
+            comparison(
+                col.clone(),
+                op,
+                ConstantExpr {
+                    span: Some((start as usize..start as usize + 1).into()),
+                    value: Scalar::Number(NumberScalar::UInt8(value)),
+                }
+                .into(),
+            )
+        };
+        let span = |start: usize| Some((start..start + 1).into());
+        assert_eq!(
+            constant_spans(vec![spanned(ComparisonOp::Equal, 1, 10)]),
+            vec![span(10)]
+        );
+        assert_eq!(
+            constant_spans(vec![
+                spanned(ComparisonOp::GTE, 1, 10),
+                spanned(ComparisonOp::LTE, 3, 20),
+            ]),
+            vec![span(10), span(20)]
+        );
+        assert_eq!(
+            constant_spans(vec![
+                spanned(ComparisonOp::GT, 1, 10),
+                spanned(ComparisonOp::GT, 3, 20),
+            ]),
+            vec![None]
+        );
+        assert_eq!(
+            constant_spans(vec![
+                spanned(ComparisonOp::Equal, 2, 10),
+                spanned(ComparisonOp::GT, 1, 20),
+            ]),
+            vec![None]
+        );
     }
 }

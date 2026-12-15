@@ -375,7 +375,7 @@ impl<E> HTTPSessionEndpoint<E> {
         // Extract and record username from credential before authenticate
         // This ensures we log the username even if authentication failed
         if let Some(user_name) = credential.user_name() {
-            login_history.user_name = user_name.clone();
+            login_history.user_name = user_name;
         }
         let session_manager = SessionManager::instance();
 
@@ -903,6 +903,7 @@ pub async fn json_response<E: Endpoint>(next: E, req: Request) -> PoemResult<Res
             Json(JsonErrorOnly {
                 error: QueryError {
                     code: err.status().as_u16(),
+                    sql_state: None,
                     message: err.to_string(),
                     detail: None,
                 },

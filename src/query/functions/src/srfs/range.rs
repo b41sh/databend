@@ -139,9 +139,9 @@ fn build_series_function(
         },
         eval: FunctionEval::SRF {
             eval: Box::new(move |args, ctx, max_nums_per_row| {
-                let start = args[0].clone().to_owned();
-                let end = args[1].clone().to_owned();
-                let step = args.get(2).map(|val| val.clone().to_owned());
+                let start = args[0].clone();
+                let end = args[1].clone();
+                let step = args.get(2).cloned();
                 (0..ctx.num_rows)
                     .map(|row| {
                         build_series_row(
@@ -250,7 +250,7 @@ fn build_series_row(
         match normalize_series_params(series_type, start_i64, end_i64, step_i64, inclusive) {
             Ok(series) => series,
             Err(err) => {
-                ctx.set_error(row, err.message().to_string());
+                ctx.set_error(row, err.message());
                 return (Value::Scalar(Scalar::Tuple(vec![Scalar::Null])), 0);
             }
         };
@@ -274,10 +274,7 @@ fn build_series_row(
     let column = match series_type.remove_nullable() {
         DataType::Number(_) => Int64Type::from_data(values),
         DataType::Timestamp => TimestampType::from_data(values),
-        DataType::Date => {
-            let values = values.into_iter().map(|val| val as i32).collect();
-            DateType::from_data(values)
-        }
+        DataType::Date => DateType::from_data(values.into_iter().map(|val| val as i32)),
         _ => unreachable!(),
     };
     let column = column.wrap_nullable(Some(Bitmap::new_constant(true, len)));

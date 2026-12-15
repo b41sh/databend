@@ -710,7 +710,14 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
                         .await?,
                 )?;
                 if state["state"] == "Failed" {
-                    assert_eq!(state["error"]["code"], ErrorCode::ABORTED_QUERY);
+                    assert_eq!(state["error"]["code"], ErrorCode::QUERY_KILLED);
+                    assert_eq!(state["error"]["sql_state"], "57000");
+                    let error = state["error"].as_object().unwrap();
+                    assert!(error["message"].is_string());
+                    assert!(error.keys().all(|key| matches!(
+                        key.as_str(),
+                        "code" | "sql_state" | "message" | "detail"
+                    )));
                     break;
                 }
                 sleep(Duration::from_millis(10)).await;
@@ -721,12 +728,12 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         assert_eq!(queue.length(), 0);
 
         // SQL KILL leaves the HTTP result lifecycle intact: page/final return a
-        // normal HTTP 200 envelope with Failed/AbortedQuery, not HTTP /kill's 400.
+        // normal HTTP 200 envelope with Failed/QueryKilled.
         let (status, page) = get_uri_checked(&ep, started.next_uri.as_ref().unwrap()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(page.state, ExecuteStateKind::Failed);
         let error = page.error.unwrap();
-        assert_eq!(error.code, ErrorCode::ABORTED_QUERY);
+        assert_eq!(error.code, ErrorCode::QUERY_KILLED);
         assert!(
             error.message.contains("Query canceled by KILL"),
             "{error:?}"
@@ -734,7 +741,7 @@ async fn test_kill_query_id_http_lifecycle() -> anyhow::Result<()> {
         let (status, finalized) = get_uri_checked(&ep, started.final_uri.as_ref().unwrap()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(finalized.state, ExecuteStateKind::Failed);
-        assert_eq!(finalized.error.unwrap().code, ErrorCode::ABORTED_QUERY);
+        assert_eq!(finalized.error.unwrap().code, ErrorCode::QUERY_KILLED);
 
         // Finalized records are retained briefly, then HttpQueryManager removes them.
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -1918,6 +1925,7 @@ async fn test_stream_error_returns_json_error() -> anyhow::Result<()> {
     assert_eq!(reply.state(), ExecuteStateKind::Failed);
     let error = reply.error().expect("query should return a JSON error");
     assert_eq!(error.code, 1006);
+    assert_eq!(error.sql_state.as_deref(), Some("22000"));
 
     Ok(())
 }
@@ -2050,10 +2058,11 @@ async fn test_affect() -> anyhow::Result<()> {
                 database: Some("default".to_string()),
                 role: Some(BUILTIN_ROLE_ACCOUNT_ADMIN.to_string()),
                 secondary_roles: None,
-                settings: Some(BTreeMap::from([(
-                    "timezone".to_string(),
-                    "Asia/Shanghai".to_string(),
-                )])),
+                // The session value has a higher priority than the global value.
+                settings: Some(BTreeMap::from([
+                    ("max_threads".to_string(), "4".to_string()),
+                    ("timezone".to_string(), "Asia/Shanghai".to_string()),
+                ])),
                 txn_state: Some(TxnState::AutoCommit),
                 need_sticky: false,
                 need_keep_alive: false,
@@ -2193,6 +2202,124 @@ async fn test_txn_error() -> anyhow::Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_txn_finalize_without_draining_results() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+
+    let begin = TestHttpQueryRequest::new(serde_json::json!({"sql": "begin"}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    assert_eq!(begin.state, ExecuteStateKind::Succeeded, "{begin:?}");
+
+    let mut query = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select sleep(1)",
+        "session": begin.session,
+        "pagination": {"wait_time_secs": 0},
+    }));
+    let (status, first, _) = query.fetch_begin().await?;
+    assert_eq!(status, StatusCode::OK, "{first:?}");
+    assert!(!first.state.is_stopped(), "{first:?}");
+    assert!(first.data.is_empty(), "{first:?}");
+    let session = first.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::Active));
+    let final_uri = first.final_uri.unwrap();
+
+    // Wait for execution to finish without requesting any result page.
+    let stats_uri = first.stats_uri.unwrap();
+    let state = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = query.do_request_raw(Method::GET, &stats_uri).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&response.into_body().into_vec().await?)?;
+            let state: ExecuteStateKind = serde_json::from_value(body["state"].clone())?;
+            if state.is_stopped() {
+                break Ok::<_, anyhow::Error>(state);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    assert_eq!(state, ExecuteStateKind::Succeeded);
+
+    // The next statement may arrive before the client's background /final.
+    let next = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select 1",
+        "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(next.state, ExecuteStateKind::Succeeded, "{next:?}");
+    let next_session = next.session.unwrap();
+    assert_eq!(next_session.txn_state, Some(TxnState::Active));
+
+    // Neither a late /final nor a retry may republish the consumed key.
+    for _ in 0..2 {
+        let (status, finalized, _) = query.do_request(Method::GET, &final_uri).await?;
+        assert_eq!(status, StatusCode::OK, "{finalized:?}");
+        let finalized = finalized.unwrap();
+        assert_eq!(finalized.state, ExecuteStateKind::Succeeded);
+        assert!(finalized.session.is_none());
+    }
+    let stale = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "select 2",
+        "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(stale.error.unwrap().code, ErrorCode::TRANSACTION_NOT_FOUND);
+
+    let commit = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "commit",
+        "session": next_session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(commit.state, ExecuteStateKind::Succeeded, "{commit:?}");
+    assert_eq!(
+        commit.session.unwrap().txn_state,
+        Some(TxnState::AutoCommit)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_txn_planning_failure_allows_rollback() -> anyhow::Result<()> {
+    let _fixture = TestFixture::setup().await?;
+    let begin = TestHttpQueryRequest::new(serde_json::json!({"sql": "begin"}))
+        .fetch_total()
+        .await?
+        .last()
+        .1;
+    let failed = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "1;", "session": begin.session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(failed.state, ExecuteStateKind::Failed, "{failed:?}");
+    let session = failed.session.unwrap();
+    assert_eq!(session.txn_state, Some(TxnState::Fail));
+    let rollback = TestHttpQueryRequest::new(serde_json::json!({
+        "sql": "rollback", "session": session,
+    }))
+    .fetch_total()
+    .await?
+    .last()
+    .1;
+    assert_eq!(rollback.state, ExecuteStateKind::Succeeded, "{rollback:?}");
     Ok(())
 }
 

@@ -39,10 +39,15 @@ use databend_common_expression::FunctionDomain;
 use databend_common_expression::FunctionFactory;
 use databend_common_expression::FunctionRegistry;
 use databend_common_expression::FunctionSignature;
+use databend_common_expression::PartialEvalPolicy;
 use databend_common_expression::Scalar;
 use databend_common_expression::Value;
 use databend_common_expression::error_to_null;
 use databend_common_expression::serialize::EPOCH_DAYS_FROM_CE;
+use databend_common_expression::try_vectorize_with_builder_1_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg;
+use databend_common_expression::try_vectorize_with_builder_2_arg_with_policy;
+use databend_common_expression::try_vectorize_with_builder_3_arg;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::DateType;
@@ -76,9 +81,9 @@ use databend_common_expression::utils::auto_detect_datetime::parse_epoch_str;
 use databend_common_expression::utils::auto_detect_datetime::parse_timestamp_tz_with_auto;
 use databend_common_expression::vectorize_with_builder_1_arg;
 use databend_common_expression::vectorize_with_builder_2_arg;
-use databend_common_expression::vectorize_with_builder_3_arg;
 use databend_common_timezone::components_from_timestamp;
 use databend_common_timezone::fast_utc_from_local;
+use databend_common_timezone::offset_seconds_at;
 use databend_common_timezone::wall_clock_is_monotonic;
 use dtparse::parse;
 use num_traits::AsPrimitive;
@@ -86,6 +91,7 @@ use num_traits::AsPrimitive;
 use crate::date_arithmetic::timestamp_tz_components_via_lut;
 use crate::date_conversion::calc_date_to_timestamp;
 use crate::date_format::pg_format_to_strftime;
+use crate::fixed_offset::FixedOffset;
 use crate::fixed_offset::local_dates;
 use crate::interval::civil_date_to_days;
 use crate::timezone_arg::register_timestamp_with_timezone;
@@ -181,7 +187,7 @@ pub fn register_casts(registry: &mut FunctionRegistry) {
         (int64.clone(), DataType::Timestamp),
         (int64.clone(), DataType::Date),
         (DataType::Date, int64.clone()),
-        (DataType::Timestamp, int64.clone()),
+        (DataType::Timestamp, int64),
     ] {
         registry.register_cast(Some(src), dest);
     }
@@ -251,57 +257,109 @@ fn timestamp_tz_domain_to_timestamp_domain(
     })
 }
 
+/// Safe bound on `|offset_seconds|` for all IANA timezones (real-world offsets lie in `[-12h, +14h]`).
+const MAX_IANA_TZ_OFFSET_MICROS: i64 = 18 * 3600 * MICROS_PER_SEC;
+
+#[inline]
+fn shift_timestamp(ts: i64, delta: i64) -> Option<i64> {
+    ts.checked_add(delta)
+        .filter(|r| (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(r))
+}
+
+#[inline]
+fn convert_ts(src_tz: &Tz, tgt_tz: &Tz, ts: i64) -> Option<i64> {
+    let off = |tz| {
+        offset_seconds_at(tz, ts.div_euclid(MICROS_PER_SEC))
+            .unwrap_or_else(|| components_from_timestamp(ts, tz).offset_seconds)
+    };
+    shift_timestamp(ts, (off(tgt_tz) - off(src_tz)) as i64 * MICROS_PER_SEC)
+}
+
+fn convert_timezone_domain(
+    func_ctx: &FunctionContext,
+    target_tz_domain: &StringDomain,
+    src: &SimpleDomain<i64>,
+) -> FunctionDomain<TimestampType> {
+    let Some(target_tz) = target_tz_domain
+        .max
+        .as_ref()
+        .filter(|max| target_tz_domain.min == **max)
+        .and_then(|s| s.parse::<Tz>().ok())
+    else {
+        return FunctionDomain::MayThrow;
+    };
+
+    let bound = |tz: &Tz| match wall_clock_is_monotonic(tz, src.min, src.max)
+        .then(|| offset_seconds_at(tz, src.min.div_euclid(MICROS_PER_SEC)))
+        .flatten()
+    {
+        Some(o) => {
+            let m = o as i64 * MICROS_PER_SEC;
+            (m, m)
+        }
+        None => (-MAX_IANA_TZ_OFFSET_MICROS, MAX_IANA_TZ_OFFSET_MICROS),
+    };
+    let ((lo_s, hi_s), (lo_t, hi_t)) = (bound(&func_ctx.tz), bound(&target_tz));
+    match (
+        shift_timestamp(src.min, lo_t - hi_s),
+        shift_timestamp(src.max, hi_t - lo_s),
+    ) {
+        (Some(min), Some(max)) => FunctionDomain::Domain(SimpleDomain { min, max }),
+        _ => FunctionDomain::MayThrow,
+    }
+}
+
 fn register_convert_timezone(registry: &mut FunctionRegistry) {
     // 2 arguments function [target_timezone, src_timestamp]
+    let fallback = try_vectorize_with_builder_2_arg_with_policy::<
+        StringType,
+        TimestampType,
+        TimestampType,
+        _,
+    >(
+        PartialEvalPolicy::SkipInactiveRows,
+        |target_tz, ts, output, ctx| {
+            let t_tz = target_tz.parse::<Tz>().map_err(|e| {
+                output.push(0);
+                format!("cannot parse target `timezone`. {}", e)
+            })?;
+            match convert_ts(&ctx.func_ctx.tz, &t_tz, ts) {
+                Some(result) => {
+                    output.push(result);
+                    Ok(())
+                }
+                None => {
+                    output.push(0);
+                    Err("Invalid date: converted timestamp is out of range".to_string())
+                }
+            }
+        },
+    );
+
     registry.register_passthrough_nullable_2_arg::<StringType, TimestampType, TimestampType, _, _>(
         "convert_timezone",
-        |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<StringType, TimestampType, TimestampType>(
-            |target_tz, src_timestamp, output, ctx| {
-                if let Some(validity) = &ctx.validity {
-                    if !validity.get_bit(output.len()) {
-                        output.push(0);
-                        return;
+        convert_timezone_domain,
+        move |target_tz, src_timestamp, ctx| {
+            if let (Value::Scalar(tz_str), Value::Column(ts_col)) = (&target_tz, &src_timestamp)
+                && let Ok(t_tz) = tz_str.parse::<Tz>()
+            {
+                let active = ctx.validity.as_ref().filter(|v| v.null_count() > 0);
+                if let (Some(s), Some(t)) = (
+                    FixedOffset::of(ts_col, active, &ctx.func_ctx.tz, 0),
+                    FixedOffset::of(ts_col, active, &t_tz, 0),
+                ) {
+                    let delta = t.micros - s.micros;
+                    if shift_timestamp(s.min, delta).is_some()
+                        && shift_timestamp(s.max, delta).is_some()
+                    {
+                        return Value::Column(
+                            ts_col.iter().map(|&ts| ts.wrapping_add(delta)).collect(),
+                        );
                     }
                 }
-                let source_tz = &ctx.func_ctx.tz;
-                let t_tz = match target_tz.parse::<Tz>() {
-                    Ok(tz) => tz,
-                    Err(e) => {
-                        ctx.set_error(
-                            output.len(),
-                            format_args!("cannot parse target `timezone`. {}", e),
-                        );
-                        output.push(0);
-                        return;
-                    }
-                };
-
-                let source_components = components_from_timestamp(src_timestamp, source_tz);
-                let target_components = components_from_timestamp(src_timestamp, &t_tz);
-                let src_dst_from_utc = source_components.offset_seconds;
-                let target_dst_from_utc = target_components.offset_seconds;
-
-                // `convert_timezone` returns the target wall clock reinterpreted in
-                // the session zone, so shift the instant by the offset difference.
-                let instant_micros = src_timestamp;
-                let offset_as_micros_sec = (target_dst_from_utc - src_dst_from_utc) as i64;
-                let result = offset_as_micros_sec
-                    .checked_mul(MICROS_PER_SEC)
-                    .and_then(|offset| instant_micros.checked_add(offset))
-                    .filter(|result| (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(result));
-                match result {
-                    Some(result) => output.push(result),
-                    None => {
-                        ctx.set_error(
-                            output.len(),
-                            "Invalid date: converted timestamp is out of range".to_string(),
-                        );
-                        output.push(0);
-                    }
-                }
-            },
-        ),
+            }
+            fallback(target_tz, src_timestamp, ctx)
+        },
     );
 }
 
@@ -419,17 +477,15 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
         val: Value<StringType>,
         ctx: &mut EvalContext,
     ) -> Value<TimestampType> {
-        vectorize_with_builder_1_arg::<StringType, TimestampType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<StringType, TimestampType, _>(|val, output, ctx| {
             match parse_string_to_timestamp(val, ctx.func_ctx) {
                 Ok(micros) => output.push(micros),
                 Err(e) => {
-                    ctx.set_error(
-                        output.len(),
-                        format_args!("cannot parse to type `TIMESTAMP`. {}", e),
-                    );
                     output.push(0);
+                    return Err(format!("cannot parse to type `TIMESTAMP`. {}", e));
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 
@@ -448,7 +504,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
         val: Value<StringType>,
         ctx: &mut EvalContext,
     ) -> Value<TimestampTzType> {
-        vectorize_with_builder_1_arg::<StringType, TimestampTzType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<StringType, TimestampTzType, _>(|val, output, ctx| {
             match parse_timestamp_tz_with_auto(
                 val,
                 &ctx.func_ctx.tz,
@@ -456,34 +512,33 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
             ) {
                 Ok(ts_tz) => output.push(ts_tz),
                 Err(e) => {
-                    ctx.set_error(
-                        output.len(),
-                        format_args!("cannot parse to type `TIMESTAMP_TZ`. {}", e),
-                    );
                     output.push(timestamp_tz::new(0, 0));
+                    return Err(format!("cannot parse to type `TIMESTAMP_TZ`. {}", e));
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 
     registry.register_combine_nullable_2_arg::<StringType, StringType, TimestampType, _, _>(
         "to_timestamp",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<StringType, StringType, NullableType<TimestampType>>(
-            |timestamp, format, output, ctx| match string_to_format_datetime(
-                timestamp, format, ctx, true,
-            ) {
-                Ok((ts, need_null)) => {
-                    if need_null {
-                        output.push_null();
-                    } else {
-                        output.push(ts);
+        try_vectorize_with_builder_2_arg::<StringType, StringType, NullableType<TimestampType>, _>(
+            |timestamp, format, output, ctx| {
+                match string_to_format_datetime(timestamp, format, ctx, true) {
+                    Ok((ts, need_null)) => {
+                        if need_null {
+                            output.push_null();
+                        } else {
+                            output.push(ts);
+                        }
+                    }
+                    Err(e) => {
+                        output.push(0);
+                        return Err(e.to_string());
                     }
                 }
-                Err(e) => {
-                    ctx.set_error(output.len(), e.to_string());
-                    output.push(0);
-                }
+                Ok(())
             },
         ),
     );
@@ -512,7 +567,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
     registry.register_combine_nullable_2_arg::<StringType, StringType, DateType, _, _>(
         "to_date",
         |_, _, _| FunctionDomain::MayThrow,
-        vectorize_with_builder_2_arg::<StringType, StringType, NullableType<DateType>>(
+        try_vectorize_with_builder_2_arg::<StringType, StringType, NullableType<DateType>, _>(
             |date_string, format, output, ctx| {
                 if format.is_empty() {
                     output.push_null();
@@ -527,11 +582,12 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
                             output.push(days);
                         }
                         Err(e) => {
-                            ctx.set_error(output.len(), e.to_string());
                             output.push_null();
+                            return Err(e);
                         }
                     }
                 }
+                Ok(())
             },
         ),
     );
@@ -564,7 +620,7 @@ fn register_string_to_timestamp(registry: &mut FunctionRegistry) {
 
 fn parse_date_with_format(value: &str, format: &str) -> Result<i32, String> {
     let date = NaiveDate::parse_from_str(value, format).map_err(|err| err.to_string())?;
-    check_input_year(date.year()).map_err(|err| err.message().to_string())?;
+    check_input_year(date.year()).map_err(|err| err.message())?;
     check_date(i64::from(date.num_days_from_ce() - EPOCH_DAYS_FROM_CE))
 }
 
@@ -856,14 +912,15 @@ fn register_date_to_timestamp(registry: &mut FunctionRegistry) {
     );
 
     fn eval_date_to_timestamp(val: Value<DateType>, ctx: &mut EvalContext) -> Value<TimestampType> {
-        vectorize_with_builder_1_arg::<DateType, TimestampType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<DateType, TimestampType, _>(|val, output, ctx| {
             match calc_date_to_timestamp(val, &ctx.func_ctx.tz) {
                 Ok(t) => output.push(t),
                 Err(e) => {
-                    ctx.set_error(output.len(), e);
                     output.push(0);
+                    return Err(e);
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 }
@@ -894,17 +951,17 @@ fn register_date_to_timestamp_tz(registry: &mut FunctionRegistry) {
         val: Value<DateType>,
         ctx: &mut EvalContext,
     ) -> Value<TimestampTzType> {
-        vectorize_with_builder_1_arg::<DateType, TimestampTzType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<DateType, TimestampTzType, _>(|val, output, ctx| {
             let timestamp = match calc_date_to_timestamp(val, &ctx.func_ctx.tz) {
                 Ok(timestamp) => timestamp,
                 Err(err) => {
-                    ctx.set_error(output.len(), err);
                     output.push(timestamp_tz::default());
-                    return;
+                    return Err(err);
                 }
             };
             let components = components_from_timestamp(timestamp, &ctx.func_ctx.tz);
             output.push(timestamp_tz::new(timestamp, components.offset_seconds));
+            Ok(())
         })(val, ctx)
     }
 }
@@ -938,34 +995,19 @@ fn register_timestamp_to_timestamp_tz(registry: &mut FunctionRegistry) {
         val: Value<TimestampType>,
         ctx: &mut EvalContext,
     ) -> Value<TimestampTzType> {
-        vectorize_with_builder_1_arg::<TimestampType, TimestampTzType>(|val, output, ctx| {
-            let components = components_from_timestamp(val, &ctx.func_ctx.tz);
-            let offset = components.offset_seconds;
-            let Some(offset_micros) = i64::from(offset).checked_mul(MICROS_PER_SEC) else {
-                ctx.set_error(
-                    output.len(),
-                    "Invalid date: timezone offset is out of range",
-                );
-                output.push(timestamp_tz::default());
-                return;
-            };
-            let Some(timestamp) = val.checked_sub(offset_micros) else {
-                ctx.set_error(
-                    output.len(),
-                    "Invalid date: timestamp timezone value is out of range",
-                );
-                output.push(timestamp_tz::default());
-                return;
-            };
-            let timestamp = match check_timestamp(timestamp) {
+        try_vectorize_with_builder_1_arg::<TimestampType, TimestampTzType, _>(|val, output, ctx| {
+            // Both types hold the UTC instant, so the cast keeps it and only takes the offset
+            // of the session time zone at that instant.
+            let timestamp = match check_timestamp(val) {
                 Ok(timestamp) => timestamp,
                 Err(err) => {
-                    ctx.set_error(output.len(), err);
                     output.push(timestamp_tz::default());
-                    return;
+                    return Err(err);
                 }
             };
+            let offset = components_from_timestamp(timestamp, &ctx.func_ctx.tz).offset_seconds;
             output.push(timestamp_tz::new(timestamp, offset));
+            Ok(())
         })(val, ctx)
     }
 }
@@ -1102,17 +1144,15 @@ fn register_string_to_date(registry: &mut FunctionRegistry) {
     );
 
     fn eval_string_to_date(val: Value<StringType>, ctx: &mut EvalContext) -> Value<DateType> {
-        vectorize_with_builder_1_arg::<StringType, DateType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<StringType, DateType, _>(|val, output, ctx| {
             match parse_string_to_date(val, ctx.func_ctx) {
                 Ok(days) => output.push(days),
                 Err(e) => {
-                    ctx.set_error(
-                        output.len(),
-                        format_args!("cannot parse to type `DATE`. {}", e),
-                    );
                     output.push(0);
+                    return Err(format!("cannot parse to type `DATE`. {}", e));
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 }
@@ -1145,14 +1185,15 @@ fn register_timestamp_to_date(registry: &mut FunctionRegistry) {
         {
             return Value::Column(days);
         }
-        vectorize_with_builder_1_arg::<TimestampType, DateType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<TimestampType, DateType, _>(|val, output, ctx| {
             match timestamp_to_date_days(val, &ctx.func_ctx.tz) {
                 Ok(days) => output.push(days),
                 Err(err) => {
-                    ctx.set_error(output.len(), err);
                     output.push(0);
+                    return Err(err);
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 }
@@ -1221,16 +1262,17 @@ fn register_timestamp_tz_to_date(registry: &mut FunctionRegistry) {
         val: Value<TimestampTzType>,
         ctx: &mut EvalContext,
     ) -> Value<DateType> {
-        vectorize_with_builder_1_arg::<TimestampTzType, DateType>(|val, output, ctx| {
+        try_vectorize_with_builder_1_arg::<TimestampTzType, DateType, _>(|val, output, _| {
             match calc_timestamp_tz_to_date(val) {
                 Ok(i) => {
                     output.push(i);
                 }
                 Err(err) => {
-                    ctx.set_error(output.len(), err);
                     output.push(0);
+                    return Err(err);
                 }
             }
+            Ok(())
         })(val, ctx)
     }
 
@@ -1290,7 +1332,7 @@ fn normalize_date_parts(year: i64, month: i64, day: i64) -> Result<NaiveDate, St
     // bounds applied after timezone resolution.
     let year =
         i32::try_from(year).map_err(|_| "Invalid date: input year out of range".to_string())?;
-    check_input_year(year).map_err(|err| err.message().to_string())?;
+    check_input_year(year).map_err(|err| err.message())?;
     let year = i64::from(year);
     let month_offset = month
         .checked_sub(1)
@@ -1312,69 +1354,42 @@ fn normalize_date_parts(year: i64, month: i64, day: i64) -> Result<NaiveDate, St
     let date = base
         .checked_add_signed(duration)
         .ok_or_else(|| format!("Date out of range: year={year}, month={month}, day={day}"))?;
-    check_input_year(date.year()).map_err(|err| err.message().to_string())?;
+    check_input_year(date.year()).map_err(|err| err.message())?;
     Ok(date)
 }
 
 fn duration_from_time_parts(
-    ctx: &mut EvalContext,
-    row: usize,
     hour: i64,
     minute: i64,
     second: i64,
     nanosecond: i64,
-) -> Option<TimeDelta> {
-    let hour_duration = TimeDelta::try_hours(hour).or_else(|| {
-        ctx.set_error(
-            row,
-            ErrorCode::BadArguments("Timestamp hour component is out of range"),
-        );
-        None
+) -> Result<TimeDelta, String> {
+    let hour_duration = TimeDelta::try_hours(hour).ok_or_else(|| {
+        ErrorCode::BadArguments("Timestamp hour component is out of range").to_string()
     })?;
-    let minute_duration = TimeDelta::try_minutes(minute).or_else(|| {
-        ctx.set_error(
-            row,
-            ErrorCode::BadArguments("Timestamp minute component is out of range"),
-        );
-        None
+    let minute_duration = TimeDelta::try_minutes(minute).ok_or_else(|| {
+        ErrorCode::BadArguments("Timestamp minute component is out of range").to_string()
     })?;
-    let second_duration = TimeDelta::try_seconds(second).or_else(|| {
-        ctx.set_error(
-            row,
-            "Invalid date: timestamp second component is out of range",
-        );
-        None
-    })?;
+    let second_duration = TimeDelta::try_seconds(second)
+        .ok_or_else(|| "Invalid date: timestamp second component is out of range".to_string())?;
     let nano_duration = TimeDelta::nanoseconds(nanosecond);
 
     hour_duration
         .checked_add(&minute_duration)
         .and_then(|duration| duration.checked_add(&second_duration))
         .and_then(|duration| duration.checked_add(&nano_duration))
-        .or_else(|| {
-            ctx.set_error(
-                row,
-                ErrorCode::BadArguments("Timestamp components overflow"),
-            );
-            None
-        })
+        .ok_or_else(|| ErrorCode::BadArguments("Timestamp components overflow").to_string())
 }
 
-fn validate_timestamp_bounds(ctx: &mut EvalContext, row: usize, utc_micros: i64) -> Option<i64> {
+fn validate_timestamp_bounds(utc_micros: i64) -> Result<i64, String> {
     if (TIMESTAMP_MIN..=TIMESTAMP_MAX).contains(&utc_micros) {
-        Some(utc_micros)
+        Ok(utc_micros)
     } else {
-        ctx.set_error(
-            row,
-            ErrorCode::BadArguments(format!("Timestamp out of range: {utc_micros}")),
-        );
-        None
+        Err(ErrorCode::BadArguments(format!("Timestamp out of range: {utc_micros}")).to_string())
     }
 }
 
 fn timestamp_from_parts_to_micros(
-    ctx: &mut EvalContext,
-    row: usize,
     year: i64,
     month: i64,
     day: i64,
@@ -1383,36 +1398,20 @@ fn timestamp_from_parts_to_micros(
     second: i64,
     nanosecond: i64,
     tz: &Tz,
-) -> Option<i64> {
-    let base_date = match normalize_date_parts(year, month, day) {
-        Ok(date) => date,
-        Err(e) => {
-            ctx.set_error(
-                row,
-                ErrorCode::BadArguments(format!("Cannot construct timestamp: {e}")),
-            );
-            return None;
-        }
-    };
-    let duration = duration_from_time_parts(ctx, row, hour, minute, second, nanosecond)?;
+) -> Result<i64, String> {
+    let base_date = normalize_date_parts(year, month, day).map_err(|e| {
+        ErrorCode::BadArguments(format!("Cannot construct timestamp: {e}")).to_string()
+    })?;
+    let duration = duration_from_time_parts(hour, minute, second, nanosecond)?;
     let local_dt = base_date
         .and_hms_opt(0, 0, 0)
-        .and_then(|datetime| datetime.checked_add_signed(duration));
-    let local_dt = match local_dt {
-        Some(local_dt) => local_dt,
-        None => {
-            ctx.set_error(
-                row,
-                ErrorCode::BadArguments("Cannot construct timestamp: components are out of range"),
-            );
-            return None;
-        }
-    };
+        .and_then(|datetime| datetime.checked_add_signed(duration))
+        .ok_or_else(|| {
+            ErrorCode::BadArguments("Cannot construct timestamp: components are out of range")
+                .to_string()
+        })?;
 
-    if let Err(err) = check_input_year(local_dt.year()) {
-        ctx.set_error(row, err);
-        return None;
-    }
+    check_input_year(local_dt.year()).map_err(|err| err.to_string())?;
     let micros = fast_utc_from_local(
         tz,
         local_dt.year(),
@@ -1421,18 +1420,13 @@ fn timestamp_from_parts_to_micros(
         local_dt.hour() as u8,
         local_dt.minute() as u8,
         local_dt.second() as u8,
-        (local_dt.nanosecond() / 1_000) as u32,
-    );
-    match micros {
-        Some(micros) => validate_timestamp_bounds(ctx, row, micros),
-        None => {
-            ctx.set_error(
-                row,
-                ErrorCode::BadArguments("Cannot construct timestamp: local time is out of range"),
-            );
-            None
-        }
-    }
+        local_dt.nanosecond() / 1_000,
+    )
+    .ok_or_else(|| {
+        ErrorCode::BadArguments("Cannot construct timestamp: local time is out of range")
+            .to_string()
+    })?;
+    validate_timestamp_bounds(micros)
 }
 
 fn register_date_from_parts(registry: &mut FunctionRegistry) {
@@ -1442,28 +1436,29 @@ fn register_date_from_parts(registry: &mut FunctionRegistry) {
         .register_passthrough_nullable_3_arg::<Int64Type, Int64Type, Int64Type, DateType, _, _>(
             "date_from_parts",
             |_, _, _, _| FunctionDomain::MayThrow,
-            vectorize_with_builder_3_arg::<Int64Type, Int64Type, Int64Type, DateType>(
-                |year, month, day, output, ctx| match normalize_date_parts(year, month, day) {
-                    Ok(date) => {
-                        let days = date
-                            .signed_duration_since(
-                                NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch date is valid"),
-                            )
-                            .num_days();
-                        if (i64::from(DATE_MIN)..=i64::from(DATE_MAX)).contains(&days) {
-                            output.push(days as i32);
-                        } else {
-                            ctx.set_error(output.len(), format!("Date out of range: {days}"));
+            try_vectorize_with_builder_3_arg::<Int64Type, Int64Type, Int64Type, DateType, _>(
+                |year, month, day, output, _| {
+                    match normalize_date_parts(year, month, day) {
+                        Ok(date) => {
+                            let days = date
+                                .signed_duration_since(
+                                    NaiveDate::from_ymd_opt(1970, 1, 1)
+                                        .expect("epoch date is valid"),
+                                )
+                                .num_days();
+                            if (i64::from(DATE_MIN)..=i64::from(DATE_MAX)).contains(&days) {
+                                output.push(days as i32);
+                            } else {
+                                output.push(0);
+                                return Err(format!("Date out of range: {days}"));
+                            }
+                        }
+                        Err(e) => {
                             output.push(0);
+                            return Err(format!("cannot create date from parts: {e}"));
                         }
                     }
-                    Err(e) => {
-                        ctx.set_error(
-                            output.len(),
-                            format_args!("cannot create date from parts: {e}"),
-                        );
-                        output.push(0);
-                    }
+                    Ok(())
                 },
             ),
         );
@@ -1629,7 +1624,11 @@ fn build_timestamp_parts(
             match tz_str.parse::<Tz>() {
                 Ok(tz) => tz,
                 Err(e) => {
-                    ctx.set_error(ts_values.len(), format_args!("cannot parse timezone: {e}"));
+                    ctx.set_output_error(
+                        len.is_none(),
+                        idx,
+                        format_args!("cannot parse timezone: {e}"),
+                    );
                     ts_values.push(0);
                     offset_values.push(0);
                     continue;
@@ -1640,23 +1639,15 @@ fn build_timestamp_parts(
         };
 
         match timestamp_from_parts_to_micros(
-            ctx,
-            ts_values.len(),
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            nanosecond,
-            &tz,
+            year, month, day, hour, minute, second, nanosecond, &tz,
         ) {
-            Some(utc_micros) => {
+            Ok(utc_micros) => {
                 let components = components_from_timestamp(utc_micros, &tz);
                 ts_values.push(utc_micros);
                 offset_values.push(components.offset_seconds);
             }
-            None => {
+            Err(err) => {
+                ctx.set_output_error(len.is_none(), idx, err);
                 ts_values.push(0);
                 offset_values.push(0);
             }
@@ -1702,5 +1693,153 @@ fn timestamp_tz_from_parts_fn(
             ts_values[0],
             offset_values[0],
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    use chrono_tz::TZ_VARIANTS;
+    use databend_common_expression::type_check::check_function;
+    use databend_common_expression::types::DataType;
+    use databend_common_expression::types::NumberDataType;
+    use databend_common_expression::types::number::NumberDomain;
+    use databend_common_expression::*;
+
+    use super::*;
+
+    #[test]
+    fn test_convert_timezone_and_arith_domains_and_eval() {
+        const H: i64 = 3600 * MICROS_PER_SEC;
+        fn sd<T>(min: T, max: T) -> SimpleDomain<T> {
+            SimpleDomain { min, max }
+        }
+        let td = |a: &str, b: &str| StringDomain {
+            min: a.into(),
+            max: Some(b.into()),
+        };
+        let col = |id, data_type| {
+            Expr::ColumnRef(ColumnRef {
+                span: None,
+                id,
+                data_type,
+                display_name: format!("c{id}"),
+            })
+        };
+
+        let max_s = (MAX_IANA_TZ_OFFSET_MICROS / MICROS_PER_SEC) as i32;
+        for tz in TZ_VARIANTS {
+            for sec in [-2_208_988_800, 0, 15_724_800, 1_704_067_200, 4_070_908_800] {
+                assert!(offset_seconds_at(&tz, sec).is_none_or(|o| o.abs() <= max_s));
+            }
+        }
+
+        let ctx = FunctionContext::default();
+        let (feb1, feb28) = (
+            1_769_904_000 * MICROS_PER_SEC,
+            1_772_236_800 * MICROS_PER_SEC,
+        );
+        let (jan, jul) = (
+            1_735_689_600 * MICROS_PER_SEC,
+            1_751_328_000 * MICROS_PER_SEC,
+        );
+        let sp = td("America/Sao_Paulo", "America/Sao_Paulo");
+        assert_eq!(
+            convert_timezone_domain(&ctx, &sp, &sd(feb1, feb28)),
+            FunctionDomain::Domain(sd(feb1 - 3 * H, feb28 - 3 * H))
+        );
+        let ny = td("America/New_York", "America/New_York");
+        let FunctionDomain::Domain(d) = convert_timezone_domain(&ctx, &ny, &sd(jan, jul)) else {
+            panic!("expected DST domain");
+        };
+        assert!(d.min <= jan - 5 * H && d.max >= jul - 4 * H);
+        for (tz, r) in [
+            (td("Bad/Tz", "Bad/Tz"), sd(feb1, feb28)),
+            (td("America/New_York", "UTC"), sd(feb1, feb28)),
+            (sp, sd(TIMESTAMP_MIN, TIMESTAMP_MIN + 1)),
+            (
+                td("Asia/Tokyo", "Asia/Tokyo"),
+                sd(TIMESTAMP_MAX - 1, TIMESTAMP_MAX),
+            ),
+        ] {
+            assert_eq!(
+                convert_timezone_domain(&ctx, &tz, &r),
+                FunctionDomain::MayThrow
+            );
+        }
+
+        let mut reg = FunctionRegistry::empty();
+        crate::date_arithmetic::register(&mut reg);
+        super::register(&mut reg);
+        let fold = |name, ty, d0, d1| {
+            let e = check_function(
+                None,
+                name,
+                &[],
+                vec![col(0, ty), col(1, DataType::Number(NumberDataType::Int64))],
+                &reg,
+            )
+            .unwrap();
+            ConstantFolder::fold_with_domain(
+                Cow::Borrowed(&e),
+                &HashMap::from([(0, d0), (1, Domain::Number(NumberDomain::Int64(d1)))]),
+                &ctx,
+                &reg,
+            )
+            .1
+        };
+        assert_eq!(
+            fold(
+                "add_days",
+                DataType::Date,
+                Domain::Date(sd(100, 200)),
+                sd(-3, 5)
+            ),
+            Some(Domain::Date(sd(97, 205)))
+        );
+        assert_eq!(
+            fold(
+                "subtract_hours",
+                DataType::Timestamp,
+                Domain::Timestamp(sd(10 * H, 20 * H)),
+                sd(3, 3)
+            ),
+            Some(Domain::Timestamp(sd(7 * H, 17 * H)))
+        );
+
+        let eval = |tz: &str, ts: &[i64]| {
+            let c = Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::String(tz.into()),
+                data_type: DataType::String,
+            });
+            let e = check_function(
+                None,
+                "convert_timezone",
+                &[],
+                vec![c, col(0, DataType::Timestamp)],
+                &reg,
+            )
+            .unwrap();
+            let blk = DataBlock::new_from_columns(vec![Column::Timestamp(ts.to_vec().into())]);
+            Evaluator::new(&blk, &ctx, &reg)
+                .run(&e)
+                .unwrap()
+                .into_column()
+                .unwrap()
+                .into_timestamp()
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(eval("America/Sao_Paulo", &[feb1, feb28]), [
+            feb1 - 3 * H,
+            feb28 - 3 * H
+        ]);
+        assert_eq!(eval("America/New_York", &[jan, jul]), [
+            jan - 5 * H,
+            jul - 4 * H
+        ]);
     }
 }

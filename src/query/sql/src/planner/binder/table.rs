@@ -76,6 +76,7 @@ use crate::binder::CteInfo;
 use crate::binder::ExprContext;
 use crate::binder::Visibility;
 use crate::binder::conjunctions;
+use crate::binder::missing_row_access_policy_hint;
 use crate::binder::table_args::execute_subquery_for_scalar;
 use crate::optimizer::ir::SExpr;
 use crate::planner::semantic::TypeChecker;
@@ -193,6 +194,7 @@ impl Binder {
             windows: Default::default(),
             srf_info: Default::default(),
             cte_context: bind_context.cte_context.clone(),
+            recursive_cte_scope: bind_context.recursive_cte_scope.clone(),
             definition_scope: bind_context.definition_scope.clone(),
             grouping_key_scope: None,
             binding_views: bind_context.binding_views.clone(),
@@ -517,6 +519,8 @@ impl Binder {
             .filter(|_| apply_row_access_policy)
         {
             self.bind_row_access_policy(
+                database_name,
+                table_name,
                 table_index,
                 &mut bind_context,
                 scan_s_expr,
@@ -532,6 +536,8 @@ impl Binder {
 
     fn bind_row_access_policy(
         &mut self,
+        database_name: &str,
+        table_name: &str,
         table_index: IndexType,
         bind_context: &mut BindContext,
         scan_s_expr: SExpr,
@@ -561,22 +567,35 @@ impl Binder {
         let cache = SecurityPolicyCacheManager::instance();
         let meta_api = UserApiProvider::instance().get_meta_store_client();
         let tenant_clone = tenant.clone();
-        let res = cache.get_cached_or_load_sync(
-            PolicyType::RowAccessPolicy,
-            &tenant,
-            policy,
-            || async move {
-                let handler = get_row_access_policy_handler();
-                let seq_v = handler
-                    .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
-                    .await?;
-                let meta = seq_v.data;
-                Ok(RawPolicyDef {
-                    body: meta.body,
-                    args: meta.args,
-                })
-            },
-        )?;
+        let res = cache
+            .get_cached_or_load_sync(
+                PolicyType::RowAccessPolicy,
+                &tenant,
+                policy,
+                || async move {
+                    let handler = get_row_access_policy_handler();
+                    let seq_v = handler
+                        .get_row_access_policy_by_id(meta_api, &tenant_clone, policy)
+                        .await?;
+                    let meta = seq_v.data;
+                    Ok(RawPolicyDef {
+                        body: meta.body,
+                        args: meta.args,
+                    })
+                },
+            )
+            .map_err(|err| {
+                if err.code() == ErrorCode::UNKNOWN_ROW_ACCESS_POLICY {
+                    err.add_message_back(missing_row_access_policy_hint(
+                        self.dialect,
+                        database_name,
+                        table_name,
+                        policy,
+                    ))
+                } else {
+                    err
+                }
+            })?;
 
         let args_map: HashMap<&str, &Expr> = res
             .args
@@ -757,7 +776,11 @@ impl Binder {
                     }) => Ok(NavigationPoint::SnapshotID(s)),
                     _ => {
                         if let Some(executor) = &self.subquery_executor {
-                            let result = execute_subquery_for_scalar(executor, expr)?;
+                            let result = execute_subquery_for_scalar(
+                                executor,
+                                expr,
+                                &self.definition_scope,
+                            )?;
                             match result {
                                 databend_common_expression::Scalar::String(s) => {
                                     Ok(NavigationPoint::SnapshotID(s))

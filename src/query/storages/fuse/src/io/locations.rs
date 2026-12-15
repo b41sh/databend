@@ -43,6 +43,7 @@ use crate::FUSE_TBL_VECTOR_INDEX_PREFIX;
 use crate::FUSE_TBL_VECTOR_INDEX_PREFIX_V2;
 use crate::FUSE_TBL_XOR_BLOOM_INDEX_PREFIX;
 use crate::constants::FUSE_TBL_BLOCK_PREFIX;
+use crate::constants::FUSE_TBL_COLUMN_GROUP_PREFIX;
 use crate::constants::FUSE_TBL_SEGMENT_PREFIX;
 use crate::constants::FUSE_TBL_SNAPSHOT_PREFIX;
 use crate::constants::FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX;
@@ -71,6 +72,7 @@ pub struct TableMetaLocationGenerator {
     prefix: String,
 
     block_location_prefix: String,
+    column_group_location_prefix: String,
     segment_info_location_prefix: String,
     bloom_index_location_prefix: String,
     snapshot_location_prefix: String,
@@ -88,6 +90,7 @@ pub struct TableMetaLocationGenerator {
 impl TableMetaLocationGenerator {
     pub fn new(prefix: String) -> Self {
         let block_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_BLOCK_PREFIX,);
+        let column_group_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_COLUMN_GROUP_PREFIX);
         let bloom_index_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_XOR_BLOOM_INDEX_PREFIX);
         let segment_info_location_prefix = format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_PREFIX);
@@ -111,6 +114,7 @@ impl TableMetaLocationGenerator {
         Self {
             prefix,
             block_location_prefix,
+            column_group_location_prefix,
             segment_info_location_prefix,
             bloom_index_location_prefix,
             snapshot_location_prefix,
@@ -132,6 +136,10 @@ impl TableMetaLocationGenerator {
 
     pub fn block_location_prefix(&self) -> &str {
         &self.block_location_prefix
+    }
+
+    pub fn column_group_location_prefix(&self) -> &str {
+        &self.column_group_location_prefix
     }
 
     pub fn block_bloom_index_prefix(&self) -> &str {
@@ -183,6 +191,24 @@ impl TableMetaLocationGenerator {
         ((location_path, DataBlock::VERSION), part_uuid)
     }
 
+    /// Like `gen_block_location`, for a column group file, which stores some columns of a
+    /// block. Its Bloom index is named after the returned id, as a block's is.
+    pub fn gen_column_group_location(
+        &self,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> (Location, Uuid) {
+        let part_uuid = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
+        let location_path = format!(
+            "{}{}{}_v{}.parquet",
+            self.column_group_location_prefix(),
+            VACUUM2_OBJECT_KEY_PREFIX,
+            part_uuid.as_simple(),
+            DataBlock::VERSION,
+        );
+
+        ((location_path, DataBlock::VERSION), part_uuid)
+    }
+
     pub fn block_bloom_index_location(&self, block_id: &Uuid) -> Location {
         (
             format!(
@@ -196,16 +222,24 @@ impl TableMetaLocationGenerator {
     }
 
     /// Generates a new immutable vector-index bundle location for one index build,
-    /// `_i_v_v2/{index_version}/h{uuid}.index`, mirroring inverted-index V2. The
-    /// `h`-prefixed object UUID lets vacuum select candidates by name and age.
-    pub fn gen_vector_index_v2_location(&self, index_version: &str) -> Location {
+    /// `_i_v_v2/{index_version}/h{uuid}.index`, mirroring inverted-index V2.
+    ///
+    /// The `h`-prefixed object UUID carries `segment_block_timestamp`, as a block's does:
+    /// vacuum removes unreferenced objects named before its gc root, so the name must not
+    /// be older than a snapshot committed while this statement runs.
+    pub fn gen_vector_index_v2_location(
+        &self,
+        index_version: &str,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> Location {
+        let index_object_id = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         (
             format!(
                 "{}{}/{}{}.index",
                 self.vector_index_v2_location_prefix(),
                 index_version,
                 VACUUM2_OBJECT_KEY_PREFIX,
-                Uuid::now_v7().as_simple(),
+                index_object_id.as_simple(),
             ),
             u64::from(VECTOR_BUNDLE_VERSION),
         )
@@ -415,8 +449,15 @@ impl TableMetaLocationGenerator {
     ///
     /// The `h`-prefixed object UUID is independent from the data block UUID, so rebuilding the
     /// same index generation never overwrites an object still referenced by an older snapshot.
-    pub fn gen_inverted_index_v2_location(&self, index_version: &str) -> String {
-        let index_object_id = Uuid::now_v7();
+    /// It carries `segment_block_timestamp`, as a block's does: vacuum removes unreferenced
+    /// objects named before its gc root, so the name must not be older than a snapshot
+    /// committed while this statement runs.
+    pub fn gen_inverted_index_v2_location(
+        &self,
+        index_version: &str,
+        table_meta_timestamps: TableMetaTimestamps,
+    ) -> String {
+        let index_object_id = uuid_from_date_time(table_meta_timestamps.segment_block_timestamp);
         format!(
             "{}{}/{}{}.index",
             self.inverted_index_v2_location_prefix(),
@@ -531,5 +572,37 @@ mod tests {
         assert_eq!(generation.len(), 32);
         assert!(generation.chars().all(|ch| ch.is_ascii_hexdigit()));
         assert!(!first.contains("block_v4"));
+    }
+
+    /// Vacuum removes unreferenced index objects named before its gc root. A name from the
+    /// wall clock is older than a snapshot committed while the writing statement runs.
+    #[test]
+    fn test_index_v2_locations_carry_segment_block_timestamp() {
+        use chrono::Duration;
+        use databend_storages_common_table_meta::meta::try_extract_uuid_v7_timestamp_from_path;
+
+        let generator = TableMetaLocationGenerator::new("table".to_string());
+        let timestamps = TableMetaTimestamps::new(None, Duration::hours(1));
+        let expected = timestamps.segment_block_timestamp.timestamp_millis();
+        let (block, _) = generator.gen_block_location(timestamps).0;
+
+        let inverted = generator.gen_inverted_index_v2_location("version", timestamps);
+        let (vector, _) = generator.gen_vector_index_v2_location("version", timestamps);
+        for location in [&block, &inverted, &vector] {
+            let timestamp = try_extract_uuid_v7_timestamp_from_path(location)
+                .unwrap()
+                .unwrap();
+            assert_eq!(timestamp.timestamp_millis(), expected, "{location}");
+        }
+        assert_ne!(
+            inverted,
+            generator.gen_inverted_index_v2_location("version", timestamps)
+        );
+        assert_ne!(
+            vector,
+            generator
+                .gen_vector_index_v2_location("version", timestamps)
+                .0
+        );
     }
 }

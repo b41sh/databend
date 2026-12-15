@@ -19,6 +19,10 @@ pub const FUSE_OPT_KEY_BLOCK_PER_SEGMENT: &str = "block_per_segment";
 pub const FUSE_OPT_KEY_ROW_PER_BLOCK: &str = "row_per_block";
 pub const FUSE_OPT_KEY_ROW_PER_PAGE: &str = "row_per_page";
 pub const FUSE_OPT_KEY_RECLUSTER_DEPTH: &str = "recluster_depth";
+/// Bytes, all columns together, that the blocks recluster writes for a vector cluster
+/// key target, cut from 80% of it (see `BlockThresholds::vector_block_targets`).
+/// Unset, 1 GiB and up to 500,000 rows; 0, the block thresholds apply.
+pub const FUSE_OPT_KEY_VECTOR_BLOCK_SIZE: &str = "vector_block_size";
 pub const FUSE_OPT_KEY_FILE_SIZE: &str = "file_size";
 pub const FUSE_OPT_KEY_DATA_RETENTION_PERIOD_IN_HOURS: &str = "data_retention_period_in_hours";
 pub const FUSE_OPT_KEY_DATA_RETENTION_NUM_SNAPSHOTS_TO_KEEP: &str =
@@ -27,6 +31,8 @@ pub const FUSE_OPT_KEY_ENABLE_AUTO_VACUUM: &str = "enable_auto_vacuum";
 pub const FUSE_OPT_KEY_ENABLE_AUTO_ANALYZE: &str = "enable_auto_analyze";
 pub const FUSE_OPT_KEY_ENABLE_SEGMENT_ZONE_MAP: &str = "enable_segment_zone_map";
 pub const FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN: &str = "enable_virtual_column";
+/// Lets an eligible UPDATE write only the columns it changes, into a new column group file.
+pub const FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE: &str = "enable_partial_update";
 pub const FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS: &str =
     "virtual_column_max_direct_columns";
 pub const FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS: &str =
@@ -54,6 +60,10 @@ pub const FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE: &str = "string_dictionary_pa
 pub const FUSE_OPT_KEY_ROW_AVG_DEPTH_THRESHOLD: &str = "row_avg_depth_threshold";
 
 pub const FUSE_TBL_BLOCK_PREFIX: &str = "_b";
+/// Column group files, which store some columns of a block. Binaries that predate this prefix
+/// do not list it, so their vacuum never removes a group file, which they cannot see in a
+/// segment.
+pub const FUSE_TBL_COLUMN_GROUP_PREFIX: &str = "_cg";
 pub const FUSE_TBL_BLOCK_INDEX_PREFIX: &str = "_i";
 pub const FUSE_TBL_XOR_BLOOM_INDEX_PREFIX: &str = "_i_b_v2";
 pub const FUSE_TBL_SEGMENT_PREFIX: &str = "_sg";

@@ -416,6 +416,7 @@ mod tests {
             spatial_index_location: None,
             spatial_stats: None,
             vector_stats: None,
+            packed_vector_stats: None,
             virtual_path_statistics: None,
             virtual_block_meta_v2: None,
             column_groups: Vec::new(),

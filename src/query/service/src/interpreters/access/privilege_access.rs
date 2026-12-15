@@ -58,6 +58,7 @@ use databend_common_sql::plans::ModifyColumnAction;
 use databend_common_sql::plans::OptimizeCompactBlock;
 use databend_common_sql::plans::PresignAction;
 use databend_common_sql::plans::RewriteKind;
+use databend_common_sql::plans::SetScalarsOrQuery;
 use databend_common_sql::plans::ShareGrantObject;
 use databend_common_sql::plans::TagSetObject;
 use databend_common_users::BUILTIN_ROLE_ACCOUNT_ADMIN;
@@ -275,7 +276,13 @@ enum ObjectId {
 }
 
 // table functions that need `Super` privilege
-const SYSTEM_TABLE_FUNCTIONS: [&str; 3] = ["fuse_amend", "set_cache_capacity", "send_notification"];
+const SYSTEM_TABLE_FUNCTIONS: [&str; 5] = [
+    "fuse_amend",
+    "set_cache_capacity",
+    "send_notification",
+    "fuse_vacuum_drop_aggregating_index",
+    "fuse_vacuum_drop_inverted_index",
+];
 
 pub(crate) async fn validate_stage_write_access(
     ctx: Arc<QueryContext>,
@@ -671,6 +678,25 @@ impl PrivilegeAccess {
         Ok(())
     }
 
+    /// Whether the table this query resolved under the name is a temporary table.
+    ///
+    /// The queries of a session share its temporary tables, so the session may hold one under
+    /// the name of the permanent table this query resolved. Only the resolved table decides the
+    /// exemption, and resolving it here keeps the name on that table for the rest of the query.
+    async fn is_resolved_temp_table(
+        &self,
+        catalog_name: &str,
+        db_name: &str,
+        table_name: &str,
+    ) -> bool {
+        self.ctx.is_temp_table(catalog_name, db_name, table_name)
+            && self
+                .ctx
+                .get_table(catalog_name, db_name, table_name)
+                .await
+                .is_ok_and(|table| table.is_temp())
+    }
+
     async fn validate_table_access(
         &self,
         catalog_name: &str,
@@ -690,7 +716,10 @@ impl PrivilegeAccess {
 
         self.access_system_history(Some(catalog_name), Some(db_name), None, privilege)?;
 
-        if self.ctx.is_temp_table(catalog_name, db_name, table_name) {
+        if self
+            .is_resolved_temp_table(catalog_name, db_name, table_name)
+            .await
+        {
             return Ok(());
         }
 
@@ -818,7 +847,9 @@ impl PrivilegeAccess {
         // Table functions are bound in `system`; a regular table with the same name is not one.
         if catalog_name != CATALOG_DEFAULT
             || matches!(db_name, "system" | "information_schema")
-            || self.ctx.is_temp_table(catalog_name, db_name, table_name)
+            || self
+                .is_resolved_temp_table(catalog_name, db_name, table_name)
+                .await
         {
             self.validate_table_access(
                 catalog_name,
@@ -1136,7 +1167,10 @@ impl PrivilegeAccess {
         db_name: &str,
         table_name: &str,
     ) -> Result<()> {
-        if self.ctx.is_temp_table(catalog_name, db_name, table_name) {
+        if self
+            .is_resolved_temp_table(catalog_name, db_name, table_name)
+            .await
+        {
             return Ok(());
         }
 
@@ -2042,16 +2076,7 @@ impl AccessChecker for PrivilegeAccess {
                 ..
             } => {
                 match rewrite_kind {
-                    Some(RewriteKind::ShowDatabases)
-                    | Some(RewriteKind::ShowDropDatabases)
-                    | Some(RewriteKind::ShowEngines)
-                    | Some(RewriteKind::ShowFunctions)
-                    | Some(RewriteKind::ShowUserFunctions)
-                    | Some(RewriteKind::ShowDictionaries(_))
-                    | Some(RewriteKind::ShowMaterializedViews)
-                    | Some(RewriteKind::ShowTableFunctions) => {
-                        return Ok(());
-                    }
+                    // Check the SHOW target here, then check every user-supplied reference below.
                     Some(RewriteKind::ShowTables(catalog, database)) => {
                         let clg = self.ctx.get_catalog(catalog).await?;
                         let (show_db_id, table_id) = match self.convert_to_id(&tenant, &clg, database, None, false).await? {
@@ -2059,13 +2084,11 @@ impl AccessChecker for PrivilegeAccess {
                             ObjectId::Database(db_id) => { (db_id, None) }
                         };
 
-                        if has_priv(&tenant, database, None, show_db_id, table_id, grant_set, false).await? {
-                            return Ok(());
+                        if !has_priv(&tenant, database, None, show_db_id, table_id, grant_set, false).await? {
+                            let (roles_name, ownerships) =
+                                self.get_role_names_and_ownerships(&tenant).await?;
+                            check_db_tb_ownership_access(&identity, catalog, database, show_db_id, &ownerships, &roles_name)?;
                         }
-
-                        let (roles_name, ownerships) =
-                            self.get_role_names_and_ownerships(&tenant).await?;
-                        check_db_tb_ownership_access(&identity, catalog, database, show_db_id, &ownerships, &roles_name)?;
                     }
                     Some(RewriteKind::ShowStreams(database)) => {
                         let ctl = self.ctx.get_catalog(&ctl_name).await?;
@@ -2073,36 +2096,30 @@ impl AccessChecker for PrivilegeAccess {
                             ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
                             ObjectId::Database(db_id) => { (db_id, None) }
                         };
-                        if has_priv(&tenant, database, None, show_db_id, table_id, grant_set, true).await? {
-                            return Ok(());
+                        if !has_priv(&tenant, database, None, show_db_id, table_id, grant_set, true).await? {
+                            let (roles_name, ownerships) =
+                                self.get_role_names_and_ownerships(&tenant).await?;
+                            check_db_tb_ownership_access(&identity, &ctl_name, database, show_db_id, &ownerships, &roles_name)?;
                         }
-                        let (roles_name, ownerships) =
-                            self.get_role_names_and_ownerships(&tenant).await?;
-                        check_db_tb_ownership_access(&identity, &ctl_name, database, show_db_id, &ownerships, &roles_name)?;
                     }
                     Some(RewriteKind::ShowColumns(catalog_name, database, table)) => {
-                        if self.ctx.is_temp_table(catalog_name, database, table) {
-                            return Ok(());
-                        }
                         let session = self.ctx.get_current_session();
-                        if self.has_ownership(&session, &GrantObject::Table(catalog_name.clone(), database.clone(), table.clone()), false, false).await? ||
-                            self.has_ownership(&session, &GrantObject::Database(catalog_name.clone(), database.clone()), false, false).await? {
-                            return Ok(());
+                        if !self.is_resolved_temp_table(catalog_name, database, table).await
+                            && !self.has_ownership(&session, &GrantObject::Table(catalog_name.clone(), database.clone(), table.clone()), false, false).await?
+                            && !self.has_ownership(&session, &GrantObject::Database(catalog_name.clone(), database.clone()), false, false).await?
+                        {
+                            let catalog = self.ctx.get_catalog(catalog_name).await?;
+                            let (db_id, table_id) = match self.convert_to_id(&tenant, &catalog, database, Some(table), false).await? {
+                                ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
+                                ObjectId::Database(db_id) => { (db_id, None) }
+                            };
+                            if !has_priv(&tenant, database, Some(table), db_id, table_id, grant_set, false).await? {
+                                return Err(ErrorCode::PermissionDenied(format!(
+                                    "Permission denied: User {} does not have the required privileges for table '{}.{}'",
+                                    identity, database, table
+                                )));
+                            }
                         }
-                        let catalog = self.ctx.get_catalog(catalog_name).await?;
-                        let (db_id, table_id) = match self.convert_to_id(&tenant, &catalog, database, Some(table), false).await? {
-                            ObjectId::Table(db_id, table_id) => { (db_id, Some(table_id)) }
-                            ObjectId::Database(db_id) => { (db_id, None) }
-                        };
-                        let has_priv = has_priv(&tenant, database, Some(table), db_id, table_id, grant_set, false).await?;
-                        return if has_priv {
-                            Ok(())
-                        } else {
-                            Err(ErrorCode::PermissionDenied(format!(
-                                "Permission denied: User {} does not have the required privileges for table '{}.{}'",
-                                identity, database, table
-                            )))
-                        };
                     }
                     Some(RewriteKind::ShowTags) => {
                         self.validate_access(
@@ -2112,7 +2129,6 @@ impl AccessChecker for PrivilegeAccess {
                             false,
                         )
                         .await?;
-                        return Ok(());
                     }
                     Some(RewriteKind::ShowSequences) => {
                         // will check privilege in show_sequences_table
@@ -2152,7 +2168,13 @@ impl AccessChecker for PrivilegeAccess {
                             DataSourceInfo::TableSource(_) | DataSourceInfo::ResultScanSource(_) => {}
                         }
                     }
-                    if table.is_source_of_view() || table.table().is_temp() {
+                    // SHOW TAGS prints every column of system.tags and requires SUPER, checked above:
+                    // reading the table in its filter shows nothing more.
+                    let is_show_tags_table = matches!(rewrite_kind, Some(RewriteKind::ShowTags))
+                        && table.catalog() == CATALOG_DEFAULT
+                        && table.database() == "system"
+                        && table.name() == "tags";
+                    if is_show_tags_table || table.is_source_of_view() || table.table().is_temp() {
                         continue;
                     }
 
@@ -2195,7 +2217,13 @@ impl AccessChecker for PrivilegeAccess {
             Plan::ShowCreateDatabase(plan) => {
                 self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Select, false).await?
             }
-            Plan::CreateDatabase(_) | Plan::CreateDatabaseFromShare(_) => {
+            Plan::CreateDatabase(plan) => {
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::CreateDatabase)?;
+                self.validate_access(&GrantObject::Global, UserPrivilegeType::CreateDatabase, true, false)
+                    .await?;
+            }
+            Plan::CreateDatabaseFromShare(plan) => {
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::CreateDatabase)?;
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::CreateDatabase, true, false)
                     .await?;
             }
@@ -2280,7 +2308,8 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_drop_table_index_access(&plan.catalog, &plan.database, &plan.table)
                     .await?;
             }
-            Plan::CreateStage(_) => {
+            Plan::CreateStage(plan) => {
+                self.access_system_history(None, None, Some(&plan.stage_info.stage_name), UserPrivilegeType::Write)?;
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, true, false)
                     .await?;
             }
@@ -2449,7 +2478,7 @@ impl AccessChecker for PrivilegeAccess {
                 self.validate_db_access(&plan.catalog, &plan.database, UserPrivilegeType::Drop, false).await?;
             }
             Plan::RenameTable(plan) => {
-                if self.ctx.is_temp_table(&plan.catalog, &plan.database, &plan.table) {
+                if self.is_resolved_temp_table(&plan.catalog, &plan.database, &plan.table).await {
                     return Ok(());
                 }
                 // You must have ALTER and DROP privileges for the original table,
@@ -2692,7 +2721,8 @@ impl AccessChecker for PrivilegeAccess {
                 } else {
                     vec![UserPrivilegeType::Insert]
                 };
-                for target in plan.whens.iter().flat_map(|when| when.intos.iter()).chain(plan.opt_else.as_ref().into_iter().flat_map(|e| e.intos.iter())) {
+                // The unconditional form (INSERT ALL INTO ... SELECT ...) keeps its targets in `plan.intos`.
+                for target in plan.whens.iter().flat_map(|when| when.intos.iter()).chain(plan.opt_else.as_ref().into_iter().flat_map(|e| e.intos.iter())).chain(plan.intos.iter()) {
                     for privilege in target_table_privileges.clone() {
                         self.validate_table_access(&target.catalog, &target.database, &target.table, privilege, false, false).await?;
                     }
@@ -2759,6 +2789,8 @@ impl AccessChecker for PrivilegeAccess {
                 }
             }
             Plan::CreateView(plan) => {
+                // Also covers CREATE OR REPLACE VIEW.
+                self.access_system_history(Some(&plan.catalog), Some(&plan.database), None, UserPrivilegeType::Create)?;
                 let mut planner = Planner::new(self.ctx.clone()).with_definition_scope(DefinitionScope::in_namespace(
                     plan.catalog.clone(),
                     plan.database.clone(),
@@ -2892,6 +2924,9 @@ impl AccessChecker for PrivilegeAccess {
                     self.validate_access(&GrantObject::Global, UserPrivilegeType::Super, current_role_only, false)
                         .await?;
                 }
+                if let SetScalarsOrQuery::Query(query) = &plan.values {
+                    self.check(ctx, query).await?;
+                }
             }
             Plan::Unset(plan) => {
                 use databend_common_ast::ast::SetType;
@@ -2916,8 +2951,14 @@ impl AccessChecker for PrivilegeAccess {
                     .await?;
             }
 
-            Plan::RenameDatabase(_)
-            | Plan::RevertTable(_)
+            Plan::RenameDatabase(plan) => {
+                for entity in &plan.entities {
+                    self.access_system_history(Some(&entity.catalog), Some(&entity.new_database), None, UserPrivilegeType::Alter)?;
+                }
+                self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)
+                    .await?;
+            }
+            Plan::RevertTable(_)
             | Plan::AlterRole(_)
             | Plan::AlterUser(_) => {
                 self.validate_access(&GrantObject::Global, UserPrivilegeType::Alter, false, false)
@@ -2929,7 +2970,15 @@ impl AccessChecker for PrivilegeAccess {
             }
             Plan::CopyIntoTable(plan) => {
                 self.validate_stage_access(&plan.stage_table_info.stage_info, UserPrivilegeType::Read).await?;
-                self.validate_table_access(plan.catalog_info.catalog_name(), &plan.database_name, &plan.table_name, UserPrivilegeType::Insert, false, false).await?;
+                // INSERT OVERWRITE from a stage or a stage attachment is bound to CopyIntoTable instead of Insert.
+                let target_table_privileges = if plan.write_mode.is_overwrite() {
+                    vec![UserPrivilegeType::Insert, UserPrivilegeType::Delete]
+                } else {
+                    vec![UserPrivilegeType::Insert]
+                };
+                for privilege in target_table_privileges {
+                    self.validate_table_access(plan.catalog_info.catalog_name(), &plan.database_name, &plan.table_name, privilege, false, false).await?;
+                }
                 if plan.enable_schema_evolution && plan.query.is_none() && !plan.no_file_to_copy {
                     self.validate_table_access(
                         plan.catalog_info.catalog_name(),

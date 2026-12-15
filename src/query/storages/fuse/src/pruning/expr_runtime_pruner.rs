@@ -152,7 +152,28 @@ impl RuntimeStatsPruner {
         self.should_prune(part.columns_stat.as_ref(), part.nums_rows)
     }
 
+    pub fn is_always_false(&self) -> bool {
+        self.exprs.iter().any(|entry| {
+            matches!(
+                entry.expr,
+                Expr::Constant(Constant {
+                    scalar: Scalar::Boolean(false),
+                    ..
+                })
+            )
+        })
+    }
+
     pub fn should_prune(&self, column_stats: Option<&StatisticsOfColumns>, rows: usize) -> bool {
+        self.should_prune_with_parts(column_stats, rows, 1)
+    }
+
+    pub fn should_prune_with_parts(
+        &self,
+        column_stats: Option<&StatisticsOfColumns>,
+        rows: usize,
+        parts: usize,
+    ) -> bool {
         let _profile_guard =
             ProfileGuard::new(ProfileStatisticsName::RuntimeFilterInlistMinMaxTime);
         for entry in self.exprs.iter() {
@@ -162,16 +183,20 @@ impl RuntimeStatsPruner {
                 &self.table_schema,
                 &entry.expr,
                 column_stats,
+                rows as u64,
             );
             let elapsed = start.elapsed();
             entry.stats.record_inlist_min_max(
                 elapsed.as_nanos() as u64,
                 if should_prune { rows as u64 } else { 0 },
-                if should_prune { 1 } else { 0 },
+                if should_prune { parts as u64 } else { 0 },
             );
 
             if should_prune {
-                Profile::record_usize_profile(ProfileStatisticsName::RuntimeFilterPruneParts, 1);
+                Profile::record_usize_profile(
+                    ProfileStatisticsName::RuntimeFilterPruneParts,
+                    parts,
+                );
                 return true;
             }
         }
@@ -221,6 +246,7 @@ impl ExprRuntimePruner {
                 &self.table_schema,
                 filter,
                 part.columns_stat.as_ref(),
+                part.nums_rows as u64,
             );
 
             if !should_prune
@@ -287,6 +313,7 @@ fn prune_by_statistics(
     table_schema: &TableSchemaRef,
     filter: &Expr<String>,
     column_stats: Option<&StatisticsOfColumns>,
+    row_count: u64,
 ) -> bool {
     if matches!(
         filter,
@@ -309,10 +336,10 @@ fn prune_by_statistics(
             && let Some(stat) = stats.get(&column_ids[0])
         {
             let stats = vec![stat];
-            let domain = statistics_to_domain(stats, ty);
+            let domain = statistics_to_domain(stats, ty, Some(row_count));
 
             let mut input_domains = HashMap::new();
-            input_domains.insert(name.to_string(), domain.clone());
+            input_domains.insert(name.to_string(), domain);
 
             let (new_expr, _) = ConstantFolder::fold_with_domain(
                 Cow::Borrowed(filter),
@@ -340,15 +367,19 @@ fn prune_by_statistics(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use databend_common_base::base::tokio;
+    use databend_common_catalog::runtime_filter_info::RuntimeFilterStats;
     use databend_common_expression::ColumnId;
     use databend_common_expression::ColumnRef;
+    use databend_common_expression::Constant;
     use databend_common_expression::DataBlock;
     use databend_common_expression::Expr;
     use databend_common_expression::FromData;
+    use databend_common_expression::Scalar;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_common_expression::TableSchema;
@@ -744,7 +775,7 @@ mod tests {
                     None,
                     "eq",
                     &[],
-                    &[column.clone(), constant],
+                    vec![column.clone(), constant],
                     &BUILTIN_FUNCTIONS,
                 )
             })
@@ -754,7 +785,7 @@ mod tests {
             return Ok(eq_exprs[0].clone());
         }
 
-        check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)
+        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)
     }
 
     fn min_max_expr(column_name: &str, min: i32, max: i32) -> Result<Expr<String>> {
@@ -775,9 +806,15 @@ mod tests {
             data_type: DataType::Number(NumberDataType::Int32),
         });
 
-        let gte = check_function(None, "gte", &[], &[column.clone(), min], &BUILTIN_FUNCTIONS)?;
-        let lte = check_function(None, "lte", &[], &[column, max], &BUILTIN_FUNCTIONS)?;
-        check_function(None, "and_filters", &[], &[gte, lte], &BUILTIN_FUNCTIONS)
+        let gte = check_function(
+            None,
+            "gte",
+            &[],
+            vec![column.clone(), min],
+            &BUILTIN_FUNCTIONS,
+        )?;
+        let lte = check_function(None, "lte", &[], vec![column, max], &BUILTIN_FUNCTIONS)?;
+        check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
     }
 
     fn plus_expr(column_name: &str, value: i32) -> Result<Expr<String>> {
@@ -792,7 +829,7 @@ mod tests {
             scalar: Scalar::Number(NumberScalar::Int32(value)),
             data_type: DataType::Number(NumberDataType::Int32),
         });
-        check_function(None, "plus", &[], &[column, value], &BUILTIN_FUNCTIONS)
+        check_function(None, "plus", &[], vec![column, value], &BUILTIN_FUNCTIONS)
     }
 
     fn inlist_expr_plus(column_name: &str, add: i32, value: i64) -> Result<Expr<String>> {
@@ -802,7 +839,7 @@ mod tests {
             scalar: Scalar::Number(NumberScalar::Int64(value)),
             data_type: DataType::Number(NumberDataType::Int64),
         });
-        check_function(None, "eq", &[], &[probe_expr, value], &BUILTIN_FUNCTIONS)
+        check_function(None, "eq", &[], vec![probe_expr, value], &BUILTIN_FUNCTIONS)
     }
 
     fn min_max_expr_plus(column_name: &str, add: i32, min: i64, max: i64) -> Result<Expr<String>> {
@@ -821,11 +858,11 @@ mod tests {
             None,
             "gte",
             &[],
-            &[probe_expr.clone(), min],
+            vec![probe_expr.clone(), min],
             &BUILTIN_FUNCTIONS,
         )?;
-        let lte = check_function(None, "lte", &[], &[probe_expr, max], &BUILTIN_FUNCTIONS)?;
-        check_function(None, "and_filters", &[], &[gte, lte], &BUILTIN_FUNCTIONS)
+        let lte = check_function(None, "lte", &[], vec![probe_expr, max], &BUILTIN_FUNCTIONS)?;
+        check_function(None, "and_filters", &[], vec![gte, lte], &BUILTIN_FUNCTIONS)
     }
 
     async fn write_bloom_index(
@@ -985,7 +1022,7 @@ mod tests {
                     None,
                     "eq",
                     &[],
-                    &[column.clone(), constant],
+                    vec![column.clone(), constant],
                     &BUILTIN_FUNCTIONS,
                 )
             })
@@ -995,6 +1032,88 @@ mod tests {
             return Ok(eq_exprs[0].clone());
         }
 
-        check_function(None, "or_filters", &[], &eq_exprs, &BUILTIN_FUNCTIONS)
+        check_function(None, "or_filters", &[], eq_exprs, &BUILTIN_FUNCTIONS)
+    }
+
+    #[test]
+    fn test_runtime_stats_pruner_always_false_and_one_sided_range() -> Result<()> {
+        let schema = Arc::new(TableSchema::new(vec![TableField::new(
+            "ts",
+            TableDataType::Timestamp,
+        )]));
+        let col_id = schema.column_id_of("ts")?;
+        let mk_entry = |id, expr| RuntimeFilterExpr {
+            filter_id: id,
+            kind: RuntimeFilterExprKind::MinMax,
+            inlist_value_count: 0,
+            expr,
+            stats: Arc::new(RuntimeFilterStats::default()),
+        };
+        let const_bool = |v| {
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Boolean(v),
+                data_type: DataType::Boolean,
+            })
+        };
+
+        let false_pruner = RuntimeStatsPruner::new(
+            FunctionContext::default(),
+            schema.clone(),
+            vec![mk_entry(0, const_bool(false))],
+        );
+        assert!(false_pruner.is_always_false() && false_pruner.should_prune(None, 0));
+        let true_pruner = RuntimeStatsPruner::new(
+            FunctionContext::default(),
+            schema.clone(),
+            vec![mk_entry(0, const_bool(true))],
+        );
+        assert!(!true_pruner.is_always_false());
+
+        let col_ref = Expr::ColumnRef(ColumnRef {
+            span: None,
+            id: "ts".to_string(),
+            data_type: DataType::Timestamp,
+            display_name: "ts".to_string(),
+        });
+        let bound = |v| {
+            Expr::Constant(Constant {
+                span: None,
+                scalar: Scalar::Timestamp(v),
+                data_type: DataType::Timestamp,
+            })
+        };
+        let pruner = RuntimeStatsPruner::new(FunctionContext::default(), schema, vec![
+            mk_entry(
+                0,
+                check_function(
+                    None,
+                    "gte",
+                    &[],
+                    vec![col_ref.clone(), bound(1_000)],
+                    &BUILTIN_FUNCTIONS,
+                )?,
+            ),
+            mk_entry(
+                1,
+                check_function(
+                    None,
+                    "lt",
+                    &[],
+                    vec![col_ref, bound(2_000)],
+                    &BUILTIN_FUNCTIONS,
+                )?,
+            ),
+        ]);
+        let stats = |lo, hi| {
+            HashMap::from([(
+                col_id,
+                ColumnStatistics::new(Scalar::Timestamp(lo), Scalar::Timestamp(hi), 0, 0, None),
+            )])
+        };
+        assert!(pruner.should_prune(Some(&stats(100, 999)), 100));
+        assert!(pruner.should_prune(Some(&stats(2_000, 2_500)), 100));
+        assert!(!pruner.should_prune(Some(&stats(950, 1_050)), 100));
+        Ok(())
     }
 }

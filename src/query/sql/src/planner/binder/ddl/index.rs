@@ -491,7 +491,7 @@ impl Binder {
                             "value `{value}` is invalid index tokenizer",
                         )));
                     }
-                    options.insert(INVERTED_INDEX_OPT_TOKENIZER.to_string(), value.to_string());
+                    options.insert(INVERTED_INDEX_OPT_TOKENIZER.to_string(), value);
                 }
                 INVERTED_INDEX_OPT_FILTERS => {
                     let raw_filters: Vec<&str> = value.split(',').collect();
@@ -505,10 +505,7 @@ impl Binder {
                         }
                         filters.push(filter);
                     }
-                    options.insert(
-                        INVERTED_INDEX_OPT_FILTERS.to_string(),
-                        filters.join(",").to_string(),
-                    );
+                    options.insert(INVERTED_INDEX_OPT_FILTERS.to_string(), filters.join(","));
                 }
                 INVERTED_INDEX_OPT_INDEX_RECORD => {
                     if !is_valid_index_record_values(&value) {
@@ -529,7 +526,7 @@ impl Binder {
                             "value `{value}` is invalid index mode option, must be one of: normal, decompose",
                         )));
                     }
-                    options.insert(INVERTED_INDEX_OPT_MODE.to_string(), value.to_string());
+                    options.insert(INVERTED_INDEX_OPT_MODE.to_string(), value);
                 }
                 INVERTED_INDEX_OPT_USER_DICTIONARY => {
                     // A stage location: case must be preserved.
@@ -660,7 +657,7 @@ impl Binder {
                     }
                     options.insert(
                         VECTOR_INDEX_OPT_DISTANCE.to_string(),
-                        distances.into_iter().join(",").to_string(),
+                        distances.into_iter().join(","),
                     );
                 }
                 VECTOR_INDEX_OPT_REFINE => {
@@ -747,8 +744,15 @@ impl Binder {
             self.normalize_object_identifier_triple(catalog, database, table);
 
         let table = self.ctx.get_table(&catalog, &database, &table).await?;
-        if is_materialized_view_engine(table.engine()) {
+        let is_materialized_view = is_materialized_view_engine(table.engine());
+        if is_materialized_view {
             self.check_materialized_view_license()?;
+        }
+        if table.is_read_only() && !is_materialized_view {
+            return Err(ErrorCode::UnsupportedIndex(format!(
+                "Table {} is read-only, dropping index not allowed",
+                table.name()
+            )));
         }
         if !table.support_index() {
             return Err(ErrorCode::UnsupportedIndex(format!(
@@ -783,7 +787,7 @@ impl Binder {
             catalog,
             database,
             table,
-            limit: _,
+            limit,
         } = stmt;
 
         let (catalog, database, table) =
@@ -797,6 +801,7 @@ impl Binder {
             table,
             index_name,
             segment_locs: None,
+            limit: *limit,
         };
         Ok(Plan::RefreshTableIndex(Box::new(plan)))
     }

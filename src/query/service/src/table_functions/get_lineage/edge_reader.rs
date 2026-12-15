@@ -30,10 +30,9 @@ use databend_common_expression::Expr;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableSchema;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberScalar;
-use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline::core::always_callback;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use futures::TryStreamExt;
@@ -110,6 +109,8 @@ pub(crate) enum LineageObjectType {
     Table,
     View,
     MaterializedView,
+    /// Shown for a dynamic table, which the lineage history records as `TABLE`.
+    DynamicTable,
     Stage,
 }
 
@@ -131,6 +132,7 @@ impl LineageObjectType {
             Self::Table => "TABLE",
             Self::View => "VIEW",
             Self::MaterializedView => "MATERIALIZED_VIEW",
+            Self::DynamicTable => "DYNAMIC_TABLE",
             Self::Stage => "STAGE",
         }
     }
@@ -379,28 +381,22 @@ pub(super) fn build_key_filter(
     let predicates = keys
         .iter()
         .map(|key| {
-            check_function(
-                None,
-                "eq",
-                &[],
-                &[
-                    column_expr(),
-                    Expr::Constant(Constant {
-                        span: None,
-                        scalar: Scalar::String(key.clone()),
-                        data_type: DataType::String,
-                    }),
-                ],
-                &BUILTIN_FUNCTIONS,
-            )
+            local_fn!("eq").call(vec![
+                column_expr(),
+                Expr::Constant(Constant {
+                    span: None,
+                    scalar: Scalar::String(key.clone()),
+                    data_type: DataType::String,
+                }),
+            ])
         })
         .collect::<Result<Vec<_>>>()?;
     let filter = if predicates.len() == 1 {
         predicates[0].clone()
     } else {
-        check_function(None, "or_filters", &[], &predicates, &BUILTIN_FUNCTIONS)?
+        local_fn!("or_filters").call(predicates)?
     };
-    let inverted_filter = check_function(None, "not", &[], &[filter.clone()], &BUILTIN_FUNCTIONS)?;
+    let inverted_filter = local_fn!("not").call(vec![filter.clone()])?;
     Ok(Filters {
         filter: filter.as_remote_expr(),
         inverted_filter: inverted_filter.as_remote_expr(),

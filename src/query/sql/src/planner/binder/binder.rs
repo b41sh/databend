@@ -99,9 +99,6 @@ pub struct Binder {
     /// The `ExpressionScanContext` is used to store the information of
     /// expression scan and hash join build cache.
     pub expression_scan_context: ExpressionScanContext,
-    /// Name of the recursive CTE whose recursive branch is currently being bound.
-    /// Only that CTE should treat self references as `RecursiveCteScan`.
-    pub bind_recursive_cte: Option<String>,
     pub m_cte_table_name: HashMap<String, String>,
     /// Binder-local table instances that take precedence over catalog resolution.
     pub pre_resolved_tables: HashMap<(String, String, String), Arc<dyn Table>>,
@@ -118,6 +115,47 @@ pub struct Binder {
     pub enable_materialized_view_rewrite: bool,
 
     pub subquery_executor: Option<Arc<dyn QueryExecutor>>,
+}
+
+/// Rejects `unquoted_ident_case_sensitive = 1` with `quoted_ident_case_sensitive = 0`.
+///
+/// In that combination a quoted identifier is matched less strictly than an unquoted
+/// one: `DIV` names `DIV`, but `"DIV"` names `div`. No other database works this way,
+/// and SQL text that code writes from resolved names cannot always be read back as the
+/// same names, so the combination is not supported. Statements that inspect or change
+/// settings still run, so that a session can leave the combination.
+pub(crate) fn check_supported_ident_case_settings(
+    ctx: &dyn TableContext,
+    stmt: &Statement,
+) -> Result<()> {
+    if is_settings_statement(stmt) {
+        return Ok(());
+    }
+    let settings = ctx.get_settings();
+    if settings.get_unquoted_ident_case_sensitive()?
+        && !settings.get_quoted_ident_case_sensitive()?
+        && !settings.get_allow_unsupported_ident_case_settings()?
+    {
+        return Err(ErrorCode::InvalidArgument(
+            "unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0 is not \
+             supported: a quoted identifier would be matched less strictly than an unquoted \
+             one. Migrate by hand: choose a supported combination of these settings, and \
+             rename the objects that cannot be named with it. Setting \
+             allow_unsupported_ident_case_settings = 1 skips this check, but the behavior is \
+             then undefined, with no guarantee across versions.",
+        ));
+    }
+    Ok(())
+}
+
+fn is_settings_statement(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::SetStmt { .. }
+        | Statement::UnSetStmt { .. }
+        | Statement::ShowSettings { .. } => true,
+        Statement::StatementWithSettings { stmt, .. } => is_settings_statement(stmt),
+        _ => false,
+    }
 }
 
 impl Binder {
@@ -143,7 +181,6 @@ impl Binder {
             name_resolution_ctx,
             metadata,
             expression_scan_context: ExpressionScanContext::new(),
-            bind_recursive_cte: None,
             m_cte_table_name: HashMap::new(),
             pre_resolved_tables: HashMap::new(),
             pre_resolved_mv_bindings: MVSourceBindings::new(),
@@ -191,6 +228,7 @@ impl Binder {
     #[async_backtrace::framed]
     #[fastrace::trace]
     pub async fn bind(mut self, stmt: &Statement) -> Result<Plan> {
+        check_supported_ident_case_settings(self.ctx.as_ref(), stmt)?;
         let start = Instant::now();
         self.ctx
             .set_status_info("[SQL-BINDER] Binding SQL statement");
@@ -968,10 +1006,6 @@ impl Binder {
         )?;
         let (scalar, _) = *type_checker.resolve(expr)?;
         Ok(scalar)
-    }
-
-    pub fn set_bind_recursive_cte(&mut self, val: Option<String>) {
-        self.bind_recursive_cte = val;
     }
 
     pub fn recursive_cte_column_type(data_type: &DataType) -> DataType {

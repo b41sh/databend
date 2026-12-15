@@ -307,7 +307,7 @@ impl ShowCreateTableInterpreter {
                     let field = schema.field_of_column_id(*column_id)?;
                     column_names.push(field.name().to_string());
                 }
-                let column_names_str = column_names.join(", ").to_string();
+                let column_names_str = column_names.join(", ");
                 let mut options = Vec::with_capacity(index_field.options.len());
                 for (key, value) in index_field.options.iter() {
                     if is_internal_table_index_option(key) {
@@ -329,7 +329,7 @@ impl ShowCreateTableInterpreter {
                     column_names_str
                 );
                 if !options.is_empty() {
-                    let options_str = options.join(", ").to_string();
+                    let options_str = options.join(", ");
                     index_str.push(' ');
                     index_str.push_str(&options_str);
                 }
@@ -404,7 +404,9 @@ impl ShowCreateTableInterpreter {
             table_create_sql.push_str(&Self::format_table_options(options));
         }
 
-        if engine != "ICEBERG" && !table_info.is_shared() {
+        // CREATE DYNAMIC TABLE has no location clause: the location comes from the
+        // database defaults, so printing it would make the statement unparsable.
+        if engine != "ICEBERG" && engine != DYNAMIC_TABLE_ENGINE && !table_info.is_shared() {
             if let Some(sp) = &table_info.meta.storage_params {
                 table_create_sql.push_str(format!(" '{}' ", sp).as_str());
             }

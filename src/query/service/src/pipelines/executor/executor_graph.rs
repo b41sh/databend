@@ -564,7 +564,7 @@ impl ScheduleQueue {
         debug_assert!(!context.has_task());
 
         while let Some(processor) = self.async_queue.pop_front() {
-            let query_id = processor.graph.get_query_id().clone();
+            let query_id = processor.graph.get_query_id();
             Self::schedule_async_task(
                 processor,
                 query_id,
@@ -576,11 +576,14 @@ impl ScheduleQueue {
         }
 
         if !self.sync_queue.is_empty() {
-            self.schedule_sync(global, context);
-        }
-
-        if !self.sync_queue.is_empty() {
-            self.schedule_tail(global, context);
+            if global.has_completed_async_tasks() && context.should_yield_for_async() {
+                self.schedule_tail(global, context);
+            } else {
+                self.schedule_sync(global, context);
+                if !self.sync_queue.is_empty() {
+                    self.schedule_tail(global, context);
+                }
+            }
         }
     }
 
@@ -607,11 +610,11 @@ impl ScheduleQueue {
                 graph,
                 process_future,
             );
-            executor.async_runtime.spawn(
-                tracking_payload.clone().tracking(processor_task).in_span(
+            executor
+                .async_runtime
+                .spawn(tracking_payload.tracking(processor_task).in_span(
                     Span::enter_with_local_parent(std::any::type_name::<ProcessorAsyncTask>()),
-                ),
-            );
+                ));
         }
     }
 
@@ -1026,14 +1029,14 @@ impl Debug for ScheduleQueue {
             for item in &self.sync_queue {
                 sync_queue.push(QueueItem {
                     id: item.processor.id().index(),
-                    name: item.processor.name().to_string(),
+                    name: item.processor.name(),
                 })
             }
 
             for item in &self.async_queue {
                 async_queue.push(QueueItem {
                     id: item.processor.id().index(),
-                    name: item.processor.name().to_string(),
+                    name: item.processor.name(),
                 })
             }
 

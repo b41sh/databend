@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use databend_common_config::GlobalConfig;
 use databend_common_config::InnerConfig;
@@ -25,11 +26,10 @@ use databend_common_exception::Result;
 use databend_common_meta_app::principal::UserSettingValue;
 use databend_common_meta_app::storage::S3StorageClass;
 use databend_common_meta_app::storage::StorageParams;
-use once_cell::sync::OnceCell;
 
 use super::settings_getter_setter::SpillFileFormat;
 
-static DEFAULT_SETTINGS: OnceCell<Arc<DefaultSettings>> = OnceCell::new();
+static DEFAULT_SETTINGS: OnceLock<Arc<DefaultSettings>> = OnceLock::new();
 
 // Default value of cost factor settings
 #[allow(dead_code)]
@@ -268,16 +268,15 @@ impl DefaultSettings {
                     range: Some(SettingRange::Numeric(1..=1024)),
                 }),
                 ("storage_io_min_bytes_for_seek", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(48),
-                    desc: "Sets the minimum byte size of data that must be read from storage in a single I/O operation \
-                when seeking a new location in the data file.",
+                    value: UserSettingValue::UInt64(256 * 1024),
+                    desc: "Sets the maximum byte gap between two storage ranges that can be coalesced into a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
                 }),
                 ("storage_io_max_page_bytes_for_read", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(512 * 1024),
-                    desc: "Sets the maximum byte size of data pages that can be read from storage in a single I/O operation.",
+                    value: UserSettingValue::UInt64(8 * 1024 * 1024),
+                    desc: "Sets the maximum byte size of coalesced column ranges that can be read from storage in a single I/O operation.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),
@@ -415,6 +414,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("allow_unsupported_ident_case_settings", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(0),
+                    desc: "Set to 1 to allow unquoted_ident_case_sensitive = 1 with quoted_ident_case_sensitive = 0, which is not supported: its behavior is undefined and can change in any version.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("sql_dialect", DefaultSettingValue {
                     value: UserSettingValue::String("PostgreSQL".to_owned()),
                     desc: "Sets the SQL dialect. Available values include \"PostgreSQL\", \"MySQL\",  \"Experimental\", \"Prql\", and \"Hive\".",
@@ -532,7 +538,7 @@ impl DefaultSettings {
                     desc: "Set the number of partitions for join spilling. Default value is 4, it means 2^4 partitions.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
-                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                    range: Some(SettingRange::Numeric(0..=16)),
                 }),
                 ("join_spilling_buffer_threshold_per_proc_mb", DefaultSettingValue {
                     value: UserSettingValue::UInt64(512),
@@ -1003,6 +1009,13 @@ impl DefaultSettings {
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
                 }),
+                ("enable_partial_update_dual_write", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Makes an UPDATE of a table with enable_partial_update also rewrite each changed block whole, so that binaries before v1.2.964, which do not know column groups, can still read the table after a rollback. Turn off once rolling back is no longer needed.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
                 ("enable_compact_after_write", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
                     desc: "Enables compact after write(copy/insert/replace-into/merge-into), need more memory.",
@@ -1061,7 +1074,7 @@ impl DefaultSettings {
                 }),
                 ("enable_recluster_inverted_index_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(1),
-                    desc: "Reuse compatible inverted indexes during horizontal multiway recluster.",
+                    desc: "Reuse compatible inverted indexes during recluster.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1069,6 +1082,13 @@ impl DefaultSettings {
                 ("enable_recluster_multiway_merge", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "Enable streaming multiway merge for horizontal recluster MergeBlocks tasks.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=1)),
+                }),
+                ("enable_range_recluster", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(1),
+                    desc: "Enable range-partitioned streaming execution for linear RECLUSTER FINAL.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=1)),
@@ -1684,7 +1704,7 @@ impl DefaultSettings {
                     range: None,
                 }),
                 ("enable_condition_cache", DefaultSettingValue {
-                    value: UserSettingValue::UInt64(0),
+                    value: UserSettingValue::UInt64(1),
                     desc: "Enable to cache the granules of a block where a prewhere filter selects rows",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
@@ -1707,6 +1727,13 @@ impl DefaultSettings {
                 ("vector_search_ef", DefaultSettingValue {
                     value: UserSettingValue::UInt64(0),
                     desc: "HNSW search candidate list size of vector index queries; never smaller than the candidate count. 0 uses 4 * candidate count.",
+                    mode: SettingMode::Both,
+                    scope: SettingScope::Both,
+                    range: Some(SettingRange::Numeric(0..=u64::MAX)),
+                }),
+                ("vector_index_build_threshold", DefaultSettingValue {
+                    value: UserSettingValue::UInt64(10000),
+                    desc: "Build vector indexes at this row count or when the block is full for compaction, whichever comes first. Set to 0 to index all blocks.",
                     mode: SettingMode::Both,
                     scope: SettingScope::Both,
                     range: Some(SettingRange::Numeric(0..=u64::MAX)),

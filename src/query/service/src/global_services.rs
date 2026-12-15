@@ -83,6 +83,8 @@ impl GlobalServices {
         ee_mode: bool,
     ) -> Result<()> {
         StackTrace::pre_load_symbol();
+        // Fail at startup, not at the first query, if a `local_fn!` names no builtin function.
+        databend_common_functions::local::resolve_local_functions();
 
         // app name format: node_id[0..7]@cluster_id
         let app_name_shuffle = format!("databend-query-{}", config.query.common.cluster_id);
@@ -291,7 +293,7 @@ impl GlobalServices {
         let tenant = config.query.tenant_id.tenant_name().to_string();
         let workload_mgr = Arc::new(WorkloadMgr::create(meta_store, &tenant)?);
         GlobalInstance::set(workload_mgr.clone());
-        GlobalInstance::set(WorkloadGroupResourceManager::new(workload_mgr.clone()));
+        GlobalInstance::set(WorkloadGroupResourceManager::new(workload_mgr));
         Ok(())
     }
 }

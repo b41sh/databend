@@ -140,11 +140,6 @@ impl MutationExpression {
                     !column_entry.is_stream_column()
                 });
 
-                // Add source table columns to required columns.
-                for column_index in source_context.column_set().iter() {
-                    required_columns.insert(*column_index);
-                }
-
                 // When there is "update *" or "insert *", prepare all source columns.
                 let all_source_columns = Self::all_source_columns(
                     *has_star_clause,
@@ -184,11 +179,15 @@ impl MutationExpression {
                 target_s_expr =
                     Self::update_target_scan(&target_s_expr, is_lazy_table, update_stream_columns)?;
 
+                if !is_lazy_table && *mutation_strategy != MutationStrategy::NotMatchedOnly {
+                    required_columns.extend(target_context.column_set());
+                }
+
                 // Construct join, we use _row_id to check duplicate join rows.
                 let (join_s_expr, bind_context) = binder
                     .bind_merge_into_join(
                         bind_context,
-                        target_context.clone(),
+                        target_context,
                         source_context,
                         target_s_expr,
                         source_s_expr,
@@ -201,12 +200,6 @@ impl MutationExpression {
                         JoinCondition::On(Box::new(match_expr.clone())),
                     )
                     .await?;
-
-                if !is_lazy_table {
-                    for column_index in bind_context.column_set().iter() {
-                        required_columns.insert(*column_index);
-                    }
-                }
 
                 Ok(MutationExpressionBindResult {
                     input: join_s_expr,
@@ -458,24 +451,18 @@ impl MutationExpression {
         for (field_idx, field) in default_target_table_schema.fields.iter().enumerate() {
             let column = match name_map.get(field.name()) {
                 None => {
-                    return Err(ErrorCode::SemanticError(
-                        format!(
-                            "Column `{}` is not found in the mutation source output",
-                            field.name
-                        )
-                        .to_string(),
-                    ));
+                    return Err(ErrorCode::SemanticError(format!(
+                        "Column `{}` is not found in the mutation source output",
+                        field.name
+                    )));
                 }
                 Some(indices) => {
                     if indices.len() != 1 {
-                        return Err(ErrorCode::SemanticError(
-                            format!(
-                                "There should be only one column `{}` in the mutation source output, but we get {}",
-                                field.name,
-                                indices.len()
-                            )
-                            .to_string(),
-                        ));
+                        return Err(ErrorCode::SemanticError(format!(
+                            "There should be only one column `{}` in the mutation source output, but we get {}",
+                            field.name,
+                            indices.len()
+                        )));
                     }
 
                     indices[0].clone()
@@ -484,7 +471,7 @@ impl MutationExpression {
             let column = ColumnBindingBuilder::new(
                 field.name.to_string(),
                 column.index,
-                column.data_type.clone(),
+                column.data_type,
                 Visibility::Visible,
             )
             .build();
@@ -607,8 +594,8 @@ impl Binder {
         mutation_type: MutationType,
     ) -> Result<Symbol> {
         let row_id_column_binding = InternalColumnBinding {
-            database_name: Some(target_table_identifier.database_name().clone()),
-            table_name: Some(target_table_identifier.table_name().clone()),
+            database_name: Some(target_table_identifier.database_name()),
+            table_name: Some(target_table_identifier.table_name()),
             internal_column: InternalColumn {
                 column_name: ROW_ID_COL_NAME.to_string(),
                 column_type: InternalColumnType::RowId,

@@ -180,7 +180,7 @@ impl Settings {
     }
 
     unsafe fn unchecked_set_setting(&self, k: String, v: String) -> Result<()> {
-        let (key, value) = DefaultSettings::convert_value(k.clone(), v)?;
+        let (key, value) = DefaultSettings::convert_value(k, v)?;
 
         if key == "sandbox_tenant" {
             log::info!("switch sandbox tenant to {}", value);
@@ -388,6 +388,10 @@ impl Settings {
 
     pub fn get_quoted_ident_case_sensitive(&self) -> Result<bool> {
         Ok(self.try_get_u64("quoted_ident_case_sensitive")? != 0)
+    }
+
+    pub fn get_allow_unsupported_ident_case_settings(&self) -> Result<bool> {
+        Ok(self.try_get_u64("allow_unsupported_ident_case_settings")? != 0)
     }
 
     pub fn get_max_result_rows(&self) -> Result<u64> {
@@ -766,6 +770,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_materialized_view_rewrite")? != 0)
     }
 
+    pub fn get_enable_partial_update_dual_write(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
+    }
+
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_compact_after_write")? != 0)
     }
@@ -817,6 +825,10 @@ impl Settings {
 
     pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
+    }
+
+    pub fn get_enable_range_recluster(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_range_recluster")? != 0)
     }
 
     pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
@@ -1098,6 +1110,14 @@ impl Settings {
 
     pub fn get_vector_search_ef(&self) -> Result<u64> {
         self.try_get_u64("vector_search_ef")
+    }
+
+    pub fn get_vector_index_build_threshold(&self) -> Result<u64> {
+        self.try_get_u64("vector_index_build_threshold")
+    }
+
+    pub fn set_vector_index_build_threshold(&self, val: u64) -> Result<()> {
+        self.try_set_u64("vector_index_build_threshold", val)
     }
 
     pub fn get_enable_distributed_pruning(&self) -> Result<bool> {

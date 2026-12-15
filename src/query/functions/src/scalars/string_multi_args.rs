@@ -85,7 +85,7 @@ pub fn register(registry: &mut FunctionRegistry) {
             },
             eval: FunctionEval::Scalar {
                 calc_domain: Box::new(FunctionDomain::Full),
-                eval: Box::new(PassthroughNullable(concat_fn)),
+                eval: Box::new(PassthroughNullable(concat_fn, DataType::String)),
                 derive_stat: None,
             },
         }))
@@ -113,7 +113,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 max: None,
                             }))
                         }),
-                        eval: scalar_evaluator(|args, _| {
+                        eval: scalar_evaluator(|args, ctx| {
                             let len = args.iter().find_map(|arg| match arg {
                                 Value::Column(col) => Some(col.len()),
                                 _ => None,
@@ -124,11 +124,19 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 .collect::<Vec<_>>();
 
                             let size = len.unwrap_or(1);
+                            let active_rows = string_active_rows(len, ctx);
+                            let inactive = |idx: usize| {
+                                active_rows.as_ref().is_some_and(|rows| !rows.get_bit(idx))
+                            };
                             let mut builder = StringColumnBuilder::with_capacity(size);
 
                             match &args[0] {
                                 Value::Scalar(sep) => {
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            continue;
+                                        }
                                         for (arg_index, arg) in args.iter().skip(1).enumerate() {
                                             if arg_index != 0 {
                                                 builder.put_str(sep);
@@ -140,6 +148,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                                 }
                                 Value::Column(c) => {
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            continue;
+                                        }
                                         for (arg_index, arg) in args.iter().skip(1).enumerate() {
                                             if arg_index != 0 {
                                                 builder.put_str(unsafe { c.index_unchecked(idx) });
@@ -179,7 +191,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                     },
                     eval: FunctionEval::Scalar {
                         calc_domain: Box::new(FunctionDomain::Full),
-                        eval: scalar_evaluator(|args, _| {
+                        eval: scalar_evaluator(|args, ctx| {
                             type T = NullableType<StringType>;
                             let len = args.iter().find_map(|arg| match arg {
                                 Value::Column(col) => Some(col.len()),
@@ -187,6 +199,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                             });
 
                             let size = len.unwrap_or(1);
+                            let active_rows = string_active_rows(len, ctx);
+                            let inactive = |idx: usize| {
+                                active_rows.as_ref().is_some_and(|rows| !rows.get_bit(idx))
+                            };
                             let new_args = args
                                 .iter()
                                 .map(|arg| arg.try_downcast::<T>().unwrap())
@@ -202,6 +218,10 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     nullable_builder.validity.extend_constant(size, true);
 
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            continue;
+                                        }
                                         for (i, s) in new_args
                                             .iter()
                                             .skip(1)
@@ -221,6 +241,11 @@ pub fn register(registry: &mut FunctionRegistry) {
                                     let validity = &mut nullable_builder.validity;
 
                                     for idx in 0..size {
+                                        if inactive(idx) {
+                                            builder.commit_row();
+                                            validity.push(false);
+                                            continue;
+                                        }
                                         unsafe {
                                             match new_args[0].index_unchecked(idx) {
                                                 Some(sep) => {
@@ -391,7 +416,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                             local_re = Some(re);
                         }
                         Err(err) => {
-                            ctx.set_error(builder.len(), err);
+                            ctx.set_output_error(len.is_none(), idx, err);
                             builder.push_default();
                             continue;
                         }
@@ -403,7 +428,7 @@ pub fn register(registry: &mut FunctionRegistry) {
                 let captures = re.captures_iter(source).last();
                 if let Some(captures) = &captures
                     && name_list.len() + 1 > captures.len() {
-                        ctx.set_error(builder.len(), "Not enough group names in regexp_extract");
+                        ctx.set_output_error(len.is_none(), idx, "Not enough group names in regexp_extract");
                         builder.push_default();
                         continue;
                     }
@@ -547,7 +572,7 @@ pub fn register(registry: &mut FunctionRegistry) {
 
         Some(Arc::new(Function::with_passthrough_nullable(
             signature,
-            FunctionDomain::Full,
+            FunctionDomain::MayThrow,
             char_fn,
             None,
             has_null,
@@ -592,7 +617,7 @@ fn regexp_extract_all(
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     builder.push_default();
                     continue;
                 }
@@ -604,11 +629,12 @@ fn regexp_extract_all(
             .unwrap_or_else(|| local_re.as_ref().unwrap());
         let mut row = StringColumnBuilder::with_capacity(0);
         if group > 9 {
-            ctx.set_error(builder.len(), "Group index must be between 0 and 9!");
+            ctx.set_output_error(len.is_none(), idx, "Group index must be between 0 and 9!");
         }
         for caps in re.captures_iter(source) {
             if group >= caps.len() {
-                ctx.set_error(
+                ctx.set_output_error(
+                    len.is_none(),
                     builder.len(),
                     format!(
                         "Pattern has {} groups. Cannot access group {}",
@@ -672,7 +698,7 @@ fn inner_regexp_extract(
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     continue;
                 }
@@ -683,7 +709,7 @@ fn inner_regexp_extract(
             .unwrap_or_else(|| local_re.as_ref().unwrap());
         if let Some(caps) = re.captures(source) {
             if group > 9 {
-                ctx.set_error(builder.len(), "Group index must be between 0 and 9!");
+                ctx.set_output_error(len.is_none(), idx, "Group index must be between 0 and 9!");
                 builder.put_str("");
             } else if let Some(ma) = caps.get(group) {
                 builder.put_str(ma.as_str());
@@ -699,7 +725,14 @@ fn inner_regexp_extract(
     }
 }
 
-fn concat_fn(args: &[Value<AnyType>], _: &mut EvalContext) -> Value<AnyType> {
+// Rows of a column call that the caller reads, `None` if it reads all of them.
+// Rows outside it (e.g. rows of a `CASE` branch that select another branch)
+// get an empty string, so a wide argument is not copied into every row.
+fn string_active_rows(len: Option<usize>, ctx: &EvalContext) -> Option<Bitmap> {
+    len.and_then(|_| PartialEvalPolicy::SkipInactiveRows.active_rows(ctx))
+}
+
+fn concat_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
     let len = args.iter().find_map(|arg| match arg {
         Value::Column(col) => Some(col.len()),
         _ => None,
@@ -710,8 +743,13 @@ fn concat_fn(args: &[Value<AnyType>], _: &mut EvalContext) -> Value<AnyType> {
         .collect::<Vec<_>>();
 
     let size = len.unwrap_or(1);
+    let active_rows = string_active_rows(len, ctx);
     let mut builder = StringColumnBuilder::with_capacity(size);
     for idx in 0..size {
+        if active_rows.as_ref().is_some_and(|rows| !rows.get_bit(idx)) {
+            builder.commit_row();
+            continue;
+        }
         for arg in &args {
             builder.put_str(unsafe { arg.index_unchecked(idx) });
         }
@@ -805,7 +843,7 @@ fn regexp_instr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyT
             .map(|mt_arg| unsafe { mt_arg.index_unchecked(idx) });
 
         if let Err(err) = regexp::validate_regexp_arguments("regexp_instr", pos, occur, ro) {
-            ctx.set_error(builder.len(), err);
+            ctx.set_output_error(len.is_none(), idx, err);
             builder.push(0);
             continue;
         }
@@ -822,7 +860,7 @@ fn regexp_instr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyT
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     builder.push(0);
                     continue;
                 }
@@ -905,7 +943,7 @@ fn regexp_like_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyTy
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     builder.push(false);
                     continue;
                 }
@@ -986,7 +1024,7 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
         if let Some(occur) = occur
             && occur < 0
         {
-            ctx.set_error(builder.len(), format!(
+            ctx.set_output_error(len.is_none(), idx, format!(
                     "Incorrect arguments to regexp_replace: occurrence must not be negative, but got {}",
                     occur
                 ));
@@ -995,7 +1033,7 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
         }
 
         if let Err(err) = regexp::validate_regexp_arguments("regexp_replace", pos, None, None) {
-            ctx.set_error(builder.len(), err);
+            ctx.set_output_error(len.is_none(), idx, err);
             StringType::push_default(&mut builder);
             continue;
         }
@@ -1012,7 +1050,7 @@ fn regexp_replace_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<An
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     continue;
                 }
@@ -1097,7 +1135,7 @@ fn regexp_substr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<Any
             .map(|mt_arg| unsafe { mt_arg.index_unchecked(idx) });
 
         if let Err(err) = regexp::validate_regexp_arguments("regexp_substr", pos, occur, None) {
-            ctx.set_error(builder.len(), err);
+            ctx.set_output_error(len.is_none(), idx, err);
             StringType::push_default(&mut builder);
             validity.push(false);
             continue;
@@ -1119,7 +1157,7 @@ fn regexp_substr_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<Any
                     local_re = Some(re);
                 }
                 Err(err) => {
-                    ctx.set_error(builder.len(), err);
+                    ctx.set_output_error(len.is_none(), idx, err);
                     StringType::push_default(&mut builder);
                     validity.push(false);
                     continue;
@@ -1180,7 +1218,11 @@ fn char_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
             if val < 0 || val > u32::MAX as i64 {
                 builder.put_str("");
                 builder.commit_row();
-                ctx.set_error(row, "Invalid character code in the CHR input");
+                ctx.set_output_error(
+                    len.is_none(),
+                    row,
+                    "Invalid character code in the CHR input",
+                );
                 continue 'F;
             }
 
@@ -1189,7 +1231,11 @@ fn char_fn(args: &[Value<AnyType>], ctx: &mut EvalContext) -> Value<AnyType> {
             } else {
                 builder.put_str("");
                 builder.commit_row();
-                ctx.set_error(row, "Invalid character code in the CHR input");
+                ctx.set_output_error(
+                    len.is_none(),
+                    row,
+                    "Invalid character code in the CHR input",
+                );
                 continue 'F;
             }
         }

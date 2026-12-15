@@ -171,12 +171,7 @@ impl SessionManager {
         };
 
         let session_ctx = SessionContext::try_create(settings, typ.clone(), user)?;
-        let session = Session::try_create(
-            id.clone(),
-            typ.clone(),
-            Box::new(session_ctx),
-            mysql_conn_id,
-        )?;
+        let session = Session::try_create(id, typ, Box::new(session_ctx), mysql_conn_id)?;
 
         Ok(session)
     }
@@ -305,7 +300,9 @@ impl SessionManager {
             let active_sessions = active_sessions.read().values().cloned().collect::<Vec<_>>();
             for weak_ptr in &active_sessions {
                 if let Some(active_session) = weak_ptr.upgrade() {
-                    active_session.force_kill_session();
+                    active_session.force_kill_session(ErrorCode::ServerShutdown(
+                        "Query interrupted because the server is shutting down",
+                    ));
                 }
             }
         }
@@ -538,7 +535,7 @@ impl SessionManager {
             };
 
             if query_id == &session_query_id {
-                session.force_kill_query(ErrorCode::AbortedQuery(
+                session.force_kill_query(ErrorCode::QueryKilledForMemory(
                     "Query interrupted due to memory contention.",
                 ));
                 return true;
@@ -569,7 +566,7 @@ impl SessionManager {
                     all_temp_tables.push((
                         format!(
                             "{}/{}",
-                            session.get_current_user()?.name.clone(),
+                            session.get_current_user()?.name,
                             session.id.clone()
                         ),
                         session.typ.read().clone(),

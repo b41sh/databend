@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -45,10 +46,12 @@ use tokio::task::JoinHandle;
 use crate::TableContext;
 use crate::io::FuseCaches;
 use crate::io::SegmentsIO;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::build_virtual_segment_schema;
 use crate::io::read_segment_stats;
 use crate::operations::CompactOptions;
+use crate::statistics::ColumnDefaults;
 use crate::statistics::reducers::generate_virtual_column_statistics;
 use crate::statistics::reducers::merge_statistics_mut;
 use crate::statistics::same_partition;
@@ -81,6 +84,8 @@ pub struct SegmentCompactMutator {
     cluster_key_info: Option<ClusterKeyInfo>,
     pub(crate) partition_key_count: usize,
     pub(crate) partition_key_id: Option<u32>,
+    /// Named in the error of a missing segment file.
+    file_owner: Arc<TableFileOwner>,
     table_meta_timestamps: TableMetaTimestamps,
 }
 
@@ -92,6 +97,7 @@ impl SegmentCompactMutator {
         operator: Operator,
         cluster_key_info: Option<ClusterKeyInfo>,
         table_meta_timestamps: TableMetaTimestamps,
+        file_owner: Arc<TableFileOwner>,
     ) -> Result<Self> {
         Ok(Self {
             ctx,
@@ -102,6 +108,7 @@ impl SegmentCompactMutator {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
+            file_owner,
             table_meta_timestamps,
         })
     }
@@ -119,13 +126,15 @@ impl SegmentCompactMutator {
         let select_begin = Instant::now();
 
         let base_segments = &self.compact_params.base_snapshot.segments;
-        if base_segments.len() <= 1 {
+        // A single segment can still need its summary completed.
+        if base_segments.is_empty() {
             return Ok(false);
         }
 
         // prepare compactor
         let schema = Arc::new(self.compact_params.base_snapshot.schema.clone());
         let settings = self.ctx.get_settings();
+        let column_defaults = Arc::new(ColumnDefaults::new(self.ctx.clone(), schema.clone()));
         let mut compactor = SegmentCompactor::new(
             self.compact_params.block_per_seg as u64,
             self.cluster_key_info.clone(),
@@ -136,6 +145,8 @@ impl SegmentCompactMutator {
             &self.location_generator,
             self.table_meta_timestamps,
             self.ctx.cache_policy(),
+            self.file_owner.clone(),
+            column_defaults,
         );
         compactor.partition_key_count = self.partition_key_count;
         compactor.partition_key_id = self.partition_key_id;
@@ -168,6 +179,8 @@ pub struct SegmentCompactor<'a> {
     cluster_key_info: Option<ClusterKeyInfo>,
     partition_key_count: usize,
     partition_key_id: Option<u32>,
+    /// Named in the error of a missing segment file.
+    file_owner: Arc<TableFileOwner>,
     // fragmented segment collected so far, it will be reset to empty if compaction occurs
     fragmented_segments: Vec<SegmentEntry>,
     // state which keep the number of blocks of all the fragmented segment collected so far,
@@ -198,6 +211,11 @@ impl<'a> SegmentCompactor<'a> {
         location_generator: &'a TableMetaLocationGenerator,
         table_meta_timestamps: TableMetaTimestamps,
         cache_policy: CachePolicy,
+        file_owner: Arc<TableFileOwner>,
+        // Completes the summaries of the source segments from their blocks, such as
+        // segments written before ADD COLUMN: before they are merged, and by rewriting a
+        // segment that compaction would leave as it is.
+        column_defaults: Arc<ColumnDefaults>,
     ) -> Self {
         let merge_tasks = MergeTasks {
             operator: operator.clone(),
@@ -205,6 +223,7 @@ impl<'a> SegmentCompactor<'a> {
             io_permits: Arc::new(Semaphore::new(max_io_requests)),
             decode_permits: Arc::new(Semaphore::new(max_threads)),
             cluster_key_info: cluster_key_info.clone(),
+            column_defaults,
             capacity: max_threads,
             stats_read_window: max_io_requests,
             in_flight: VecDeque::new(),
@@ -216,6 +235,7 @@ impl<'a> SegmentCompactor<'a> {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
+            file_owner,
             accumulated_num_blocks: 0,
             num_planned: 0,
             fragmented_segments: vec![],
@@ -295,7 +315,11 @@ impl<'a> SegmentCompactor<'a> {
             .into_iter()
             .enumerate()
             .rev()
-            .map(|(idx, segment)| segment.map(|segment| (chunk_start + idx, segment)))
+            .map(|(idx, segment)| {
+                segment
+                    .map(|segment| (chunk_start + idx, segment))
+                    .map_err(|err| self.file_owner.missing_file_error("Segment file", err))
+            })
             .collect::<Result<Vec<_>>>()?;
             if let Some(key_id) = key_id {
                 chunk.sort_by(|a, b| {
@@ -353,7 +377,11 @@ impl<'a> SegmentCompactor<'a> {
         let total_blocks = self.accumulated_num_blocks + num_blocks_current_segment;
         if total_blocks >= 2 * self.threshold {
             // Adding this segment would exceed the target range. Flush the
-            // pending fragments and leave this segment unchanged.
+            // pending fragments, then this segment alone: it stays unchanged
+            // unless its summary can be completed.
+            self.compact_fragments().await?;
+            self.fragmented_segments
+                .push((segment_idx, segment_info, location.clone()));
             return self.compact_fragments().await;
         }
 
@@ -376,12 +404,18 @@ impl<'a> SegmentCompactor<'a> {
         let fragments = std::mem::take(&mut self.fragmented_segments);
         self.accumulated_num_blocks = 0;
 
-        // A single fragment stays unchanged in the base snapshot.
-        if fragments.len() == 1 {
+        // A single fragment stays unchanged in the base snapshot, unless its summary
+        // lacks a column: it is rewritten if its blocks complete the summary, such as
+        // a segment written before ADD COLUMN.
+        if fragments.len() == 1
+            && self
+                .merge_tasks
+                .column_defaults
+                .is_complete(&fragments[0].1.summary)
+        {
             return Ok(());
         }
 
-        self.compacted_state.num_fragments_compacted += fragments.len();
         let location = self
             .location_generator
             .gen_segment_info_location(self.table_meta_timestamps, false);
@@ -392,6 +426,10 @@ impl<'a> SegmentCompactor<'a> {
     }
 
     fn apply_merge_result(&mut self, result: MergeResult) {
+        let Some(location) = result.location else {
+            return;
+        };
+        self.compacted_state.num_fragments_compacted += result.indexes.len();
         merge_statistics_mut(
             &mut self.compacted_state.removed_statistics,
             &result.statistics,
@@ -400,11 +438,11 @@ impl<'a> SegmentCompactor<'a> {
         let replace_idx = *result.indexes.iter().min().expect("nonempty merge group");
         self.compacted_state
             .replaced_segments
-            .insert(replace_idx, (result.location.clone(), SegmentInfo::VERSION));
+            .insert(replace_idx, location.clone());
         self.compacted_state
             .removed_segment_indexes
             .extend(result.indexes.into_iter().filter(|idx| *idx != replace_idx));
-        self.compacted_state.new_segment_paths.push(result.location);
+        self.compacted_state.new_segment_paths.push(location.0);
     }
 }
 
@@ -422,6 +460,8 @@ struct MergeTasks {
     // and deserializes input statistics on the IO runtime, outside this budget.
     decode_permits: Arc<Semaphore>,
     cluster_key_info: Option<ClusterKeyInfo>,
+    // Completes the summaries of the source segments from their blocks.
+    column_defaults: Arc<ColumnDefaults>,
     // Merge groups executed concurrently.
     capacity: usize,
     // Stats reads queued by one merge group.
@@ -436,11 +476,14 @@ struct DecodedGroup {
     statistics: Statistics,
     // All source statistics locations, or None if any source has no file.
     stats_locations: Option<Vec<(Location, usize)>>,
+    // Whether a source summary was completed from its blocks.
+    completed: bool,
 }
 
 struct MergeResult {
     indexes: Vec<usize>,
-    location: String,
+    // None if nothing was written: a single segment had nothing to complete.
+    location: Option<Location>,
     statistics: Statistics,
 }
 
@@ -464,6 +507,7 @@ impl MergeTasks {
             fragments,
             location,
             self.cluster_key_info.clone(),
+            self.column_defaults.clone(),
             self.io_permits.clone(),
             self.stats_read_window,
             self.decode_permits.clone(),
@@ -476,6 +520,7 @@ impl MergeTasks {
     async fn decode_fragments(
         fragments: Vec<SegmentEntry>,
         cluster_key_info: Option<ClusterKeyInfo>,
+        column_defaults: Arc<ColumnDefaults>,
         decode_permits: Arc<Semaphore>,
     ) -> Result<DecodedGroup> {
         // Decode in parallel. Acquire before spawning to bound blocking work.
@@ -507,16 +552,19 @@ impl MergeTasks {
             .collect::<Result<Vec<_>>>()?;
         // All decode permits have been released before assembly acquires one;
         // this also works with a single CPU permit.
-        let (blocks, statistics, stats_locations) = run_cpu(decode_permits, move || {
+        let (blocks, statistics, stats_locations, completed) = run_cpu(decode_permits, move || {
             let block_count = decoded.iter().map(|(_, blocks)| blocks.len()).sum();
             let mut blocks = Vec::with_capacity(block_count);
             let mut virtual_inputs = Vec::with_capacity(block_count);
             let mut statistics = Statistics::default();
             // A merged stats file is only valid if every source has stats.
             let mut stats_locations = Some(Vec::new());
+            let mut completed = false;
             // try_join_all preserves source order, independently of decode completion.
             for (segment, segment_blocks) in decoded {
-                merge_statistics_mut(&mut statistics, &segment.summary, cluster_key_info.as_ref());
+                let summary = column_defaults.segment_summary(&segment.summary, &segment_blocks);
+                completed |= matches!(summary, Cow::Owned(_));
+                merge_statistics_mut(&mut statistics, &summary, cluster_key_info.as_ref());
                 let virtual_schema = segment.summary.virtual_segment_schema.clone().map(Arc::new);
                 virtual_inputs.extend((0..segment_blocks.len()).map(|_| {
                     VirtualBlockInput::Existing {
@@ -548,13 +596,14 @@ impl MergeTasks {
             } else {
                 None
             };
-            Ok((blocks, statistics, stats_locations))
+            Ok((blocks, statistics, stats_locations, completed))
         })
         .await?;
         Ok(DecodedGroup {
             blocks,
             statistics,
             stats_locations,
+            completed,
         })
     }
 
@@ -564,6 +613,7 @@ impl MergeTasks {
         fragments: Vec<SegmentEntry>,
         location: String,
         cluster_key_info: Option<ClusterKeyInfo>,
+        column_defaults: Arc<ColumnDefaults>,
         io_permits: Arc<Semaphore>,
         stats_read_window: usize,
         decode_permits: Arc<Semaphore>,
@@ -573,7 +623,22 @@ impl MergeTasks {
             blocks,
             mut statistics,
             stats_locations,
-        } = Self::decode_fragments(fragments, cluster_key_info, decode_permits.clone()).await?;
+            completed,
+        } = Self::decode_fragments(
+            fragments,
+            cluster_key_info,
+            column_defaults,
+            decode_permits.clone(),
+        )
+        .await?;
+        // A single segment is rewritten only to complete its summary.
+        if indexes.len() == 1 && !completed {
+            return Ok(MergeResult {
+                indexes,
+                location: None,
+                statistics,
+            });
+        }
         let stats = if let Some(stats_locations) = stats_locations {
             Some(
                 Self::read_source_stats(
@@ -589,7 +654,7 @@ impl MergeTasks {
             None
         };
         let output_location = location.clone();
-        let (segment_data, cached_segment, stats_output, statistics) =
+        let (segment_data, cached_segment, stats_output, statistics, segment_location) =
             run_cpu(decode_permits, move || {
                 let mut stats_output = None;
                 if let Some(sources) = stats {
@@ -618,7 +683,8 @@ impl MergeTasks {
                     .is_enabled()
                     .then(|| CompactSegmentInfo::from_reader(segment_data.as_slice()))
                     .transpose()?;
-                Ok((segment_data, cached_segment, stats_output, new_segment.summary))
+                let segment_location = new_segment.location(output_location);
+                Ok((segment_data, cached_segment, stats_output, new_segment.summary, segment_location))
             }).await?;
         Self::write_outputs(
             &operator,
@@ -630,7 +696,7 @@ impl MergeTasks {
         .await?;
         Ok(MergeResult {
             indexes,
-            location,
+            location: Some(segment_location),
             statistics,
         })
     }

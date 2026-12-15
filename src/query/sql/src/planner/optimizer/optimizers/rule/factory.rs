@@ -22,6 +22,7 @@ use crate::optimizer::optimizers::rule::RuleCommuteJoin;
 use crate::optimizer::optimizers::rule::RuleCommuteJoinBaseTable;
 use crate::optimizer::optimizers::rule::RuleDeduplicateSort;
 use crate::optimizer::optimizers::rule::RuleEagerAggregation;
+use crate::optimizer::optimizers::rule::RuleEliminateConstantJoin;
 use crate::optimizer::optimizers::rule::RuleEliminateFilter;
 use crate::optimizer::optimizers::rule::RuleEliminateSelfJoin;
 use crate::optimizer::optimizers::rule::RuleEliminateSort;
@@ -127,7 +128,7 @@ impl RuleFactory {
             RuleID::MergeEvalScalar => Ok(Box::new(RuleMergeEvalScalar::new())),
             RuleID::MergeFilter => Ok(Box::new(RuleMergeFilter::new())),
             RuleID::NormalizeScalarFilter => Ok(Box::new(RuleNormalizeScalarFilter::new())),
-            RuleID::GroupingSetsToUnion => Ok(Box::new(RuleGroupingSetsToUnion::new(ctx.clone()))),
+            RuleID::GroupingSetsToUnion => Ok(Box::new(RuleGroupingSetsToUnion::new(ctx))),
             RuleID::HierarchicalGroupingSetsToUnion => {
                 Ok(Box::new(RuleHierarchicalGroupingSetsToUnion::new(ctx)))
             }
@@ -135,8 +136,13 @@ impl RuleFactory {
                 ctx.get_stat_context().clone(),
                 ctx.get_function_context().query_specific_values.clone(),
             ))),
+            RuleID::EliminateConstantJoin => Ok(Box::new(RuleEliminateConstantJoin::new(
+                metadata,
+                ctx.get_function_context().clone(),
+            ))),
             RuleID::SplitGroupedCountDistinct => Ok(Box::new(RuleSplitGroupedCountDistinct::new(
                 ctx.get_stat_context().clone(),
+                metadata,
             ))),
             RuleID::CommuteJoin => Ok(Box::new(RuleCommuteJoin::new(
                 ctx.get_stat_context().clone(),

@@ -64,10 +64,12 @@ use crate::io::FuseCaches;
 use crate::io::SegmentCache;
 use crate::io::SegmentInfoReader;
 use crate::io::SegmentStatsReader;
+use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::operations::acquire_task_permit;
 use crate::operations::analyze::AnalyzeAccumulator;
 use crate::operations::analyze::AnalyzeOptions;
+use crate::statistics::ColumnDefaults;
 
 /// Which statistics one ANALYZE run collects, and from where.
 ///
@@ -192,8 +194,10 @@ pub struct SegmentAnalyzer {
     storage_format: FuseStorageFormat,
     segment_cache: SegmentCache,
     segment_reader: SegmentInfoReader,
+    file_owner: Arc<TableFileOwner>,
     stats_reader: SegmentStatsReader,
     cluster_key_info: Option<ClusterKeyInfo>,
+    column_defaults: ColumnDefaults,
 }
 
 impl SegmentAnalyzer {
@@ -209,6 +213,7 @@ impl SegmentAnalyzer {
             table.create_block_reader(ctx.clone(), projection, CachePolicy::READ_ONLY)?;
         let dal = table.get_operator();
         let max_threads = ctx.get_settings().get_max_threads()? as usize;
+        let column_defaults = ColumnDefaults::new(ctx.clone(), table_schema.clone());
         Ok(Arc::new(Self {
             policy: Arc::new(policy),
             io_request_semaphore: Arc::new(Semaphore::new(std::cmp::max(max_threads * 2, 10))),
@@ -219,9 +224,11 @@ impl SegmentAnalyzer {
                 .segments
                 .with_policy(ctx.cache_policy()),
             segment_reader: SegmentInfoReader::new(dal.clone(), table_schema),
+            file_owner: table.file_owner(),
             stats_reader: SegmentStatsReader::new(dal.clone()),
             dal,
             cluster_key_info: table.cluster_key_info(),
+            column_defaults,
         }))
     }
 
@@ -235,8 +242,18 @@ impl SegmentAnalyzer {
     #[async_backtrace::framed]
     pub async fn analyze(&self, location: &Location, acc: &mut AnalyzeAccumulator) -> Result<()> {
         let segment = self.read_segment(location).await?;
+        // A summary that lacks a column is completed from the blocks for the snapshot
+        // summary only. The segment keeps its summary: a clone shares the segment, and can
+        // give the column another default.
+        let blocks = match self.column_defaults.is_complete(&segment.summary) {
+            true => Vec::new(),
+            false => segment.block_metas()?,
+        };
+        let summary = self
+            .column_defaults
+            .segment_summary(&segment.summary, &blocks);
         acc.segment_stats
-            .fold(&segment.summary, self.cluster_key_info.as_ref());
+            .fold(&summary, self.cluster_key_info.as_ref());
         if location.1 < 2 {
             // Legacy segments carry no block statistics at all.
             acc.unstats_rows += segment.summary.row_count;
@@ -293,7 +310,7 @@ impl SegmentAnalyzer {
 
     async fn read_segment(&self, location: &Location) -> Result<Arc<CompactSegmentInfo>> {
         self.segment_cache
-            .get(&self.segment_reader, location.clone())
+            .get_for_table(&self.file_owner, &self.segment_reader, location)
             .await
     }
 

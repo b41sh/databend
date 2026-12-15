@@ -46,9 +46,9 @@ use databend_common_expression::ROW_ID_COL_NAME;
 use databend_common_expression::RemoteExpr;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
-use databend_common_expression::type_check::check_function;
 use databend_common_expression::types::DataType;
 use databend_common_functions::BUILTIN_FUNCTIONS;
+use databend_common_functions::local_fn;
 use databend_common_pipeline_transforms::TransformPipelineHelper;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
 use databend_common_pipeline_transforms::columns::TransformAddInternalColumns;
@@ -62,7 +62,6 @@ use databend_common_sql::Metadata;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::TableInternalColumn;
-use databend_common_sql::TypeCheck;
 use databend_common_sql::VirtualColumn;
 use databend_common_sql::binder::INTERNAL_COLUMN_FACTORY;
 use databend_common_sql::evaluator::BlockOperator;
@@ -70,7 +69,6 @@ use databend_common_sql::executor::cast_expr_to_non_null_boolean;
 use databend_common_sql::executor::table_read_plan::ToReadDataSourcePlan;
 use databend_common_sql::plans::FunctionCall;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::operations::need_reserve_block_info;
 use rand::distributions::Bernoulli;
 use rand::distributions::Distribution;
 use rand::thread_rng;
@@ -420,10 +418,10 @@ impl PhysicalPlanBuilder {
                 // if there is a prewhere optimization,
                 // we can prune `PhysicalScan`'s output schema.
                 if prewhere.output_columns.contains(index) {
-                    name_mapping.insert(column.name().to_string(), index.to_string());
+                    name_mapping.insert(column.name(), index.to_string());
                 }
             } else {
-                name_mapping.insert(column.name().to_string(), index.to_string());
+                name_mapping.insert(column.name(), index.to_string());
             }
         }
 
@@ -479,10 +477,8 @@ impl PhysicalPlanBuilder {
             let secure_preds = scan.secure_predicates.as_deref().unwrap_or_default();
             let mut serialized: Vec<String> = Vec::with_capacity(secure_preds.len());
             for pred in secure_preds {
-                let expr = pred
-                    .as_raw_expr()
-                    .type_check(&metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))?;
+                let expr =
+                    pred.type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?;
                 let (folded, _) =
                     ConstantFolder::fold(Cow::Owned(expr), &self.func_ctx, &BUILTIN_FUNCTIONS);
                 let remote = folded.as_remote_expr();
@@ -539,8 +535,6 @@ impl PhysicalPlanBuilder {
         }
         source.table_index = scan.table_index;
         source.scan_id = scan.scan_id;
-        source.block_meta_options.reserve_block_index =
-            need_reserve_block_info(self.ctx.clone(), scan.table_index).0;
         let internal_column = if project_internal_columns.is_empty() {
             None
         } else {
@@ -596,12 +590,9 @@ impl PhysicalPlanBuilder {
                 let predicates = secure_preds
                     .iter()
                     .map(|scalar| {
-                        let expr = scalar
-                            .as_raw_expr()
-                            .type_check(&metadata)?
-                            .project_column_ref(|col| {
-                                input_schema.index_of(&col.index.to_string())
-                            })?;
+                        let expr = scalar.type_check_with_metadata(&metadata, &|col| {
+                            input_schema.index_of(&col.index.to_string())
+                        })?;
                         let expr = cast_expr_to_non_null_boolean(expr)?;
                         let (expr, _) = ConstantFolder::fold(
                             Cow::Owned(expr),
@@ -670,33 +661,7 @@ impl PhysicalPlanBuilder {
         //   creates a new snapshot, so snapshot_location uniquely identifies table state
         // - snapshot_loc() is synchronous (reads from table metadata, no storage I/O)
         //   vs read_table_snapshot() which would need to fetch and deserialize the snapshot file
-        let settings = self.ctx.get_settings();
-        if settings.get_enable_query_result_cache()? && !dummy_scan.source_table_indexes.is_empty()
-        {
-            let metadata = self.metadata.read();
-            for &idx in &dummy_scan.source_table_indexes {
-                let source_table = metadata.table(idx).table();
-
-                // Check if the source table supports result caching at all.
-                if !source_table.result_can_be_cached() {
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-
-                // Record a cache invalidation ID for DummyTableScan's source tables.
-                // Only FuseTable provides query_result_cache_id; for other table engines
-                // we conservatively disable caching to avoid returning stale results.
-                if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
-                    self.ctx
-                        .result_cache_state()
-                        .add_partitions_sha(fuse_table.query_result_cache_id());
-                } else {
-                    // Non-FuseTable (system table, memory table, etc.), disable caching.
-                    self.ctx.result_cache_state().set_cacheable(false);
-                    break;
-                }
-            }
-        }
+        self.register_folded_source_tables(&dummy_scan.source_table_indexes)?;
 
         let source = table
             .read_plan(self.ctx.clone(), None, None, false, self.dry_run)
@@ -712,6 +677,29 @@ impl PhysicalPlanBuilder {
             }),
             None,
         ))
+    }
+
+    pub(crate) fn register_folded_source_tables(&self, indexes: &[IndexType]) -> Result<()> {
+        if indexes.is_empty() || !self.ctx.get_settings().get_enable_query_result_cache()? {
+            return Ok(());
+        }
+        let metadata = self.metadata.read();
+        for &idx in indexes {
+            let source_table = metadata.table(idx).table();
+            if !source_table.result_can_be_cached() {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+            if let Ok(fuse_table) = FuseTable::try_from_table(source_table.as_ref()) {
+                self.ctx
+                    .result_cache_state()
+                    .add_partitions_sha(fuse_table.query_result_cache_id());
+            } else {
+                self.ctx.result_cache_state().set_cacheable(false);
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn push_downs(
@@ -799,26 +787,17 @@ impl PhysicalPlanBuilder {
                     true,
                 );
 
-                let predicate = prewhere
-                    .predicates
-                    .iter()
-                    .cloned()
-                    .reduce(|lhs, rhs| {
-                        ScalarExpr::FunctionCall(FunctionCall {
-                            span: None,
-                            func_name: "and_filters".to_string(),
-                            params: vec![],
-                            arguments: vec![lhs, rhs],
-                            return_type: Box::new(DataType::Boolean),
-                        })
-                    })
+                let mut predicates = prewhere.predicates.iter().cloned();
+                let first = predicates
+                    .next()
                     .expect("there should be at least one predicate in prewhere");
+                let predicate = predicates.try_fold(first, |lhs, rhs| -> Result<ScalarExpr> {
+                    Ok(FunctionCall::new(None, "and_filters", vec![], vec![lhs, rhs])?.into())
+                })?;
 
                 let filter = cast_expr_to_non_null_boolean(
                     predicate
-                        .as_raw_expr()
-                        .type_check(&metadata)?
-                        .project_column_ref(|col| Ok(col.column_name.clone()))?,
+                        .type_check_with_metadata(&metadata, &|col| Ok(col.column_name.clone()))?,
                 )?;
                 let (filter, _) =
                     ConstantFolder::fold(Cow::Owned(filter), &self.func_ctx, &BUILTIN_FUNCTIONS);
@@ -925,18 +904,12 @@ impl PhysicalPlanBuilder {
 
         let predicates = predicates
             .iter()
-            .map(|p| {
-                p.as_raw_expr()
-                    .type_check(metadata)?
-                    .project_column_ref(|col| Ok(col.column_name.clone()))
-            })
+            .map(|p| p.type_check_with_metadata(metadata, &|col| Ok(col.column_name.clone())))
             .collect::<Result<Vec<_>>>()?;
 
         let expr = predicates
             .into_iter()
-            .try_reduce(|lhs, rhs| {
-                check_function(None, "and_filters", &[], &[lhs, rhs], &BUILTIN_FUNCTIONS)
-            })?
+            .try_reduce(|lhs, rhs| local_fn!("and_filters").call(vec![lhs, rhs]))?
             .unwrap();
 
         let expr = cast_expr_to_non_null_boolean(expr)?;
@@ -944,8 +917,7 @@ impl PhysicalPlanBuilder {
         let expr = expr.into_owned();
 
         let is_deterministic = expr.is_deterministic(&BUILTIN_FUNCTIONS);
-        let inverted_filter =
-            check_function(None, "not", &[], &[expr.clone()], &BUILTIN_FUNCTIONS)?;
+        let inverted_filter = local_fn!("not").call(vec![expr.clone()])?;
 
         Ok((
             Some(Filters {

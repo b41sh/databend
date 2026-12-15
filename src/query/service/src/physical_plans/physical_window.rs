@@ -481,7 +481,8 @@ fn apply_window_partition(
                 num_partitions,
                 window_spill_settings.clone(),
                 strategy,
-            )?,
+            )?
+            .maybe_with_top1(&plan_schema, &partition_by, &sort_desc, top_n),
         )))
     })
 }
@@ -733,7 +734,7 @@ impl PhysicalPlanBuilder {
                         }),
                         dest_type: common_ty.clone(),
                     };
-                    let expr = type_check::check(&raw_expr, &BUILTIN_FUNCTIONS)?;
+                    let expr = type_check::check(raw_expr, &BUILTIN_FUNCTIONS)?;
                     if let Some(new_scalar) =
                         FoldRules::eval_constant(&func_ctx, &BUILTIN_FUNCTIONS, &expr)
                     {

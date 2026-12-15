@@ -47,6 +47,7 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 
 use crate::FuseTable;
 use crate::io::StreamBlockProperties;
+use crate::operations::SharedVectorLayout;
 use crate::operations::TransformBlockBuilder;
 use crate::operations::TransformBlockWriter;
 use crate::operations::TransformPartitionBy;
@@ -193,17 +194,14 @@ impl FuseTable {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
             let dimension = vector_operator.info.dimension;
             let distance_type = vector_operator.info.distance_type;
+            // One layout model for every lane, so that their keys sort together.
+            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
             let mut builder = pipeline.add_transform_with_specified_len(
                 move |input, output| {
                     Ok(ProcessorPtr::create(AccumulatingTransformer::create(
                         input,
                         output,
-                        TransformVectorCluster::new(
-                            vector_column_input_offset,
-                            dimension,
-                            distance_type,
-                            rows_per_block,
-                        ),
+                        TransformVectorCluster::new(vector_column_input_offset, layout.clone()),
                     )))
                 },
                 transform_len,
@@ -293,21 +291,16 @@ impl FuseTable {
             let vector_column_input_offset = vector_operator.vector_column_input_offset;
             let dimension = vector_operator.info.dimension;
             let distance_type = vector_operator.info.distance_type;
+            let layout = SharedVectorLayout::create(dimension, distance_type, rows_per_block);
             pipeline.add_accumulating_transformer(move || {
-                TransformVectorCluster::new(
-                    vector_column_input_offset,
-                    dimension,
-                    distance_type,
-                    rows_per_block,
-                )
+                TransformVectorCluster::new(vector_column_input_offset, layout.clone())
             });
         }
 
         let sort_desc: Arc<[_]> = cluster_stats_gen.sort_descs().into();
         if !sort_desc.is_empty() {
-            pipeline.add_transformer({
-                let sort_desc = sort_desc.clone();
-                move || TransformSortPartial::new(LimitType::None, sort_desc.clone())
+            pipeline.add_transformer(move || {
+                TransformSortPartial::new(LimitType::None, sort_desc.clone())
             });
         }
         if rewrite_replaced_block && !partition_key_indices.is_empty() {

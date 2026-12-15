@@ -65,7 +65,14 @@ mod range_constraints {
             scalar: Scalar::Number(NumberScalar::UInt64(value as u64)),
             data_type,
         });
-        check_function(None, operator, &[], &[column, constant], &BUILTIN_FUNCTIONS).unwrap()
+        check_function(
+            None,
+            operator,
+            &[],
+            vec![column, constant],
+            &BUILTIN_FUNCTIONS,
+        )
+        .unwrap()
     }
 
     fn bench_constraints(bencher: divan::Bencher, count: usize, operator: &str, singleton: bool) {
@@ -77,7 +84,7 @@ mod range_constraints {
             args.push(comparison("lte", count / 2));
         }
         // Expression construction/type checking is outside the measured fold.
-        let expr = check_function(None, "and_filters", &[], &args, &BUILTIN_FUNCTIONS).unwrap();
+        let expr = check_function(None, "and_filters", &[], args, &BUILTIN_FUNCTIONS).unwrap();
         let context = FunctionContext::default();
         bencher.bench(|| {
             ConstantFolder::fold(
@@ -314,7 +321,7 @@ mod filter_selection {
 
     #[divan::bench(args = SHAPES)]
     fn int64(bencher: divan::Bencher, shape: &str) {
-        let column = Int64Type::from_data((0..ROWS as i64).collect());
+        let column = Int64Type::from_data(0..ROWS as i64);
         bench_filter(bencher, column, shape);
     }
 
@@ -323,7 +330,7 @@ mod filter_selection {
     fn nullable_int64(bencher: divan::Bencher, shape: &str) {
         let mut rng = StdRng::seed_from_u64(2);
         let validity = (0..ROWS).map(|_| rng.gen_range(0..10) != 0).collect();
-        let column = Int64Type::from_data_with_validity((0..ROWS as i64).collect(), validity);
+        let column = Int64Type::from_data_with_validity(0..ROWS as i64, validity);
         bench_filter(bencher, column, shape);
     }
 
@@ -348,14 +355,14 @@ mod filter_selection {
     #[divan::bench(args = SHAPES)]
     fn boolean(bencher: divan::Bencher, shape: &str) {
         let mut rng = StdRng::seed_from_u64(3);
-        let column = BooleanType::from_data((0..ROWS).map(|_| rng.r#gen::<bool>()).collect());
+        let column = BooleanType::from_data((0..ROWS).map(|_| rng.r#gen::<bool>()));
         bench_filter(bencher, column, shape);
     }
 
     /// `Array(Int64)` with two elements per row.
     #[divan::bench(args = SHAPES)]
     fn array_int64(bencher: divan::Bencher, shape: &str) {
-        let values = Int64Type::from_data((0..2 * ROWS as i64).collect());
+        let values = Int64Type::from_data(0..2 * ROWS as i64);
         let offsets: Buffer<u64> = (0..=ROWS as u64).map(|i| 2 * i).collect();
         let column = Column::Array(Box::new(ArrayColumn::<AnyType>::new(values, offsets)));
         bench_filter(bencher, column, shape);
@@ -721,10 +728,10 @@ mod take_selection {
     fn column(ty: &str) -> Column {
         let mut rng = StdRng::seed_from_u64(2);
         match ty {
-            "int64" => Int64Type::from_data((0..ROWS as i64).collect()),
+            "int64" => Int64Type::from_data(0..ROWS as i64),
             // About 10% of the rows are NULL.
             "nullable_int64" => Int64Type::from_data_with_validity(
-                (0..ROWS as i64).collect(),
+                0..ROWS as i64,
                 (0..ROWS).map(|_| rng.gen_range(0..10) != 0).collect(),
             ),
             "string" => StringType::from_data(
@@ -737,10 +744,10 @@ mod take_selection {
                     .map(|i| format!("value_{i:08}").into_bytes())
                     .collect::<Vec<_>>(),
             ),
-            "boolean" => BooleanType::from_data((0..ROWS).map(|_| rng.r#gen::<bool>()).collect()),
+            "boolean" => BooleanType::from_data((0..ROWS).map(|_| rng.r#gen::<bool>())),
             // `Array(Int64)` with two elements per row.
             "array_int64" => {
-                let values = Int64Type::from_data((0..2 * ROWS as i64).collect());
+                let values = Int64Type::from_data(0..2 * ROWS as i64);
                 let offsets: Buffer<u64> = (0..=ROWS as u64).map(|i| 2 * i).collect();
                 Column::Array(Box::new(ArrayColumn::<AnyType>::new(values, offsets)))
             }
@@ -1013,7 +1020,7 @@ mod filter_string_compare {
     fn run_filter(bencher: divan::Bencher, s: Column, t: Column, sql: &str) {
         let columns = [("s", s.data_type()), ("t", t.data_type())];
         let expr = type_check::check(
-            &parse_raw_expr(sql, &columns, &BUILTIN_FUNCTIONS),
+            parse_raw_expr(sql, &columns, &BUILTIN_FUNCTIONS),
             &BUILTIN_FUNCTIONS,
         )
         .unwrap();

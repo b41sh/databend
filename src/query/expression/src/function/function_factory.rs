@@ -13,13 +13,10 @@
 // limitations under the License.
 
 use std::fmt::Debug;
-use std::ops::BitAnd;
-use std::ops::BitOr;
-use std::ops::Not;
 use std::sync::Arc;
 
 use databend_common_column::bitmap::Bitmap;
-use databend_common_column::bitmap::MutableBitmap;
+use smallvec::SmallVec;
 
 use super::EvalContext;
 use super::Function;
@@ -29,6 +26,8 @@ use super::FunctionFactory;
 use super::FunctionFactoryClosure;
 use super::ScalarFunction;
 use super::ScalarFunctionDomain;
+use crate::Column;
+use crate::ColumnBuilder;
 use crate::Domain;
 use crate::FunctionDomain;
 use crate::FunctionSignature;
@@ -121,6 +120,7 @@ impl Function {
                 .all(|ty| !ty.is_nullable_or_null())
         );
 
+        let return_type = signature.return_type.clone();
         let signature = FunctionSignature {
             name: signature.name.clone(),
             args_type: signature
@@ -134,8 +134,8 @@ impl Function {
         Function {
             signature,
             eval: FunctionEval::Scalar {
-                calc_domain: Box::new(PassthroughNullableDomain(calc_domain)),
-                eval: Box::new(PassthroughNullable(eval)),
+                calc_domain: Box::new(PassthroughNullableDomain(calc_domain, return_type.clone())),
+                eval: Box::new(PassthroughNullable(eval, return_type)),
                 derive_stat,
             },
         }
@@ -185,11 +185,12 @@ impl Function {
         });
         let new_eval = Box::new(move |val: &[Value<AnyType>], ctx: &mut EvalContext| {
             let output = eval.eval(val, ctx);
+            // An error of the whole call is not scoped to the active rows: it turns every row
+            // into NULL, and an inactive row may hold any value.
             match (output, ctx.errors.take()) {
-                // Scalar errors apply to the whole result, not just bitmap row zero.
                 (Value::Scalar(_), Some(_)) => Value::Scalar(Scalar::Null),
                 (output, errors) => {
-                    output.wrap_nullable(errors.map(|(validity, _)| validity.into()))
+                    output.wrap_nullable(errors.map(|errors| errors.into_validity(ctx.num_rows)))
                 }
             }
         });
@@ -205,7 +206,7 @@ impl Function {
     }
 }
 
-pub struct PassthroughNullableDomain<T>(pub T);
+pub struct PassthroughNullableDomain<T>(pub T, pub DataType);
 
 impl<T> ScalarFunctionDomain for PassthroughNullableDomain<T>
 where T: ScalarFunctionDomain
@@ -232,7 +233,7 @@ where T: ScalarFunctionDomain
             }
         }
 
-        self.0.domain_eval(ctx, &args_domain).map(|result_domain| {
+        expand_full(self.0.domain_eval(ctx, &args_domain), &self.1).map(|result_domain| {
             let (result_has_null, result_domain) = match result_domain {
                 Domain::Nullable(NullableDomain { has_null, value }) => (has_null, value),
                 domain => (false, Some(Box::new(domain))),
@@ -245,63 +246,77 @@ where T: ScalarFunctionDomain
     }
 }
 
-pub struct PassthroughNullable<T>(pub T);
+/// `Full` as the full domain of `return_type`, so that the nullable variant is NULL only where an
+/// argument is NULL.
+fn expand_full(domain: FunctionDomain<AnyType>, return_type: &DataType) -> FunctionDomain<AnyType> {
+    match domain {
+        FunctionDomain::Full if !return_type.has_generic() => {
+            FunctionDomain::Domain(Domain::full(return_type))
+        }
+        domain => domain,
+    }
+}
+
+/// The nullable variant of the function `T`, whose return type is `DataType`: the call runs for
+/// the rows where no argument is NULL, and the result is NULL where an argument is.
+pub struct PassthroughNullable<T>(pub T, pub DataType);
 
 impl<T> ScalarFunction for PassthroughNullable<T>
 where T: ScalarFunction
 {
     fn eval<'a>(&self, args: &[Value<AnyType>], ctx: &mut EvalContext<'a>) -> Value<AnyType> {
-        type T = NullableType<AnyType>;
-        type Result = AnyType;
-
-        let mut bitmap: Option<MutableBitmap> = None;
-        let mut nonull_args: Vec<Value<Result>> = Vec::with_capacity(args.len());
-
-        let mut len = ctx.num_rows;
+        // The validity of the column arguments, `None` if all arguments are scalars. The bitmap
+        // of the first column is shared, and a second column ANDs into a new one.
+        let mut args_validity: Option<Bitmap> = None;
+        let mut nonull_args: SmallVec<[Value<AnyType>; 4]> = SmallVec::with_capacity(args.len());
         for arg in args {
-            let arg = arg.try_downcast::<T>().unwrap();
             match arg {
-                Value::Scalar(None) => return Value::Scalar(Scalar::Null),
-                Value::Scalar(Some(s)) => {
-                    nonull_args.push(Value::Scalar(s));
+                Value::Scalar(Scalar::Null) => return Value::Scalar(Scalar::Null),
+                Value::Scalar(scalar) => nonull_args.push(Value::Scalar(scalar.clone())),
+                Value::Column(Column::Nullable(column)) => {
+                    nonull_args.push(Value::Column(column.column().clone()));
+                    let validity = column.validity();
+                    args_validity = Some(match args_validity {
+                        Some(merged) => &merged & validity,
+                        None => validity.clone(),
+                    });
                 }
-                Value::Column(v) => {
-                    len = v.len();
-                    let (column, validity) = v.destructure();
-                    nonull_args.push(Value::Column(column));
-                    bitmap = match bitmap {
-                        Some(m) => Some(m.bitand(&validity)),
-                        None => Some(validity.make_mut()),
-                    };
+                Value::Column(column) => {
+                    unreachable!("nullable variant expects nullable columns, got {column:?}")
                 }
             }
         }
 
-        let bitmap = match bitmap {
-            Some(bitmap) => bitmap.freeze(),
-            None => Bitmap::new_trued(len),
+        // A call on scalars keeps its value as a scalar for every row, as the caller reads only
+        // its active rows (see `passthrough_output` of the vectorized wrappers).
+        let Some(args_validity) = args_validity else {
+            return match self.0.eval(&nonull_args, ctx) {
+                Value::Column(column) => Value::Column(column.wrap_nullable(None)),
+                scalar => scalar,
+            };
         };
-        let bitmap = match &ctx.validity {
-            Some(validity) => validity & &bitmap,
-            None => bitmap,
+        let validity = match &ctx.validity {
+            Some(validity) => validity & &args_validity,
+            None => args_validity,
         };
-        ctx.validity = Some(bitmap.clone());
-        let results = self.0.eval(&nonull_args, ctx);
-        if let Some((error_bitmap, _)) = ctx.errors.as_mut()
-            && bitmap.null_count() != 0
-        {
-            // If the original value is NULL, we can ignore the error. Fully
-            // valid inputs need no merge: scalar inputs have a one-bit bitmap,
-            // while a broadcast error can refer to any row in the batch.
-            let res = error_bitmap.clone().bitor(&bitmap.not());
-            if res.null_count() == 0 {
-                ctx.errors = None;
-            } else {
-                *error_bitmap = res;
+        // The call runs for the rows that are not NULL. `validity` stays narrowed to them, so
+        // that the driver of the call scopes its errors to them.
+        ctx.validity = Some(validity.clone());
+        match self.0.eval(&nonull_args, ctx) {
+            Value::Column(column) => Value::Column(column.wrap_nullable(Some(validity))),
+            Value::Scalar(scalar) if scalar.is_null() || validity.null_count() == 0 => {
+                Value::Scalar(scalar)
+            }
+            Value::Scalar(_) if validity.true_count() == 0 => Value::Scalar(Scalar::Null),
+            // The column takes the declared return type, as the type of the scalar may not be
+            // inferred from its value, e.g. an empty array.
+            Value::Scalar(scalar) => {
+                let data_type = self.1.remove_generics(ctx.generics);
+                let column =
+                    ColumnBuilder::repeat(&scalar.as_ref(), validity.len(), &data_type).build();
+                Value::Column(column.wrap_nullable(Some(validity)))
             }
         }
-
-        results.wrap_nullable(Some(bitmap))
     }
 }
 
@@ -343,36 +358,5 @@ impl FunctionFactoryHelper {
                 _ => None,
             }),
         })
-    }
-}
-
-#[cfg(test)]
-mod scalar_broadcast_tests {
-    use super::*;
-    use crate::types::NumberScalar;
-
-    #[test]
-    fn nullable_scalar_preserves_partial_batch_error_rows() {
-        let func_ctx = FunctionContext::default();
-        let mut ctx = EvalContext {
-            generics: &[],
-            num_rows: 3,
-            func_ctx: &func_ctx,
-            validity: Some([false, true, false].into_iter().collect()),
-            errors: None,
-            suppress_error: false,
-            strict_eval: false,
-        };
-        let function = PassthroughNullable(|_: &[Value<AnyType>], ctx: &mut EvalContext| {
-            ctx.set_error(1, "active scalar error");
-            Value::Scalar(Scalar::Number(NumberScalar::Int64(1)))
-        });
-        function.eval(
-            &[Value::Scalar(Scalar::Number(NumberScalar::Int64(10)))],
-            &mut ctx,
-        );
-        let (valid, message) = ctx.errors.unwrap();
-        assert_eq!(message, "active scalar error");
-        assert_eq!(valid.iter().collect::<Vec<_>>(), vec![true, false, true]);
     }
 }

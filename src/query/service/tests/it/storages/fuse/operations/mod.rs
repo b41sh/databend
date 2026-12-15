@@ -19,6 +19,7 @@ mod clone;
 mod clustering;
 mod column_groups;
 mod commit;
+mod condition_cache;
 mod fault_injection;
 mod logical_change_retry;
 
@@ -28,7 +29,9 @@ mod internal_column;
 mod mutation;
 mod navigate;
 mod optimize;
+mod partial_update;
 mod prewhere;
+mod pruning_differential;
 mod purge_drop;
 mod read_plan;
 mod replace_into;

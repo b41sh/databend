@@ -26,7 +26,6 @@
 #![allow(clippy::useless_vec)]
 #![allow(incomplete_features)]
 #![feature(trivial_bounds)]
-#![feature(iterator_try_reduce)]
 #![feature(deref_patterns)]
 #![allow(clippy::type_complexity)]
 #![feature(associated_type_defaults)]
@@ -45,6 +44,7 @@ pub mod auto_cast_rules;
 mod block_vec;
 pub mod cast_plan;
 mod constant_folder;
+mod context_deps;
 pub mod conversion;
 pub mod converts;
 mod evaluator;
@@ -74,6 +74,8 @@ pub use crate::block::BlockMetaInfoPtr;
 pub use crate::block::*;
 pub use crate::block_vec::DataBlockVec;
 pub use crate::constant_folder::*;
+pub use crate::context_deps::ContextDep;
+pub use crate::context_deps::ContextDeps;
 pub use crate::evaluator::*;
 pub use crate::expression::*;
 pub use crate::filter::*;

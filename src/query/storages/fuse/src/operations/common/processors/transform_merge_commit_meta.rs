@@ -74,7 +74,7 @@ impl TransformMergeCommitMeta {
                             .chain(r.replaced_segments)
                             .collect(),
                         merged_statistics: merge_statistics(
-                            l.merged_statistics.clone(),
+                            l.merged_statistics,
                             &r.merged_statistics,
                             cluster_key_info,
                         ),
@@ -98,13 +98,25 @@ impl TransformMergeCommitMeta {
                             .chain(r.merged_segments)
                             .collect(),
                         merged_statistics: merge_statistics(
-                            l.merged_statistics.clone(),
+                            l.merged_statistics,
                             &r.merged_statistics,
                             cluster_key_info,
                         ),
                     },
                     l_schema,
                 )))
+            }
+            (
+                ConflictResolveContext::RefreshSegments(mut l),
+                ConflictResolveContext::RefreshSegments(r),
+            ) => {
+                for (pos, change) in r {
+                    assert!(
+                        l.insert(pos, change).is_none(),
+                        "overlapping refresh segment index {pos}"
+                    );
+                }
+                Ok(ConflictResolveContext::RefreshSegments(l))
             }
             (ConflictResolveContext::None, ctx) | (ctx, ConflictResolveContext::None) => Ok(ctx),
             _ => Err(ErrorCode::Internal(
