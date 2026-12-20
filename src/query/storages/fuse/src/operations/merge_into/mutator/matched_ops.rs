@@ -54,7 +54,6 @@ impl MatchedOps {
         matched: &MatchExpr,
         field_index_of_input_schema: HashMap<FieldIndex, usize>,
         input_num_fields: usize,
-        target_build_optimization: bool,
     ) -> Self {
         let ops = matched
             .iter()
@@ -68,7 +67,6 @@ impl MatchedOps {
                         func_ctx.clone(),
                         row_id_idx,
                         input_num_fields,
-                        target_build_optimization,
                     )),
                     Some(update_list) => MatchedOp::Update(UpdateByExprMutator::create(
                         filter,
@@ -97,6 +95,12 @@ impl MatchedOps {
     }
 
     pub fn apply(&self, block: DataBlock) -> Result<MatchedOpsResult> {
+        if let [MatchedOp::Update(update_mutator)] = self.ops.as_slice() {
+            return Ok(MatchedOpsResult {
+                delete_row_ids: Vec::new(),
+                updated: update_mutator.update_single_clause(block)?,
+            });
+        }
         let mut delete_row_ids = Vec::new();
         let mut current_block = block;
         for op in &self.ops {

@@ -20,11 +20,13 @@ use std::time::Instant;
 
 use databend_common_exception::Result;
 
+use crate::ColumnSet;
 use crate::Symbol;
 use crate::optimizer::Optimizer;
 use crate::optimizer::OptimizerContext;
 use crate::optimizer::ir::SExpr;
 use crate::optimizer::optimizers::rule::Rule;
+use crate::optimizer::optimizers::rule::RuleCommuteJoin;
 use crate::optimizer::optimizers::rule::RuleFactory;
 use crate::optimizer::optimizers::rule::RuleID;
 use crate::optimizer::optimizers::rule::RulePtr;
@@ -33,9 +35,15 @@ use crate::optimizer::optimizers::rule::TransformResult;
 use crate::optimizer::pipeline::OptimizerTraceCollector;
 use crate::plans::RelOperator;
 
-/// Rules created once per run, in order, without the disabled ones. `None` stands for
-/// `TryApplyMaterializedView`, which depends on the output columns at each node.
-type PreparedRules = Vec<Option<RulePtr>>;
+/// Rules prepared once per run, in order, without the disabled ones.
+/// `MaterializedView` and `CommuteJoin` carry per-node column context.
+enum PreparedRule {
+    Static(RulePtr),
+    MaterializedView,
+    CommuteJoin,
+}
+
+type PreparedRules = Vec<PreparedRule>;
 
 /// Counters of one run, logged with the duration of the pass.
 #[derive(Clone, Copy, Default)]
@@ -139,19 +147,31 @@ impl RecursiveRuleOptimizer {
     }
 
     /// Run the optimizer on the given expression.
-    #[recursive::recursive]
     pub fn optimize_sync(&self, s_expr: SExpr) -> Result<SExpr> {
+        Ok(self.rewrite(&s_expr)?.unwrap_or(s_expr))
+    }
+
+    pub fn rewrite(&self, s_expr: &SExpr) -> Result<Option<SExpr>> {
         Ok(self.run(s_expr)?.0)
     }
 
-    fn run(&self, s_expr: SExpr) -> Result<(SExpr, RunStats)> {
+    fn run(&self, s_expr: &SExpr) -> Result<(Option<SExpr>, RunStats)> {
         let run = Run {
             rules: self.prepare_rules(self.rules)?,
             mv_rules: self.prepare_rules(&[RuleID::TryApplyMaterializedView])?,
             stats: Cell::default(),
         };
-        let (s_expr, _) =
-            self.optimize_expression(s_expr, &run, self.materialized_view_output_columns.as_ref())?;
+        let required_columns = if self.rules.contains(&RuleID::CommuteJoin) {
+            self.ctx.get_output_columns()
+        } else {
+            None
+        };
+        let s_expr = self.optimize_expression(
+            s_expr,
+            &run,
+            self.materialized_view_output_columns.as_ref(),
+            required_columns.as_ref(),
+        )?;
         Ok((s_expr, run.stats.get()))
     }
 
@@ -160,25 +180,30 @@ impl RecursiveRuleOptimizer {
             .iter()
             .filter(|rule_id| !self.ctx.is_rule_disabled(**rule_id))
             .map(|rule_id| match rule_id {
-                RuleID::TryApplyMaterializedView => Ok(None),
-                _ => Ok(Some(RuleFactory::create_rule(*rule_id, self.ctx.clone())?)),
+                RuleID::TryApplyMaterializedView => Ok(PreparedRule::MaterializedView),
+                RuleID::CommuteJoin => Ok(PreparedRule::CommuteJoin),
+                _ => Ok(PreparedRule::Static(RuleFactory::create_rule(
+                    *rule_id,
+                    self.ctx.clone(),
+                )?)),
             })
             .collect()
     }
 
-    /// Returns the optimized expression and whether it changed. Unchanged nodes are kept
-    /// as is, so their cached properties and statistics survive re-traversals.
+    /// Returns `None` if no rule changed `s_expr`. Unchanged nodes are kept as is, so
+    /// their cached properties and statistics survive re-traversals.
     #[recursive::recursive]
     fn optimize_expression(
         &self,
-        s_expr: SExpr,
+        s_expr: &SExpr,
         run: &Run,
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
-    ) -> Result<(SExpr, bool)> {
-        let mut current = s_expr;
-        let mut changed = false;
+        required_columns: Option<&ColumnSet>,
+    ) -> Result<Option<SExpr>> {
+        let mut rewritten: Option<SExpr> = None;
 
         loop {
+            let current = rewritten.as_ref().unwrap_or(s_expr);
             run.count(|stats| stats.visits += 1);
             // Materialized-view substitution must inspect the largest query subtree before its
             // children. A bottom-up attempt at Filter's child treats predicate-only columns as
@@ -186,52 +211,49 @@ impl RecursiveRuleOptimizer {
             if self.rules.contains(&RuleID::TryApplyMaterializedView)
                 && materialized_view_output_columns.is_some()
                 && let Some(new_expr) = self.apply_transform_rules(
-                    &current,
+                    current,
                     run,
                     &run.mv_rules,
                     materialized_view_output_columns,
+                    required_columns,
                 )?
             {
-                current = new_expr;
-                changed = true;
+                rewritten = Some(new_expr);
                 continue;
             }
 
             let child_materialized_view_output_columns =
                 Self::materialized_view_child_output_columns(
-                    &current,
+                    current,
                     materialized_view_output_columns,
                 )?;
-            let mut optimized_children = Vec::with_capacity(current.children.len());
-            let mut children_changed = false;
-            for expr in std::mem::take(&mut current.children) {
-                let (optimized_child, child_changed) = self.optimize_expression(
-                    Arc::unwrap_or_clone(expr),
+            let child_required_columns = required_columns.map(|req| {
+                current
+                    .plan()
+                    .derive_children_required_columns(current.children.len(), req)
+            });
+            let mut child_required_columns = child_required_columns.iter().flatten();
+            if let Some(new_expr) = current.map_children(|child| {
+                self.optimize_expression(
+                    child,
                     run,
                     child_materialized_view_output_columns.as_ref(),
-                )?;
-                children_changed |= child_changed;
-                optimized_children.push(Arc::new(optimized_child));
+                    child_required_columns.next(),
+                )
+            })? {
+                rewritten = Some(new_expr);
             }
 
-            if children_changed {
-                current = current.replace_children(optimized_children);
-                changed = true;
-            } else {
-                current.children = optimized_children;
-            }
-
+            let current = rewritten.as_ref().unwrap_or(s_expr);
             match self.apply_transform_rules(
-                &current,
+                current,
                 run,
                 &run.rules,
                 materialized_view_output_columns,
+                required_columns,
             )? {
-                Some(new_expr) => {
-                    current = new_expr;
-                    changed = true;
-                }
-                None => return Ok((current, changed)),
+                Some(new_expr) => rewritten = Some(new_expr),
+                None => return Ok(rewritten),
             }
         }
     }
@@ -274,17 +296,20 @@ impl RecursiveRuleOptimizer {
         run: &Run,
         rules: &PreparedRules,
         materialized_view_output_columns: Option<&HashSet<Symbol>>,
+        required_columns: Option<&ColumnSet>,
     ) -> Result<Option<SExpr>> {
-        let mut s_expr = s_expr.clone();
+        // A copy of `s_expr` that records the rules already applied to it, made when the
+        // first rule matches.
+        let mut marked: Option<SExpr> = None;
         // Evaluate once per call instead of once per rule.
         let trace_enabled = self.ctx.get_enable_trace() && self.trace_collector.is_some();
 
         for prepared in rules {
             let mv_rule;
+            let commute_rule;
             let rule: &dyn Rule = match prepared {
-                Some(rule) => rule.as_ref(),
-                None => {
-                    // `None` is `TryApplyMaterializedView`; it needs the node's output columns.
+                PreparedRule::Static(rule) => rule.as_ref(),
+                PreparedRule::MaterializedView => {
                     if materialized_view_output_columns.is_none() {
                         continue;
                     }
@@ -294,20 +319,37 @@ impl RecursiveRuleOptimizer {
                     );
                     &mv_rule
                 }
+                PreparedRule::CommuteJoin => {
+                    let max_mem = self
+                        .ctx
+                        .get_table_ctx()
+                        .get_settings()
+                        .get_max_memory_usage()
+                        .unwrap_or(0);
+                    commute_rule = RuleCommuteJoin::new_with_context(
+                        self.ctx.get_stat_context().clone(),
+                        required_columns.cloned(),
+                        self.ctx.get_merge_target_table_index(),
+                        max_mem,
+                    );
+                    &commute_rule
+                }
             };
             // For tracing only
-            let trace_state = trace_enabled.then(|| (Instant::now(), s_expr.clone()));
+            let trace_state =
+                trace_enabled.then(|| (Instant::now(), marked.as_ref().unwrap_or(s_expr).clone()));
 
             // Core optimization logic - exactly as original
             let mut state = TransformResult::new();
 
             for (idx, matcher) in rule.matchers().iter().enumerate() {
-                if matcher.matches(&s_expr) && !s_expr.applied_rule(&rule.id()) {
-                    s_expr.set_applied_rule(&rule.id());
+                let current = marked.as_ref().unwrap_or(s_expr);
+                if matcher.matches(current) && !current.applied_rule(&rule.id()) {
+                    let current = marked.get_or_insert_with(|| s_expr.clone());
+                    current.set_applied_rule(&rule.id());
                     run.count(|stats| stats.matched += 1);
-                    rule.apply_matcher(idx, &s_expr, &mut state)?;
-                    if let Some(result) = state.results().first() {
-                        let result = result.clone();
+                    rule.apply_matcher(idx, current, &mut state)?;
+                    if !state.results().is_empty() {
                         run.count(|stats| stats.applied += 1);
 
                         // For tracing only
@@ -316,7 +358,7 @@ impl RecursiveRuleOptimizer {
                             self.trace_rule_execution(rule.name(), duration, before_expr, &state)?;
                         }
 
-                        return Ok(Some(result));
+                        return Ok(state.into_results().into_iter().next());
                     }
 
                     break;
@@ -352,9 +394,9 @@ impl Optimizer for RecursiveRuleOptimizer {
 
     async fn optimize(&mut self, s_expr: SExpr) -> Result<SExpr> {
         self.last_run_stats = None;
-        let (s_expr, stats) = self.run(s_expr)?;
+        let (rewritten, stats) = self.run(&s_expr)?;
         self.last_run_stats = Some(stats);
-        Ok(s_expr)
+        Ok(rewritten.unwrap_or(s_expr))
     }
 
     fn stats(&self) -> Option<String> {

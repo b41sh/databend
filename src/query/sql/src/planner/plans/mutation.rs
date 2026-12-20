@@ -26,6 +26,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
+use crate::ColumnBinding;
 use crate::ColumnEntry;
 use crate::ColumnSet;
 use crate::MetadataRef;
@@ -133,12 +134,18 @@ pub enum DedupMode {
     AnyPerColumn { columns: Vec<Symbol> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLazyTable {
+    pub table_index: usize,
+    pub row_id_index: Symbol,
+    pub lazy_columns: ColumnSet,
+}
+
 #[derive(Clone)]
 pub struct Mutation {
     pub catalog_name: String,
     pub database_name: String,
     pub table_name: String,
-    pub table_name_alias: Option<String>,
     pub bind_context: Box<BindContext>,
     pub required_columns: Box<ColumnSet>,
     pub metadata: MetadataRef,
@@ -153,12 +160,10 @@ pub struct Mutation {
     // when we use target table as build side or insert only, we will remove rowid columns.
     // also use for split
     pub row_id_index: Symbol,
-    // an optimization:
-    // if it's full_operation/mactehd only and we have only one update without condition here, we shouldn't run
-    // evaluator, we can just do projection to get the right columns.But the limitation is below:
-    // `update *`` or `update set t1.a = t2.a ...`, the right expr on the `=` must be only a column,
-    // we don't support complex expressions.
-    pub can_try_update_column_only: bool,
+    /// Eligible MERGE source Fuse tables whose payload columns are fetched lazily via RowFetch
+    /// after the join (and matched guard filter), keeping only `_row_id` and join/guard columns
+    /// through the join build and shuffle.
+    pub source_lazy_tables: Vec<SourceLazyTable>,
     pub lock_guard: Option<SharedLockGuard>,
     // When the filter is always false, do nothing.
     pub no_effect: bool,
@@ -181,10 +186,6 @@ impl std::fmt::Debug for Mutation {
             .field("matched", &self.matched_evaluators)
             .field("unmatched", &self.unmatched_evaluators)
             .field("distributed", &self.distributed)
-            .field(
-                "can_try_update_column_only",
-                &self.can_try_update_column_only,
-            )
             .field("in_place", &self.in_place)
             .finish()
     }
@@ -257,36 +258,69 @@ impl Mutation {
         self.mutation_table_schema().unwrap()
     }
 
+    /// Finds the `ColumnBinding` of top-level target column `field_name` (from `table.schema()` or
+    /// `schema_with_stream()`), matching its physical `Metadata` entry so a table column-alias list
+    /// such as `t AS d(b, a)` cannot confuse or hide the stored column.
+    pub fn target_column_binding(&self, field_name: &str) -> Option<&ColumnBinding> {
+        let meta = self.metadata.read();
+        self.bind_context.columns.iter().find(|binding| {
+            matches!(
+                meta.column(binding.index),
+                ColumnEntry::BaseTableColumn(col)
+                    if col.table_index == self.target_table_index
+                        && col.path_indices.is_none()
+                        && col.column_name == field_name
+            )
+        })
+    }
+
     /// Replaces non-target columns in `required_columns` with those referenced by the
-    /// current MERGE clauses, preserving target table columns already required.
-    pub fn refresh_merge_required_columns(&mut self) {
-        debug_assert_eq!(self.mutation_type, MutationType::Merge);
+    /// current mutation clauses, preserving target table columns already required and
+    /// deferring `source_lazy_tables` payload columns in favor of their `_row_id`.
+    pub fn refresh_clause_required_columns(&mut self) {
+        debug_assert_ne!(self.strategy, MutationStrategy::Direct);
         let metadata = self.metadata.read();
         let is_target_col =
             |col| metadata.column(col).table_index() == Some(self.target_table_index);
         self.required_columns.retain(|&col| is_target_col(col));
 
-        let mut used = ColumnSet::new();
+        let mut clause_used = ColumnSet::new();
         for evaluator in &self.matched_evaluators {
             if let Some(condition) = &evaluator.condition {
-                condition.collect_used_columns(&mut used);
+                condition.collect_used_columns(&mut clause_used);
             }
             if let Some(update) = &evaluator.update {
                 for expr in update.values() {
-                    expr.collect_used_columns(&mut used);
+                    expr.collect_used_columns(&mut clause_used);
                 }
             }
         }
-        self.required_columns
-            .extend(used.into_iter().filter(|&col| !is_target_col(col)));
-
         for evaluator in &self.unmatched_evaluators {
             if let Some(condition) = &evaluator.condition {
-                condition.collect_used_columns(&mut *self.required_columns);
+                condition.collect_used_columns(&mut clause_used);
             }
             for expr in &evaluator.values {
-                expr.collect_used_columns(&mut *self.required_columns);
+                expr.collect_used_columns(&mut clause_used);
             }
+        }
+
+        let mut all_source_lazy = ColumnSet::new();
+        self.source_lazy_tables.retain_mut(|src| {
+            src.lazy_columns.retain(|col| clause_used.contains(col));
+            if src.lazy_columns.is_empty() {
+                return false;
+            }
+            all_source_lazy.extend(src.lazy_columns.iter().copied());
+            true
+        });
+
+        self.required_columns.extend(
+            clause_used
+                .into_iter()
+                .filter(|&col| !is_target_col(col) && !all_source_lazy.contains(&col)),
+        );
+        for src in &self.source_lazy_tables {
+            self.required_columns.insert(src.row_id_index);
         }
     }
 }
@@ -301,7 +335,6 @@ impl PartialEq for Mutation {
             && self.matched_evaluators == other.matched_evaluators
             && self.unmatched_evaluators == other.unmatched_evaluators
             && self.distributed == other.distributed
-            && self.can_try_update_column_only == other.can_try_update_column_only
             && self.in_place == other.in_place
     }
 }

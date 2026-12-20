@@ -23,6 +23,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnRef;
 use databend_common_expression::ComputedExpr;
+use databend_common_expression::DataBlock;
 use databend_common_expression::DataField;
 use databend_common_expression::DataSchema;
 use databend_common_expression::DataSchemaRef;
@@ -39,17 +40,15 @@ use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_license::license::Feature::ComputedColumn;
 use databend_common_license::license_manager::LicenseManagerSwitch;
 use databend_common_meta_app::schema::TableInfo;
-use databend_common_pipeline::core::InputPort;
-use databend_common_pipeline::core::OutputPort;
 use databend_common_pipeline::core::Pipe;
+use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_common_pipeline_transforms::blocks::CompoundBlockOperator;
-use databend_common_pipeline_transforms::create_dummy_item;
 use databend_common_pipeline_transforms::processors::TransformPipelineHelper;
-use databend_common_sql::BindContext;
 use databend_common_sql::ColumnSet;
 use databend_common_sql::ScalarExpr;
 use databend_common_sql::Symbol;
 use databend_common_sql::binder::MutationStrategy;
+use databend_common_sql::binder::MutationType;
 use databend_common_sql::binder::stored_computed_fields;
 use databend_common_sql::evaluator::BlockOperator;
 use databend_common_sql::executor::physical_plans::FragmentKind;
@@ -59,6 +58,7 @@ use databend_common_sql::plans::DedupMode;
 use databend_common_sql::plans::InPlaceUpdate;
 use databend_common_sql::plans::MatchedEvaluator;
 use databend_common_sql::plans::Mutation;
+use databend_common_sql::plans::SourceLazyTable;
 use databend_common_sql::plans::UnmatchedEvaluator;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::operations::BlockIdPartitionExchange;
@@ -69,10 +69,9 @@ use databend_common_storages_fuse::operations::TransformBlockTaskPacker;
 use databend_common_storages_fuse::operations::TransformInPlacePatch;
 use databend_common_storages_fuse::operations::TransformInPlacePrefetch;
 use databend_common_storages_fuse::operations::TransformMatchedBlockUpload;
-use databend_common_storages_fuse::operations::TransformSerializeBlock;
 use databend_common_storages_fuse::operations::UnMatchedExprs;
-use databend_common_storages_fuse::operations::compute_matched_prefetch_width;
-use databend_common_storages_fuse::operations::compute_matched_upload_width;
+use databend_common_storages_fuse::operations::compute_in_place_prefetch_width;
+use databend_common_storages_fuse::operations::compute_in_place_upload_width;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -82,11 +81,14 @@ use super::CommitType;
 use super::mutation_guard::build_matched_pre_filter;
 use super::physical_mutation::PREDICATE_COLUMN_INDEX;
 use super::physical_mutation::build_block_id_shuffle_exchange;
+use super::physical_mutation::build_source_row_fetch_all;
+use super::physical_mutation::build_source_row_fetch_split;
 use super::physical_mutation::generate_update_list;
 use crate::physical_plans::CommitSink;
 use crate::physical_plans::Exchange;
 use crate::physical_plans::Filter;
 use crate::physical_plans::MutationBuildInfo;
+use crate::physical_plans::MutationSplit;
 use crate::physical_plans::PhysicalPlanBuilder;
 use crate::physical_plans::format::MutationInPlaceFormatter;
 use crate::physical_plans::format::PhysicalFormat;
@@ -104,8 +106,8 @@ use crate::pipelines::builders::SortPipelineBuilder;
 ///            [MixedMatched: MutationSplitProcessor, drops by matched_guard]
 ///             matched |                 | not matched
 ///   project to payload                  MergeIntoNotMatchedProcessor
-///   BlockIdPartitionExchange            fill columns, compact, cluster sort
-///   sort by _row_id (spills)            TransformSerializeBlock
+///   BlockIdPartitionExchange            build_mutation_append: fill
+///   sort by _row_id (spills)            columns, write as INSERT does
 ///   TransformBlockTaskPacker                  |
 ///   TransformInPlacePrefetch                  |
 ///   TransformInPlacePatch                     |
@@ -126,6 +128,13 @@ pub struct MutationInPlace {
     /// `MixedMatched` only: drops the matched rows that no matched clause takes. A
     /// `MatchedOnly` input is filtered before the shuffle instead.
     pub matched_guard: Option<RemoteExpr>,
+    /// True when `MutationSplit` (and branched source `RowFetch`) already ran upstream,
+    /// producing interleaved `[matched_0, unmatched_0, ...]` lanes.
+    #[serde(default)]
+    pub pre_split: bool,
+    /// Schema of the matched lanes (populated when branched source `RowFetch` runs upstream).
+    #[serde(default)]
+    pub matched_schema: Option<DataSchemaRef>,
     pub spec: InPlaceUpdateSpec,
     pub unmatched: UnMatchedExprs,
     pub unmatched_schema: DataSchemaRef,
@@ -199,13 +208,28 @@ impl IPhysicalPlan for MutationInPlace {
 
         let mixed = matches!(self.strategy, MutationStrategy::MixedMatched);
         let matched_lanes = if mixed {
-            self.build_split(builder)?
+            if self.pre_split {
+                let width = builder.main_pipeline.output_len();
+                if width < 2 || !width.is_multiple_of(2) {
+                    return Err(ErrorCode::Internal(format!(
+                        "in-place pre-split expects an even number of lanes, got {width}"
+                    )));
+                }
+                let lanes = width / 2;
+                let rule = (0..width)
+                    .map(|index| index / 2 + (index % 2) * lanes)
+                    .collect();
+                builder.main_pipeline.reorder_inputs(rule);
+                lanes
+            } else {
+                self.build_split(builder)?
+            }
         } else {
             builder.main_pipeline.output_len()
         };
         self.build_matched(builder, table, &cluster_stats_gen, matched_lanes, mixed)?;
         if mixed {
-            self.build_not_matched(builder, &tbl, &cluster_stats_gen)?;
+            self.build_not_matched(builder, &tbl)?;
         }
         Ok(())
     }
@@ -255,10 +279,14 @@ impl MutationInPlace {
     ) -> Result<()> {
         let settings = builder.settings.clone();
         let max_threads = settings.get_max_threads()? as usize;
+        let max_block_size = settings.get_max_block_size()? as usize;
         let max_io = settings.get_max_storage_io_requests()? as usize;
         let ctx = builder.ctx.clone();
         let func_ctx = builder.func_ctx.clone();
-        let input_schema = self.input.output_schema()?;
+        let input_schema = match &self.matched_schema {
+            Some(schema) => schema.clone(),
+            None => self.input.output_schema()?,
+        };
         // `_row_id` is sorted as UInt64: a matched row has one, also out of an outer join.
         let row_id = input_schema.field(self.payload[0]);
         let mut operators = vec![];
@@ -306,10 +334,19 @@ impl MutationInPlace {
                         input_schema.num_fields(),
                     )
                 });
+                // Coalesce micro-blocks (e.g. post-HashJoin / Flight Exchange streaming batches)
+                // before scattering across lanes and before `_row_id` sort so `LoserTreeSort`
+                // merges compact payload runs instead of hundreds of thousands of tiny slices.
+                pipeline.add_accumulating_transformer(|| {
+                    CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                });
                 // Route all the rows of a target block to one lane.
                 if max_threads > 1 {
                     pipeline
                         .exchange(max_threads, Arc::new(BlockIdPartitionExchange::create(0)))?;
+                    pipeline.add_accumulating_transformer(|| {
+                        CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                    });
                 } else {
                     pipeline.try_resize(1)?;
                 }
@@ -324,17 +361,24 @@ impl MutationInPlace {
                     None,
                     settings.get_enable_fixed_rows_sort()?,
                 )?
-                .with_block_size_hit(settings.get_max_block_size()? as usize)
+                .with_block_size_hit(max_block_size)
                 .build_local_full_sort_pipeline(pipeline, false)?;
                 pipeline
                     .add_accumulating_transformer(|| TransformBlockTaskPacker::create(&self.spec));
 
                 // Each task goes to the first worker that takes one.
-                let width = compute_matched_prefetch_width(max_threads, max_io);
+                let is_remote = shared.is_remote_storage();
+                let width = compute_in_place_prefetch_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
-                    .map(|_| TransformInPlacePrefetch::into_pipe_item(shared.clone()))
-                    .collect();
+                    .map(|_| {
+                        TransformInPlacePrefetch::try_into_pipe_item(
+                            shared.clone(),
+                            &self.spec,
+                            func_ctx.clone(),
+                        )
+                    })
+                    .collect::<Result<_>>()?;
                 pipeline.add_pipe(Pipe::create(width, width, items));
                 pipeline.resize(max_threads, true)?;
                 let items = (0..max_threads)
@@ -347,7 +391,7 @@ impl MutationInPlace {
                     })
                     .collect::<Result<_>>()?;
                 pipeline.add_pipe(Pipe::create(max_threads, max_threads, items));
-                let width = compute_matched_upload_width(max_threads, max_io);
+                let width = compute_in_place_upload_width(max_threads, max_io, is_remote);
                 pipeline.resize(width, true)?;
                 let items = (0..width)
                     .map(|_| TransformMatchedBlockUpload::into_pipe_item())
@@ -362,62 +406,36 @@ impl MutationInPlace {
 
     /// Inserts the not matched rows as the RowFetch-based path does. Output 0 holds the logs of
     /// the patched blocks and passes through.
-    fn build_not_matched(
-        &self,
-        builder: &mut PipelineBuilder,
-        tbl: &Arc<dyn Table>,
-        cluster_stats_gen: &ClusterStatsGenerator,
-    ) -> Result<()> {
-        let table = FuseTable::try_from_table(tbl.as_ref())?;
-        let lanes = builder.main_pipeline.output_len() - 1;
-        let mut items = Vec::with_capacity(lanes + 1);
-        items.push(create_dummy_item());
-        for _ in 0..lanes {
-            items.push(
-                MergeIntoNotMatchedProcessor::create(
-                    self.unmatched.clone(),
-                    self.unmatched_schema.clone(),
-                    builder.func_ctx.clone(),
-                    builder.ctx.clone(),
-                )?
-                .into_pipe_item(),
-            );
+    fn build_not_matched(&self, builder: &mut PipelineBuilder, tbl: &Arc<dyn Table>) -> Result<()> {
+        let lanes = 1..builder.main_pipeline.output_len();
+        if lanes.is_empty() {
+            return Ok(());
         }
+        let max_block_size = builder.settings.get_max_block_size()? as usize;
+        let ctx = builder.ctx.clone();
+        let func_ctx = builder.func_ctx.clone();
         builder
             .main_pipeline
-            .add_pipe(Pipe::create(lanes + 1, lanes + 1, items));
-        builder.build_fill_columns_in_merge_into(
-            tbl.clone(),
-            lanes,
-            true,
-            self.unmatched.clone(),
-        )?;
-        builder.build_compact_and_cluster_sort_in_merge_into(
-            table,
-            true,
-            lanes,
-            table.get_block_thresholds(),
-        )?;
-        let mut items = Vec::with_capacity(lanes + 1);
-        items.push(create_dummy_item());
-        for _ in 0..lanes {
-            items.push(
-                TransformSerializeBlock::try_create(
-                    builder.ctx.clone(),
-                    InputPort::create(),
-                    OutputPort::create(),
-                    table,
-                    cluster_stats_gen.clone(),
-                    MutationKind::MergeInto,
-                    self.table_meta_timestamps,
-                )?
-                .into_pipe_item(),
-            );
-        }
-        builder
-            .main_pipeline
-            .add_pipe(Pipe::create(lanes + 1, lanes + 1, items));
-        Ok(())
+            .build_on_outputs(lanes.clone(), |pipeline| {
+                pipeline.add_accumulating_transformer(|| {
+                    CoalesceBlocks::new(max_block_size, COALESCE_PAYLOAD_BLOCK_BYTES)
+                });
+                let width = pipeline.output_len();
+                let items = (0..width)
+                    .map(|_| {
+                        Ok(MergeIntoNotMatchedProcessor::create(
+                            self.unmatched.clone(),
+                            self.unmatched_schema.clone(),
+                            func_ctx.clone(),
+                            ctx.clone(),
+                        )?
+                        .into_pipe_item())
+                    })
+                    .collect::<Result<_>>()?;
+                pipeline.add_pipe(Pipe::create(width, width, items));
+                Ok(())
+            })?;
+        builder.build_mutation_append(tbl, lanes, &self.unmatched, self.table_meta_timestamps)
     }
 }
 
@@ -433,12 +451,9 @@ struct TargetField {
 /// The target table of an in-place mutation. Three column numberings meet here: fields of
 /// `table.schema()`, fields of `schema_with_stream()` (the clauses' `FieldIndex`), and positions
 /// in a stored block, the fields of `schema_with_stream().remove_virtual_computed_fields()`.
-/// They are mapped by name.
+/// Physical columns are resolved via `Metadata` so column-alias lists cannot rename them.
 struct InPlaceTarget<'a> {
     table: &'a dyn Table,
-    /// The database and the name that qualify the target columns in the statement.
-    database: Option<&'a str>,
-    name: String,
     schema_with_stream: Arc<TableSchema>,
     stored_schema: TableSchema,
     /// The binding of each stored field, by symbol.
@@ -447,13 +462,6 @@ struct InPlaceTarget<'a> {
 
 impl<'a> InPlaceTarget<'a> {
     fn try_create(table: &'a dyn Table, mutation: &'a Mutation) -> Result<Self> {
-        let (database, name) = match &mutation.table_name_alias {
-            None => (
-                Some(mutation.database_name.as_str()),
-                mutation.table_name.clone(),
-            ),
-            Some(alias) => (None, alias.clone()),
-        };
         let schema_with_stream = table.schema_with_stream();
         let stored_schema = schema_with_stream.remove_virtual_computed_fields();
         let mut fields = BTreeMap::new();
@@ -461,9 +469,7 @@ impl<'a> InPlaceTarget<'a> {
             if matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_))) {
                 continue;
             }
-            let Some(binding) = mutation.bind_context.columns.iter().find(|binding| {
-                BindContext::match_column_binding(database, Some(&name), field.name(), binding)
-            }) else {
+            let Some(binding) = mutation.target_column_binding(field.name()) else {
                 continue;
             };
             fields.insert(binding.index, TargetField {
@@ -474,8 +480,6 @@ impl<'a> InPlaceTarget<'a> {
         }
         Ok(Self {
             table,
-            database,
-            name,
             schema_with_stream,
             stored_schema,
             fields,
@@ -552,6 +556,7 @@ impl PhysicalPlanBuilder {
     /// Builds the `MutationInPlace` plan of a MERGE INTO or UPDATE ... FROM over its built
     /// input, then the commit. With `all_matched_guarded`, the rows that no matched clause takes
     /// are dropped before they are sorted, see [`build_matched_pre_filter`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_mutation_in_place(
         &self,
         mut plan: PhysicalPlan,
@@ -560,6 +565,7 @@ impl PhysicalPlanBuilder {
         table: &dyn Table,
         mutation_build_info: MutationBuildInfo,
         all_matched_guarded: bool,
+        active_source_lazy_tables: &[SourceLazyTable],
     ) -> Result<PhysicalPlan> {
         let Mutation {
             bind_context,
@@ -570,16 +576,15 @@ impl PhysicalPlanBuilder {
             distributed,
             row_id_index,
             row_id_shuffle,
-            database_name,
-            table_name,
             ..
         } = mutation;
         let target = InPlaceTarget::try_create(table, mutation)?;
+        let pre_input_schema = plan.output_schema()?;
         let matched_guard = if all_matched_guarded {
             build_matched_pre_filter(
                 &self.ctx.get_function_context()?,
                 matched_evaluators,
-                plan.output_schema()?.as_ref(),
+                pre_input_schema.as_ref(),
             )?
         } else {
             None
@@ -596,13 +601,36 @@ impl PhysicalPlanBuilder {
                 .iter()
                 .filter(|column| **column != *row_id_index && !target.fields.contains_key(column)),
         );
+        let mut unmatched_needed_cols = ColumnSet::new();
+        for evaluator in unmatched_evaluators {
+            if let Some(cond) = &evaluator.condition {
+                cond.collect_used_columns(&mut unmatched_needed_cols);
+            }
+            for val in &evaluator.values {
+                val.collect_used_columns(&mut unmatched_needed_cols);
+            }
+        }
 
-        let matched_guard = match strategy {
+        let mut matched_guard = match strategy {
             // Every row is matched: the rows no clause takes, and the columns only the guard
-            // reads, are dropped before the shuffle.
+            // reads, are dropped before the shuffle. When source RowFetch is active, preserve
+            // the source `_row_id` columns instead of lazy payload columns not yet fetched.
             MutationStrategy::MatchedOnly => {
                 if let Some(guard) = matched_guard {
-                    plan = filter_to_payload(plan, guard, &payload_columns)?;
+                    let mut pre_fetch_columns: Vec<Symbol> = payload_columns
+                        .iter()
+                        .copied()
+                        .filter(|col| pre_input_schema.has_field(&col.to_string()))
+                        .collect();
+                    for src in active_source_lazy_tables {
+                        if src.lazy_columns.iter().any(|c| {
+                            used_columns.contains(c) && !pre_input_schema.has_field(&c.to_string())
+                        }) && !pre_fetch_columns.contains(&src.row_id_index)
+                        {
+                            pre_fetch_columns.push(src.row_id_index);
+                        }
+                    }
+                    plan = filter_to_payload(plan, guard, &pre_fetch_columns)?;
                 }
                 None
             }
@@ -611,23 +639,69 @@ impl PhysicalPlanBuilder {
             _ => matched_guard,
         };
         let input_schema = plan.output_schema()?;
+        let row_id_offset = input_schema.index_of(&row_id_index.to_string())?;
         if *distributed && *row_id_shuffle {
             plan = build_block_id_shuffle_exchange(
                 plan,
                 bind_context,
                 input_schema.clone(),
-                database_name,
-                table_name,
+                *row_id_index,
+                row_id_offset,
             )?;
+        }
+
+        let mut matched_schema = input_schema.clone();
+        let mut unmatched_schema = input_schema;
+        let mut pre_split = false;
+        match strategy {
+            MutationStrategy::MatchedOnly => {
+                (plan, matched_schema) = build_source_row_fetch_all(
+                    plan,
+                    &self.metadata,
+                    matched_schema,
+                    active_source_lazy_tables,
+                    &used_columns,
+                )?;
+                unmatched_schema = matched_schema.clone();
+            }
+            MutationStrategy::MixedMatched => {
+                let needs_source_fetch = active_source_lazy_tables.iter().any(|src| {
+                    src.lazy_columns.iter().any(|c| {
+                        (used_columns.contains(c) || unmatched_needed_cols.contains(c))
+                            && !matched_schema.has_field(&c.to_string())
+                    })
+                });
+                if needs_source_fetch {
+                    plan = PhysicalPlan::new(MutationSplit {
+                        input: plan,
+                        split_index: row_id_offset,
+                        has_row_fetch: false,
+                        matched_guard: matched_guard.take(),
+                        meta: PhysicalPlanMeta::new("MutationSplit"),
+                    });
+                    (plan, matched_schema, unmatched_schema, _) = build_source_row_fetch_split(
+                        plan,
+                        &self.metadata,
+                        matched_schema,
+                        unmatched_schema,
+                        row_id_offset,
+                        active_source_lazy_tables,
+                        &used_columns,
+                        &unmatched_needed_cols,
+                    )?;
+                    pre_split = true;
+                }
+            }
+            _ => {}
         }
 
         let payload = payload_columns
             .iter()
-            .map(|column| input_schema.index_of(&column.to_string()))
+            .map(|column| matched_schema.index_of(&column.to_string()))
             .collect::<Result<Vec<_>>>()?;
         let payload_fields = payload
             .iter()
-            .map(|position| input_schema.field(*position).clone())
+            .map(|position| matched_schema.field(*position).clone())
             .collect();
         let spec = self.in_place_update_spec(
             &target,
@@ -638,7 +712,7 @@ impl PhysicalPlanBuilder {
             &payload_columns,
             payload_fields,
         )?;
-        let unmatched = self.in_place_unmatched_exprs(unmatched_evaluators, &input_schema)?;
+        let unmatched = self.in_place_unmatched_exprs(unmatched_evaluators, &unmatched_schema)?;
         let segments = mutation_build_info
             .table_snapshot
             .segments()
@@ -653,12 +727,14 @@ impl PhysicalPlanBuilder {
             table_info: table_info.clone(),
             target_table_index: *target_table_index,
             strategy: strategy.clone(),
-            row_id_offset: input_schema.index_of(&row_id_index.to_string())?,
+            row_id_offset,
             payload,
             matched_guard,
+            pre_split,
+            matched_schema: Some(matched_schema),
             spec,
             unmatched,
-            unmatched_schema: input_schema,
+            unmatched_schema,
             segments,
             table_meta_timestamps: mutation_build_info.table_meta_timestamps,
         });
@@ -674,12 +750,16 @@ impl PhysicalPlanBuilder {
             });
         }
 
+        let kind = match mutation.mutation_type {
+            MutationType::Update | MutationType::Merge => MutationKind::Update,
+            MutationType::Delete => MutationKind::Delete,
+        };
         let mut plan = PhysicalPlan::new(CommitSink {
             input: plan,
             snapshot: mutation_build_info.table_snapshot,
             table_info,
             commit_type: CommitType::Mutation {
-                kind: MutationKind::Update,
+                kind,
                 merge_meta: false,
             },
             update_stream_meta: mutation_build_info.update_stream_meta,
@@ -769,10 +849,10 @@ impl PhysicalPlanBuilder {
                 eval_schema.index_of(name)
             }
         };
-        // A single clause that takes every matched row sets its columns directly, without
-        // `if(predicate, value, column)`, as in `build_mutation`.
-        let direct = mutation.matched_evaluators.len() == 1
-            && (pre_filtered || mutation.matched_evaluators[0].condition.is_none());
+        // A single clause filters its matched rows before evaluating `update_lists` (see
+        // `UpdateByExprMutator::update_single_clause`), so it sets its assigned columns directly
+        // without `if(predicate, value, column)`.
+        let direct = mutation.matched_evaluators.len() == 1;
         let mut matched = Vec::with_capacity(mutation.matched_evaluators.len());
         for evaluator in &mutation.matched_evaluators {
             let condition = evaluator
@@ -792,13 +872,11 @@ impl PhysicalPlanBuilder {
             };
             let update_list = generate_update_list(
                 self.ctx.clone(),
-                &mutation.bind_context,
+                mutation,
                 update_list,
                 target.schema_with_stream.as_ref().into(),
                 col_indices,
                 PREDICATE_COLUMN_INDEX,
-                target.database,
-                &target.name,
             )?
             .into_iter()
             .map(|(field_index, expr)| {
@@ -861,5 +939,122 @@ impl PhysicalPlanBuilder {
                 Ok((evaluator.source_schema.clone(), condition, values))
             })
             .collect()
+    }
+}
+
+const COALESCE_PAYLOAD_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Coalesces tiny streaming `DataBlock`s into bounded batches (`max_rows` / `max_bytes`) while
+/// passing already-large blocks (`RowFetch` `10 MiB` slices) and metadata blocks straight through.
+struct CoalesceBlocks {
+    max_rows: usize,
+    max_bytes: usize,
+    pending: Vec<DataBlock>,
+    rows: usize,
+    bytes: usize,
+}
+
+impl CoalesceBlocks {
+    fn new(max_rows: usize, max_bytes: usize) -> Self {
+        Self {
+            max_rows: max_rows.max(1),
+            max_bytes: max_bytes.max(1),
+            pending: Vec::new(),
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    fn flush(&mut self) -> Result<Vec<DataBlock>> {
+        self.rows = 0;
+        self.bytes = 0;
+        match self.pending.len() {
+            0 => Ok(vec![]),
+            1 => Ok(std::mem::take(&mut self.pending)),
+            _ => {
+                let blocks = std::mem::take(&mut self.pending);
+                Ok(vec![DataBlock::concat(&blocks)?])
+            }
+        }
+    }
+}
+
+impl AccumulatingTransform for CoalesceBlocks {
+    const NAME: &'static str = "CoalesceBlocks";
+
+    fn transform(&mut self, data: DataBlock) -> Result<Vec<DataBlock>> {
+        if data.get_meta().is_some() {
+            let mut out = self.flush()?;
+            out.push(data);
+            return Ok(out);
+        }
+        let num_rows = data.num_rows();
+        if num_rows == 0 {
+            return Ok(vec![]);
+        }
+        let num_bytes = data.estimate_block_size(data.num_columns());
+        if self.pending.is_empty() && (num_rows >= self.max_rows || num_bytes >= self.max_bytes) {
+            return Ok(vec![data]);
+        }
+        self.rows += num_rows;
+        self.bytes += num_bytes;
+        self.pending.push(data);
+        if self.rows >= self.max_rows || self.bytes >= self.max_bytes {
+            self.flush()
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    fn on_finish(&mut self, output: bool) -> Result<Vec<DataBlock>> {
+        if !output {
+            self.pending.clear();
+            self.rows = 0;
+            self.bytes = 0;
+            return Ok(vec![]);
+        }
+        self.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::FromData;
+    use databend_common_expression::types::UInt64Type;
+
+    use super::*;
+
+    #[test]
+    fn test_coalesce_blocks_merges_micro_blocks_and_passes_large_blocks() -> Result<()> {
+        let mut c = CoalesceBlocks::new(4, 1 << 20);
+        // Large block (>= max_rows) passes straight through without buffering.
+        let large = DataBlock::new_from_columns(vec![UInt64Type::from_data(vec![1, 2, 3, 4])]);
+        let out = c.transform(large)?;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].num_rows(), 4);
+
+        // Micro-blocks accumulate until max_rows, then flush concatenated, with tail on_finish.
+        assert!(
+            c.transform(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+                vec![10, 11]
+            )]))?
+            .is_empty()
+        );
+        let flushed = c.transform(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+            vec![12, 13],
+        )]))?;
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].num_rows(), 4);
+
+        assert!(
+            c.transform(DataBlock::new_from_columns(vec![UInt64Type::from_data(
+                vec![20]
+            )]))?
+            .is_empty()
+        );
+        let tail = c.on_finish(true)?;
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].num_rows(), 1);
+        Ok(())
     }
 }

@@ -18,7 +18,6 @@ use std::fmt;
 use std::sync::Arc;
 
 use databend_common_ast::ParseError;
-use databend_common_ast::ast::Expr;
 use databend_common_ast::ast::MatchOperation;
 use databend_common_ast::ast::MatchedClause;
 use databend_common_ast::ast::UnmatchedClause;
@@ -31,7 +30,6 @@ use databend_common_expression::types::DataType;
 use databend_common_pipeline::core::SharedLockGuard;
 
 use crate::BindContext;
-use crate::ColumnSet;
 use crate::IndexType;
 use crate::Metadata;
 use crate::ScalarBinder;
@@ -145,10 +143,6 @@ impl Binder {
             expected_ttl,
         } = mutation;
 
-        let update_from = matches!(&expression, MutationExpression::Update {
-            from: Some(_),
-            ..
-        });
         let (catalog_name, database_name, table_name, table_name_alias) = (
             target_table_identifier.catalog_name(),
             target_table_identifier.database_name(),
@@ -157,21 +151,22 @@ impl Binder {
         );
 
         // Add table lock before execution.
-        let lock_guard = if strategy != MutationStrategy::NotMatchedOnly {
-            self.ctx
-                .clone()
-                .acquire_table_lock(
-                    &catalog_name,
-                    &database_name,
-                    &table_name,
-                    &LockTableOption::LockWithRetry,
-                )
-                .await
-                .map_err(|err| target_table_identifier.not_found_suggest_error(err))?
-                .map(SharedLockGuard::new)
-        } else {
-            None
-        };
+        let lock_guard =
+            if strategy != MutationStrategy::NotMatchedOnly && !self.maintains_stored_data {
+                self.ctx
+                    .clone()
+                    .acquire_table_lock(
+                        &catalog_name,
+                        &database_name,
+                        &table_name,
+                        &LockTableOption::LockWithRetry,
+                    )
+                    .await
+                    .map_err(|err| target_table_identifier.not_found_suggest_error(err))?
+                    .map(SharedLockGuard::new)
+            } else {
+                None
+            };
 
         let table = self
             .ctx
@@ -186,7 +181,7 @@ impl Binder {
                 table.clone(),
                 &target_table_identifier,
                 table_schema.clone(),
-                expected_ttl.is_some(),
+                expected_ttl.is_some() || self.maintains_stored_data,
             )
             .await?;
         let target_table_index = bind_result.target_table_index;
@@ -295,7 +290,6 @@ impl Binder {
             &input,
             &mutation_type,
             &mutation_strategy,
-            update_from,
             target_table_index,
             target_table_row_id_index,
             &mut matched_evaluators,
@@ -303,29 +297,7 @@ impl Binder {
         if in_place.is_some() {
             // The matched clauses read target columns from the target blocks, not the input.
             input = reset_target_scan(&input, target_table_index);
-            // The input carries `_row_id` and the source columns the clauses read; the joins
-            // and filters below the mutation add the columns of their own conditions.
-            let mut used_columns = ColumnSet::new();
-            for evaluator in &matched_evaluators {
-                let update_list = evaluator.update.iter().flat_map(|update| update.values());
-                for expr in evaluator.condition.iter().chain(update_list) {
-                    expr.collect_used_columns(&mut used_columns);
-                }
-            }
-            for evaluator in &unmatched_evaluators {
-                for expr in evaluator.condition.iter().chain(&evaluator.values) {
-                    expr.collect_used_columns(&mut used_columns);
-                }
-            }
-            used_columns.extend(bind_context.bound_internal_columns.values().copied());
-            {
-                let metadata = self.metadata.read();
-                required_columns.retain(|column| {
-                    *column == target_table_row_id_index
-                        || (metadata.column(*column).table_index() != Some(target_table_index)
-                            && used_columns.contains(column))
-                });
-            }
+            required_columns.retain(|column| *column == target_table_row_id_index);
             // A few small target columns the matched conditions read are scanned, so that the
             // rows no clause takes are filtered out before they are shuffled and sorted.
             if all_matched_clauses_guarded(&mutation_strategy, &matched_evaluators) {
@@ -342,7 +314,6 @@ impl Binder {
             catalog_name,
             database_name,
             table_name,
-            table_name_alias,
             bind_context: Box::new(bind_context.clone()),
             metadata: self.metadata.clone(),
             mutation_type,
@@ -355,7 +326,7 @@ impl Binder {
             distributed: false,
             row_id_shuffle: true,
             row_id_index: target_table_row_id_index,
-            can_try_update_column_only: self.can_try_update_column_only(&matched_clauses),
+            source_lazy_tables: vec![],
             lock_guard,
             no_effect: false,
             predicate_column_index: None,
@@ -377,10 +348,39 @@ impl Binder {
 
         // rewrite async function and udf
         s_expr = self.rewrite_udf(&mut bind_context, s_expr)?;
-        if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan)
-            && mutation.mutation_type == MutationType::Merge
-        {
-            mutation.refresh_merge_required_columns();
+        if matches!(
+            s_expr.plan(),
+            RelOperator::Mutation(m) if m.strategy != MutationStrategy::Direct
+        ) {
+            if matches!(
+                s_expr.plan(),
+                RelOperator::Mutation(m) if m.mutation_type == MutationType::Merge
+            ) && self.ctx.get_settings().get_enable_merge_into_row_fetch()?
+                && let Some(child_arc) = s_expr.children.first().cloned()
+            {
+                let mut child = Arc::unwrap_or_clone(child_arc);
+                let source_lazy_tables = if let RelOperator::Mutation(m) = s_expr.plan() {
+                    super::source_lazy::prepare_merge_source_lazy_tables(
+                        &self.metadata,
+                        &mut child,
+                        m.target_table_index,
+                        &m.strategy,
+                        &m.matched_evaluators,
+                        &m.unmatched_evaluators,
+                    )?
+                } else {
+                    vec![]
+                };
+                if !source_lazy_tables.is_empty() {
+                    s_expr = s_expr.replace_children([Arc::new(child)]);
+                    if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan) {
+                        mutation.source_lazy_tables = source_lazy_tables;
+                    }
+                }
+            }
+            if let RelOperator::Mutation(mutation) = Arc::make_mut(&mut s_expr.plan) {
+                mutation.refresh_clause_required_columns();
+            }
         }
 
         Ok(Plan::DataMutation {
@@ -388,27 +388,6 @@ impl Binder {
             schema,
             metadata: self.metadata.clone(),
         })
-    }
-
-    fn can_try_update_column_only(&self, matched_clauses: &[MatchedClause]) -> bool {
-        if matched_clauses.len() == 1 {
-            let matched_clause = &matched_clauses[0];
-            if matched_clause.selection.is_none() {
-                if let MatchOperation::Update {
-                    update_list,
-                    is_star,
-                } = &matched_clause.operation
-                {
-                    let mut is_column_only = true;
-                    for update_expr in update_list {
-                        is_column_only =
-                            is_column_only && matches!(update_expr.expr, Expr::ColumnRef { .. });
-                    }
-                    return is_column_only || *is_star;
-                }
-            }
-        }
-        false
     }
 
     async fn bind_matched_clause(
@@ -520,20 +499,25 @@ impl Binder {
             None
         };
         if clause.insert_operation.is_star {
-            let default_schema = table_schema.remove_computed_fields();
-            let mut values = Vec::with_capacity(default_schema.num_fields());
-            let all_source_columns = all_source_columns.unwrap();
-            for idx in 0..default_schema.num_fields() {
-                let scalar = all_source_columns.get(&idx).unwrap().clone();
-                // cast expr
-                values.push(wrap_cast(
-                    &scalar,
-                    &DataType::from(default_schema.field(idx).data_type()),
-                ));
+            let all_source_columns = all_source_columns.ok_or_else(|| {
+                ErrorCode::Internal("INSERT * has no source columns bound".to_string())
+            })?;
+            let mut values = Vec::with_capacity(table_schema.num_fields());
+            for (index, field) in table_schema.fields().iter().enumerate() {
+                if field.computed_expr().is_some() {
+                    continue;
+                }
+                let scalar = all_source_columns.get(&index).ok_or_else(|| {
+                    ErrorCode::Internal(format!(
+                        "INSERT * has no source column for `{}`",
+                        field.name()
+                    ))
+                })?;
+                values.push(wrap_cast(scalar, &DataType::from(field.data_type())));
             }
 
             Ok(UnmatchedEvaluator {
-                source_schema: Arc::new(Arc::new(default_schema).into()),
+                source_schema: Arc::new(Arc::new(table_schema.remove_computed_fields()).into()),
                 condition,
                 values,
             })
