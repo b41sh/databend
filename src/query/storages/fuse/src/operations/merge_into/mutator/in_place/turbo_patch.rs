@@ -1041,6 +1041,7 @@ pub(super) fn try_patch_turbo(
         virtual_path_statistics: None,
         column_groups: Vec::new(),
         virtual_block_meta: None,
+        virtual_block_meta_v2: None,
         create_on: Some(Utc::now()),
     };
 

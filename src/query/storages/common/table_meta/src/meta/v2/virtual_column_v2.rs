@@ -53,8 +53,10 @@ pub struct VirtualSegmentLayoutsV2 {
 /// Shredded shape of all source Variant columns in one sidecar.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualLayoutV2 {
-    /// Hash of the canonical Parquet schema. Writers and readers compare it
-    /// with the sidecar schema rebuilt from this layout.
+    /// SipHash-2-4 of a canonical encoding of the other fields of the layout.
+    /// The sidecar Parquet schema is derived from the layout alone, so equal
+    /// fingerprints mean equal schemas; it keys schema caches and tells
+    /// whether blocks share a layout.
     pub schema_fingerprint: [u8; 16],
     /// Number of Parquet leaves in the sidecar. Leaf ordinals follow the
     /// depth-first order of the Parquet schema.

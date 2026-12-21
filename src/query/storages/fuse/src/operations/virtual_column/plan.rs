@@ -852,6 +852,12 @@ pub async fn plan_refresh_virtual_column(
     }
     let layout_policy = fuse_table.virtual_column_layout_policy();
     let _ = VirtualColumnBuilder::try_create(source_schema.clone(), layout_policy)?;
+    // TODO(virtual-column-v2): step 3. With `virtual_column_format = 'variant'`,
+    // sample the blocks of every segment (the legacy path statistics have no
+    // types and no array elements), feed them to `VirtualColumnLayoutPlannerV2`
+    // through an observer shared with `admit_sampled_block`, keep the samples in
+    // the presample cache for the sidecar writer, and commit the layouts and
+    // block metas of the segment.
 
     let (seg_filter, block_filter) = match selection.as_ref() {
         Some(RefreshSelection::SegmentLocation(loc)) => (Some(loc.clone()), None),

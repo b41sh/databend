@@ -147,6 +147,7 @@ use sha2::Digest;
 
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
+use crate::DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES;
 use crate::FUSE_OPT_KEY_ATTACH_COLUMN_IDS;
 use crate::FUSE_OPT_KEY_BLOCK_IN_MEM_SIZE_THRESHOLD;
 use crate::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
@@ -160,6 +161,7 @@ use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
 use crate::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
+use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use crate::FuseSegmentFormat;
@@ -177,7 +179,9 @@ use crate::io::SnapshotStatsReader;
 use crate::io::TableFileOwner;
 use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
+use crate::io::VirtualColumnFormat;
 use crate::io::VirtualColumnLayoutPolicy;
+use crate::io::VirtualLayoutPolicyV2;
 use crate::io::WriteSettings;
 use crate::operations::ChangesDesc;
 use crate::operations::SnapshotHint;
@@ -522,6 +526,27 @@ impl FuseTable {
                 DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
             ),
         }
+    }
+
+    pub fn virtual_column_format(&self) -> VirtualColumnFormat {
+        VirtualColumnFormat::from_option(
+            self.table_info
+                .options()
+                .get(FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT)
+                .map(String::as_str),
+        )
+    }
+
+    /// The leaf budget is fixed for now; the path statistics limit is shared
+    /// with the legacy format.
+    pub fn virtual_layout_policy_v2(&self) -> VirtualLayoutPolicyV2 {
+        VirtualLayoutPolicyV2::new(
+            DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES,
+            self.get_option(
+                FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
+                DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
+            ),
+        )
     }
 
     pub async fn remove_inverted_index_files_by_op(

@@ -24,6 +24,7 @@ mod stream;
 mod vector_index_writer;
 mod virtual_column;
 mod virtual_column_layout;
+mod virtual_column_v2;
 mod virtual_segment_schema;
 mod write_settings;
 
@@ -56,6 +57,9 @@ pub use virtual_column::VirtualColumnBuilder;
 pub use virtual_column::VirtualColumnState;
 pub use virtual_column_layout::VirtualColumnLayoutPlanner;
 pub use virtual_column_layout::VirtualColumnLayoutPolicy;
+pub use virtual_column_v2::VirtualColumnFormat;
+pub use virtual_column_v2::VirtualColumnLayoutPlannerV2;
+pub use virtual_column_v2::VirtualLayoutPolicyV2;
 pub use virtual_segment_schema::build_virtual_segment_schema;
 pub use write_settings::MAX_BLOCK_UNCOMPRESSED_SIZE;
 pub use write_settings::WriteSettings;

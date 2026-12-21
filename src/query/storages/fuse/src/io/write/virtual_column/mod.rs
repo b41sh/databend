@@ -32,8 +32,9 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::BinaryColumn;
 pub use path_statistics::JsonPathStatisticsBuilder;
+pub(in crate::io::write) use path_trie::canonicalize_noncanonical_jsonb;
 
-pub(super) fn extract_variant_fields(schema: &TableSchemaRef) -> (Vec<TableField>, Vec<usize>) {
+pub(in crate::io::write) fn extract_variant_fields(schema: &TableSchemaRef) -> (Vec<TableField>, Vec<usize>) {
     let mut fields = Vec::new();
     let mut offsets = Vec::new();
     for (i, field) in schema.fields().iter().enumerate() {
@@ -55,7 +56,7 @@ pub(super) fn clamp_policy_limit(configured: usize, max_default: usize) -> usize
 }
 
 #[inline]
-pub(super) fn fast_variant_column(entry: &BlockEntry) -> Option<(&BinaryColumn, Option<&Bitmap>)> {
+pub(in crate::io::write) fn fast_variant_column(entry: &BlockEntry) -> Option<(&BinaryColumn, Option<&Bitmap>)> {
     match entry {
         BlockEntry::Column(Column::Variant(bin)) => Some((bin, None)),
         BlockEntry::Column(Column::Nullable(inner)) => match inner.column() {

@@ -41,6 +41,13 @@ pub const DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS: usize = 1024;
 pub const MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS: usize = 10000;
 pub const DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS: usize = 10000;
 pub const MAX_VIRTUAL_COLUMN_PATH_STATISTICS: usize = 50000;
+/// Storage format of virtual columns: unset for the legacy sidecars, or
+/// `variant` for shredded Parquet Variant sidecars.
+pub const FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT: &str = "virtual_column_format";
+pub const VIRTUAL_COLUMN_FORMAT_VARIANT: &str = "variant";
+/// Default and hard upper bound of the Parquet leaves of one shredded sidecar.
+pub const DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES: usize = 512;
+pub const MAX_VIRTUAL_COLUMN_V2_LEAVES: usize = 2048;
 pub const FUSE_OPT_KEY_AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD: &str =
     "auto_compaction_imperfect_blocks_threshold";
 pub const FUSE_OPT_KEY_ATTACH_COLUMN_IDS: &str = "attach_column_ids";

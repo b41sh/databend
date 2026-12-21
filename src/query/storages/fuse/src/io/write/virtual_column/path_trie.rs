@@ -229,7 +229,7 @@ fn walk_root_object(
 /// Canonicalizes non-canonical but readable JSONB bytes (such as objects or
 /// nested array elements with unsorted or duplicate keys) via `jsonb::from_slice`.
 /// Returns `None` when the input is genuinely unreadable/corrupt JSONB.
-pub(super) fn canonicalize_noncanonical_jsonb(row_bytes: &[u8]) -> Option<Vec<u8>> {
+pub(in crate::io::write) fn canonicalize_noncanonical_jsonb(row_bytes: &[u8]) -> Option<Vec<u8>> {
     jsonb::from_slice(row_bytes)
         .ok()
         .and_then(|v| v.to_vec().ok())
