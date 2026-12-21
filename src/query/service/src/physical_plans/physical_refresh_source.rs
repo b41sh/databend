@@ -36,14 +36,17 @@ use databend_common_sql::executor::physical_plans::FragmentKind;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::VirtualColumnBuilder;
 use databend_common_storages_fuse::operations::BuildVirtualColumnTransform;
+use databend_common_storages_fuse::operations::BuildVirtualColumnV2Transform;
 use databend_common_storages_fuse::operations::IndexRefreshPartSource;
 use databend_common_storages_fuse::operations::MutationLogEntry;
 use databend_common_storages_fuse::operations::VirtualColumnRefreshPartInfo;
 use databend_common_storages_fuse::operations::VirtualColumnRefreshSource;
 use databend_common_storages_fuse::operations::WriteVirtualColumnTransform;
+use databend_common_storages_fuse::operations::WriteVirtualColumnV2Transform;
 use databend_common_storages_fuse::operations::virtual_column_source_fields;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use parking_lot::Mutex;
 
 use crate::physical_plans::CommitSink;
@@ -63,6 +66,15 @@ use crate::sessions::TableContextProgress;
 pub enum RefreshKind {
     VirtualColumn {
         segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+        #[serde(skip, default)]
+        presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
+        #[serde(default)]
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    },
+    /// Shredded Parquet Variant sidecars (`virtual_column_format = 'variant'`).
+    VirtualColumnV2 {
+        /// The layout planned for each segment whose blocks are refreshed.
+        segment_layouts: HashMap<usize, Arc<VirtualLayoutV2>>,
         #[serde(skip, default)]
         presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
         #[serde(default)]
@@ -109,6 +121,9 @@ pub struct RefreshCommitSpec {
     pub expected_indexes: Vec<TableIndex>,
     pub expected_stored_columns: Vec<(ColumnId, String)>,
     pub pre_resolved_mutations: Vec<MutationLogEntry>,
+    /// The layouts of the shredded sidecars a virtual column refresh attaches,
+    /// by segment index.
+    pub virtual_layouts_v2: HashMap<usize, Arc<VirtualLayoutV2>>,
 }
 
 /// Builds the shared local/distributed `RefreshSource -> [Exchange(Merge)] -> CommitSink`
@@ -154,6 +169,7 @@ pub fn build_refresh_physical_plan(
             expected_indexes: commit_spec.expected_indexes,
             expected_stored_columns: commit_spec.expected_stored_columns,
             pre_resolved_mutations: commit_spec.pre_resolved_mutations,
+            virtual_layouts_v2: commit_spec.virtual_layouts_v2,
         },
         update_stream_meta: vec![],
         recluster_info: None,
@@ -173,6 +189,14 @@ impl std::fmt::Debug for RefreshSource {
             } => f
                 .debug_struct("RefreshSource")
                 .field("kind", &"VirtualColumn")
+                .field("parts", &self.parts.len())
+                .field("segments", &segment_layouts.len())
+                .finish(),
+            RefreshKind::VirtualColumnV2 {
+                segment_layouts, ..
+            } => f
+                .debug_struct("RefreshSource")
+                .field("kind", &"VirtualColumnV2")
                 .field("parts", &self.parts.len())
                 .field("segments", &segment_layouts.len())
                 .finish(),
@@ -217,6 +241,9 @@ impl IPhysicalPlan for RefreshSource {
         let fuse_table = FuseTable::try_from_table(table.as_ref())?;
         if self.parts.is_empty() {
             if let RefreshKind::VirtualColumn {
+                presampled_blocks, ..
+            }
+            | RefreshKind::VirtualColumnV2 {
                 presampled_blocks, ..
             } = &self.kind
             {
@@ -291,6 +318,69 @@ impl IPhysicalPlan for RefreshSource {
                 // Stage 3 (Async I/O): upload `_vb_v2` sidecars and emit `MutationLogs`.
                 builder.main_pipeline.add_async_transformer(|| {
                     WriteVirtualColumnTransform::create(
+                        operator.clone(),
+                        processed.clone(),
+                        total_blocks,
+                    )
+                });
+            }
+            RefreshKind::VirtualColumnV2 {
+                segment_layouts,
+                presampled_blocks,
+                table_meta_timestamps,
+            } => {
+                retain_local_presampled_blocks(presampled_blocks, &self.parts);
+
+                let max_threads = (builder.settings.get_max_threads()? as usize)
+                    .min(total_blocks)
+                    .max(1);
+                let (source_schema, field_indices) =
+                    virtual_column_source_fields(&fuse_table.schema());
+                let block_reader = fuse_table.create_block_reader(
+                    builder.ctx.clone(),
+                    Projection::Columns(field_indices),
+                    CachePolicy::READ_ONLY,
+                )?;
+                let write_settings = fuse_table.get_write_settings();
+                let operator = fuse_table.get_operator();
+                let segment_layouts = Arc::new(segment_layouts.clone());
+                let processed = Arc::new(AtomicUsize::new(0));
+
+                // Stage 1 (Async I/O): prefetch compressed source Parquet column chunks.
+                builder.main_pipeline.add_source(
+                    |output| {
+                        let source = VirtualColumnRefreshSource::create(
+                            builder.ctx.clone(),
+                            block_reader.clone(),
+                            presampled_blocks.clone(),
+                            1,
+                        );
+                        PrefetchAsyncSourcer::create(
+                            builder.ctx.get_scan_progress(),
+                            output,
+                            source,
+                        )
+                    },
+                    max_threads,
+                )?;
+                // Stage 2 (Sync CPU): decompress and shred into Parquet Variant sidecars.
+                let location_generator = fuse_table.meta_location_generator().clone();
+                let table_meta_timestamps = *table_meta_timestamps;
+                builder.main_pipeline.add_block_meta_transformer(|| {
+                    BuildVirtualColumnV2Transform::create(
+                        builder.ctx.clone(),
+                        block_reader.clone(),
+                        write_settings.storage_format,
+                        source_schema.clone(),
+                        write_settings.clone(),
+                        segment_layouts.clone(),
+                        location_generator.clone(),
+                        table_meta_timestamps,
+                    )
+                });
+                // Stage 3 (Async I/O): upload `_vb_variant` sidecars and emit `MutationLogs`.
+                builder.main_pipeline.add_async_transformer(|| {
+                    WriteVirtualColumnV2Transform::create(
                         operator.clone(),
                         processed.clone(),
                         total_blocks,

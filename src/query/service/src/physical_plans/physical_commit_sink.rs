@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::plan::ReclusterInfoSideCar;
@@ -35,6 +36,7 @@ use databend_common_storages_fuse::operations::TransformMergeCommitMeta;
 use databend_common_storages_fuse::operations::TruncateGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::readers::snapshot_reader::TableSnapshotAccessor;
 
 use crate::physical_plans::physical_plan::IPhysicalPlan;
@@ -159,20 +161,23 @@ impl IPhysicalPlan for CommitSink {
                     expected_indexes,
                     expected_stored_columns,
                     pre_resolved_mutations,
+                    virtual_layouts_v2,
                 ) = match &self.commit_type {
                     CommitType::Mutation { kind, merge_meta } => {
-                        (*kind, *merge_meta, &[][..], &[][..], &[][..])
+                        (*kind, *merge_meta, &[][..], &[][..], &[][..], None)
                     }
                     CommitType::Refresh {
                         expected_indexes,
                         expected_stored_columns,
                         pre_resolved_mutations,
+                        virtual_layouts_v2,
                     } => (
                         MutationKind::Refresh,
                         false,
                         expected_indexes.as_slice(),
                         expected_stored_columns.as_slice(),
                         pre_resolved_mutations.as_slice(),
+                        Some(virtual_layouts_v2),
                     ),
                     CommitType::Truncate { .. } => unreachable!(),
                 };
@@ -217,6 +222,9 @@ impl IPhysicalPlan for CommitSink {
                                 recluster_info.merged_blocks,
                                 recluster_info.virtual_schemas,
                             )
+                            .with_virtual_layouts_v2(
+                                virtual_layouts_v2.cloned().unwrap_or_default(),
+                            )
                             .with_initial_log_entries(pre_resolved_mutations.iter().cloned())
                         })?;
                 }
@@ -260,5 +268,9 @@ pub enum CommitType {
         expected_stored_columns: Vec<(ColumnId, String)>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pre_resolved_mutations: Vec<MutationLogEntry>,
+        /// The layouts of the shredded sidecars that a virtual column refresh
+        /// attaches, by segment index.
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        virtual_layouts_v2: HashMap<usize, Arc<VirtualLayoutV2>>,
     },
 }

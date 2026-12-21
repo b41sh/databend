@@ -35,6 +35,7 @@ use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsBuilderV2;
 use databend_storages_common_table_meta::meta::column_oriented_segment::VirtualBlockInput;
 use futures::StreamExt;
 use log::info;
@@ -560,6 +561,7 @@ impl MergeTasks {
             // A merged stats file is only valid if every source has stats.
             let mut stats_locations = Some(Vec::new());
             let mut completed = false;
+            let mut virtual_layouts_v2 = VirtualSegmentLayoutsBuilderV2::default();
             // try_join_all preserves source order, independently of decode completion.
             for (segment, segment_blocks) in decoded {
                 let summary = column_defaults.segment_summary(&segment.summary, &segment_blocks);
@@ -571,7 +573,18 @@ impl MergeTasks {
                         schema: virtual_schema.clone(),
                     }
                 }));
+                let first_block = blocks.len();
                 blocks.extend(segment_blocks);
+                // Shredded sidecars of a block refer to the layouts of its segment.
+                let segment_layouts = segment.summary.virtual_layouts_v2.as_ref();
+                for block in &mut blocks[first_block..] {
+                    let layout = block
+                        .virtual_block_meta_v2
+                        .as_ref()
+                        .map(|meta| meta.layout_index)
+                        .and_then(|index| segment_layouts?.layout(index));
+                    virtual_layouts_v2.remap_block(block, layout);
+                }
                 if let Some(locations) = &mut stats_locations {
                     if let Some(meta) = segment.summary.additional_stats_meta.as_ref() {
                         locations
@@ -583,8 +596,7 @@ impl MergeTasks {
             }
             statistics.virtual_segment_schema =
                 build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
-            // TODO(virtual-column-v2): merge the input segments' `virtual_layouts_v2`
-            // and remap `layout_index` of retained blocks' `virtual_block_meta_v2`.
+            statistics.virtual_layouts_v2 = virtual_layouts_v2.build();
             statistics.virtual_col_stats = if blocks.iter().all(|b| b.virtual_block_meta.is_some())
             {
                 Some(generate_virtual_column_statistics(

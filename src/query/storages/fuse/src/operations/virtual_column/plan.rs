@@ -59,6 +59,7 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use futures::future::Either;
 use futures_util::StreamExt;
@@ -79,8 +80,11 @@ use crate::io::SegmentInfoReader;
 use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnBuilder;
+use crate::io::VirtualColumnFormat;
 use crate::io::VirtualColumnLayoutPlanner;
+use crate::io::VirtualColumnLayoutPlannerV2;
 use crate::io::VirtualColumnLayoutPolicy;
+use crate::io::VirtualLayoutPolicyV2;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 
@@ -147,6 +151,11 @@ pub struct PlannedVirtualColumnRefresh {
     /// SQL-visible count of refreshed blocks (excludes whole-segment pathless blocks
     /// so `LIMIT` and `REFRESH` return counts stay unchanged).
     pub refreshed_blocks: u64,
+    /// The sidecar format the blocks are refreshed in.
+    pub format: VirtualColumnFormat,
+    /// With `VirtualColumnFormat::Variant`, the layout planned for each segment
+    /// whose blocks get a shredded sidecar; `segment_layouts` is empty.
+    pub segment_layouts_v2: HashMap<usize, Arc<VirtualLayoutV2>>,
 }
 
 pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
@@ -269,6 +278,13 @@ fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
         BlockVirtualState::EmptyPaths => overwrite,
         BlockVirtualState::Sidecar { meta, .. } => overwrite || !is_valid_v2_sidecar(meta),
     }
+}
+
+/// Whether a block needs a shredded sidecar. Shredded sidecars have no path
+/// statistics to inspect, so a block without one is always refreshed.
+#[inline]
+fn needs_sidecar_refresh_v2(block_meta: &BlockMeta, overwrite: bool) -> bool {
+    overwrite || block_meta.virtual_block_meta_v2.is_none()
 }
 
 #[inline]
@@ -412,6 +428,22 @@ fn select_segment_blocks(
     user_limit: usize,
     selected_so_far: usize,
 ) -> SegmentSelection {
+    select_segment_blocks_by(
+        block_metas,
+        |bm| needs_sidecar_refresh(bm, overwrite),
+        block_filter,
+        user_limit,
+        selected_so_far,
+    )
+}
+
+fn select_segment_blocks_by(
+    block_metas: &[Arc<BlockMeta>],
+    needs_refresh: impl Fn(&BlockMeta) -> bool,
+    block_filter: Option<&str>,
+    user_limit: usize,
+    selected_so_far: usize,
+) -> SegmentSelection {
     if let Some(target) = block_filter
         && !block_metas.iter().any(|bm| bm.location.0 == target)
     {
@@ -420,7 +452,7 @@ fn select_segment_blocks(
     let selected: Vec<_> = block_metas
         .iter()
         .enumerate()
-        .filter(|(_, bm)| needs_sidecar_refresh(bm, overwrite))
+        .filter(|(_, bm)| needs_refresh(bm.as_ref()))
         .map(|(idx, bm)| (idx, bm.clone()))
         .collect();
     // LIMIT is segment-granular and never starves the first segment.
@@ -449,6 +481,20 @@ struct PlannedSegment {
     layout: Option<VirtualColumnLayout>,
 }
 
+/// A segment sampled for shredded sidecars.
+struct PlannedSegmentV2 {
+    segment_idx: usize,
+    selected: Vec<(usize, Arc<BlockMeta>)>,
+    /// `None` when the samples have nothing worth shredding.
+    layout: Option<VirtualLayoutV2>,
+}
+
+/// A sampled segment of either sidecar format.
+enum SampledSegment {
+    Legacy(PlannedSegment),
+    Variant(PlannedSegmentV2),
+}
+
 /// Decides and folds segments in snapshot order, so the plan is the one planning
 /// a segment at a time produces. Under LIMIT or a block selection at most one
 /// segment is sampled at a time, so `selected_blocks` is exact when a segment is
@@ -463,6 +509,8 @@ struct RefreshPlanCollector {
     segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
     empty_path_mutations: Vec<MutationLogEntry>,
     bypassed_progress: ProgressValues,
+    format: VirtualColumnFormat,
+    segment_layouts_v2: HashMap<usize, Arc<VirtualLayoutV2>>,
 }
 
 impl RefreshPlanCollector {
@@ -482,17 +530,34 @@ impl RefreshPlanCollector {
             segment_layouts: HashMap::new(),
             empty_path_mutations: Vec::new(),
             bypassed_progress: ProgressValues::default(),
+            format: VirtualColumnFormat::Legacy,
+            segment_layouts_v2: HashMap::new(),
         }
     }
 
+    fn with_format(mut self, format: VirtualColumnFormat) -> Self {
+        self.format = format;
+        self
+    }
+
     fn decide(&mut self, block_metas: &[Arc<BlockMeta>]) -> SegmentDecision {
-        let selection = select_segment_blocks(
-            block_metas,
-            self.overwrite,
-            self.block_filter.as_deref(),
-            self.user_limit,
-            self.selected_blocks,
-        );
+        let overwrite = self.overwrite;
+        let selection = match self.format {
+            VirtualColumnFormat::Legacy => select_segment_blocks(
+                block_metas,
+                overwrite,
+                self.block_filter.as_deref(),
+                self.user_limit,
+                self.selected_blocks,
+            ),
+            VirtualColumnFormat::Variant => select_segment_blocks_by(
+                block_metas,
+                |bm| needs_sidecar_refresh_v2(bm, overwrite),
+                self.block_filter.as_deref(),
+                self.user_limit,
+                self.selected_blocks,
+            ),
+        };
         let selected = match selection {
             SegmentSelection::Unmatched => return SegmentDecision::Skip,
             SegmentSelection::OverLimit => return SegmentDecision::Stop,
@@ -549,6 +614,43 @@ impl RefreshPlanCollector {
                     self.empty_path_mutations.push(entry);
                 }
             } else {
+                self.part_infos
+                    .push(VirtualColumnRefreshPartInfo::create(index, bm));
+            }
+        }
+        if self.block_filter.is_some()
+            || (self.user_limit > 0 && self.selected_blocks >= self.user_limit)
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl RefreshPlanCollector {
+    fn accept_sampled(&mut self, sampled: SampledSegment) -> ControlFlow<()> {
+        match sampled {
+            SampledSegment::Legacy(planned) => self.accept(planned),
+            SampledSegment::Variant(planned) => self.accept_v2(planned),
+        }
+    }
+
+    /// Every selected block of a segment with a layout gets a shredded sidecar.
+    fn accept_v2(&mut self, planned: PlannedSegmentV2) -> ControlFlow<()> {
+        let PlannedSegmentV2 {
+            segment_idx,
+            selected,
+            layout,
+        } = planned;
+        if let Some(layout) = layout {
+            self.segment_layouts_v2
+                .insert(segment_idx, Arc::new(layout));
+            self.selected_blocks += selected.len();
+            for (block_idx, bm) in selected {
+                let index = BlockMetaIndex {
+                    segment_idx,
+                    block_idx,
+                };
                 self.part_infos
                     .push(VirtualColumnRefreshPartInfo::create(index, bm));
             }
@@ -695,6 +797,8 @@ struct SegmentPlanner {
     cache_policy: CachePolicy,
     source_schema: TableSchemaRef,
     layout_policy: VirtualColumnLayoutPolicy,
+    format: VirtualColumnFormat,
+    layout_policy_v2: VirtualLayoutPolicyV2,
     /// Created when a segment is first sampled: it binds every column's default,
     /// which a refresh that samples nothing must not depend on.
     reader: Mutex<Option<Arc<BlockReader>>>,
@@ -754,7 +858,17 @@ impl SegmentPlanner {
         block_metas: Vec<Arc<BlockMeta>>,
         selected: Vec<(usize, Arc<BlockMeta>)>,
         sample_workers: usize,
-    ) -> Result<PlannedSegment> {
+    ) -> Result<SampledSegment> {
+        if self.format == VirtualColumnFormat::Variant {
+            let layout = self
+                .build_layout_v2(segment.segment_idx, &selected, sample_workers)
+                .await?;
+            return Ok(SampledSegment::Variant(PlannedSegmentV2 {
+                segment_idx: segment.segment_idx,
+                selected,
+                layout,
+            }));
+        }
         let (layout, sampled_empty) = self
             .build_layout(
                 segment.segment_idx,
@@ -763,12 +877,81 @@ impl SegmentPlanner {
                 sample_workers,
             )
             .await?;
-        Ok(PlannedSegment {
+        Ok(SampledSegment::Legacy(PlannedSegment {
             segment_idx: segment.segment_idx,
             selected,
             sampled_empty,
             layout,
-        })
+        }))
+    }
+
+    /// Plans the shredded layout of a segment from equidistant samples of the
+    /// blocks to refresh. Legacy path statistics have neither types nor array
+    /// elements, so every segment is sampled. The samples are kept for the
+    /// workers that build their sidecars.
+    async fn build_layout_v2(
+        &self,
+        segment_idx: usize,
+        selected: &[(usize, Arc<BlockMeta>)],
+        sample_workers: usize,
+    ) -> Result<Option<VirtualLayoutV2>> {
+        let mut planner =
+            VirtualColumnLayoutPlannerV2::try_create(self.source_schema.clone(), self.layout_policy_v2)?;
+        let reader = self.block_reader()?;
+        // The reader's defaults follow the projection, i.e. `source_column_ids`.
+        let default_scalar_bytes: Vec<usize> = reader
+            .default_vals
+            .iter()
+            .map(|v| v.as_ref().memory_size())
+            .collect();
+        let sample_bytes = |bm: &Arc<BlockMeta>| {
+            estimated_sample_bytes(bm, &self.source_column_ids, &default_scalar_bytes)
+        };
+        let read_settings = self.read_settings;
+        let fetch_one = |bm: Arc<BlockMeta>| {
+            let reader = reader.clone();
+            async move {
+                let read_res = reader
+                    .read_files_by_merge_io(&read_settings, &bm.data_files(), &None)
+                    .await?;
+                Result::<_>::Ok((bm, read_res))
+            }
+        };
+        let decode_one = |(bm, read_res): (Arc<BlockMeta>, crate::BlockReadResult)| {
+            let block = reader.deserialize_files(
+                bm.row_count as usize,
+                &bm.data_files(),
+                read_res.columns_chunks()?,
+                &self.storage_format,
+            )?;
+            Ok((bm.location.0.clone(), block))
+        };
+        let targets = equidistant_sample_indices(selected.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS)
+            .into_iter()
+            .map(|idx| selected[idx].1.clone())
+            .collect();
+        let inspected = stream_samples(
+            targets,
+            sample_workers,
+            fetch_one,
+            decode_one,
+            &self.sample_budget,
+            sample_bytes,
+            |location, block| {
+                planner.add_block(&block)?;
+                self.presample.lock().try_admit(location, block);
+                Ok(ControlFlow::Continue(()))
+            },
+        )
+        .await?;
+        debug!(
+            "Virtual column refresh sampled {} blocks ({} rows, statistics complete: {}) for the shredded layout of segment {}",
+            inspected,
+            planner.total_rows(),
+            planner.statistics_complete(),
+            segment_idx
+        );
+        planner.build()
     }
 
     async fn build_layout(
@@ -851,13 +1034,16 @@ pub async fn plan_refresh_virtual_column(
         ));
     }
     let layout_policy = fuse_table.virtual_column_layout_policy();
-    let _ = VirtualColumnBuilder::try_create(source_schema.clone(), layout_policy)?;
-    // TODO(virtual-column-v2): step 3. With `virtual_column_format = 'variant'`,
-    // sample the blocks of every segment (the legacy path statistics have no
-    // types and no array elements), feed them to `VirtualColumnLayoutPlannerV2`
-    // through an observer shared with `admit_sampled_block`, keep the samples in
-    // the presample cache for the sidecar writer, and commit the layouts and
-    // block metas of the segment.
+    let format = fuse_table.virtual_column_format();
+    let layout_policy_v2 = fuse_table.virtual_layout_policy_v2();
+    match format {
+        VirtualColumnFormat::Legacy => {
+            let _ = VirtualColumnBuilder::try_create(source_schema.clone(), layout_policy)?;
+        }
+        VirtualColumnFormat::Variant => {
+            let _ = VirtualColumnLayoutPlannerV2::try_create(source_schema.clone(), layout_policy_v2)?;
+        }
+    }
 
     let (seg_filter, block_filter) = match selection.as_ref() {
         Some(RefreshSelection::SegmentLocation(loc)) => (Some(loc.clone()), None),
@@ -891,6 +1077,8 @@ pub async fn plan_refresh_virtual_column(
         cache_policy: policy,
         source_schema,
         layout_policy,
+        format,
+        layout_policy_v2,
         reader: Mutex::new(None),
         ctx: ctx.clone(),
         reader_schema: fuse_table.schema_with_stream(),
@@ -913,7 +1101,8 @@ pub async fn plan_refresh_virtual_column(
         overwrite,
         block_filter.map(str::to_owned),
         seg_filter.is_some(),
-    );
+    )
+    .with_format(format);
     let abort_notify = ctx.get_abort_notify();
     let aborted = || abort_error(ctx.check_aborting());
     let mut candidates = candidate_segments(&snapshot.segments, seg_filter.as_deref());
@@ -968,7 +1157,7 @@ pub async fn plan_refresh_virtual_column(
         let Some(planned) = samples.next_unless_aborted(&abort_notify, aborted).await? else {
             break;
         };
-        if collector.accept(planned).is_break() {
+        if collector.accept_sampled(planned).is_break() {
             break;
         }
     }
@@ -983,6 +1172,7 @@ pub async fn plan_refresh_virtual_column(
         segment_layouts,
         empty_path_mutations,
         bypassed_progress,
+        segment_layouts_v2,
         ..
     } = collector;
     if let (Some(sel), false) = (selection.as_ref(), matched_selection) {
@@ -999,7 +1189,7 @@ pub async fn plan_refresh_virtual_column(
         "Planned {} worker blocks and {} empty-path metadata blocks across {} segments for virtual column refresh in {} ms (planning window {})",
         part_infos.len(),
         empty_path_mutations.len(),
-        segment_layouts.len().max(1),
+        segment_layouts.len().max(segment_layouts_v2.len()).max(1),
         start.elapsed().as_millis(),
         window
     );
@@ -1011,6 +1201,8 @@ pub async fn plan_refresh_virtual_column(
         presampled_blocks: Arc::new(Mutex::new(presampled_blocks)),
         empty_path_mutations,
         refreshed_blocks: selected_blocks as u64,
+        format,
+        segment_layouts_v2,
     }))
 }
 
@@ -1051,8 +1243,8 @@ async fn consume_compressed_samples<T, R, Fut>(
     targets: Vec<T>,
     workers: usize,
     stop_on_first_path: bool,
-    mut fetch_compressed: impl FnMut(T) -> Fut,
-    mut decode_one: impl FnMut(R) -> Result<(String, DataBlock)>,
+    fetch_compressed: impl FnMut(T) -> Fut,
+    decode_one: impl FnMut(R) -> Result<(String, DataBlock)>,
     source_schema: &TableSchemaRef,
     layout_policy: VirtualColumnLayoutPolicy,
     planner: &mut VirtualColumnLayoutPlanner,
@@ -1061,6 +1253,50 @@ async fn consume_compressed_samples<T, R, Fut>(
     sampled_empty: &mut HashMap<String, ProgressValues>,
     sample_budget: &SampleBudget,
     sample_bytes: impl Fn(&T) -> usize,
+) -> Result<usize>
+where
+    Fut: std::future::Future<Output = Result<R>>,
+{
+    stream_samples(
+        targets,
+        workers,
+        fetch_compressed,
+        decode_one,
+        sample_budget,
+        sample_bytes,
+        |loc, block| {
+            match admit_sampled_block(
+                loc.clone(),
+                block,
+                source_schema,
+                layout_policy,
+                planner,
+                sampled_rows,
+                presample,
+            )? {
+                Some(progress) => {
+                    sampled_empty.insert(loc, progress);
+                }
+                None if stop_on_first_path => return Ok(ControlFlow::Break(())),
+                None => {}
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )
+    .await
+}
+
+/// Streams concurrent compressed reads (`workers` in flight), then decodes and
+/// hands ONE `DataBlock` at a time to `admit` in sample order, until `admit`
+/// breaks. Returns the blocks decoded.
+async fn stream_samples<T, R, Fut>(
+    targets: Vec<T>,
+    workers: usize,
+    mut fetch_compressed: impl FnMut(T) -> Fut,
+    mut decode_one: impl FnMut(R) -> Result<(String, DataBlock)>,
+    sample_budget: &SampleBudget,
+    sample_bytes: impl Fn(&T) -> usize,
+    mut admit: impl FnMut(String, DataBlock) -> Result<ControlFlow<()>>,
 ) -> Result<usize>
 where
     Fut: std::future::Future<Output = Result<R>>,
@@ -1085,20 +1321,8 @@ where
         let (_permit, raw) = fetched?;
         let (loc, block) = decode_one(raw)?;
         inspected += 1;
-        match admit_sampled_block(
-            loc.clone(),
-            block,
-            source_schema,
-            layout_policy,
-            planner,
-            sampled_rows,
-            presample,
-        )? {
-            Some(progress) => {
-                sampled_empty.insert(loc, progress);
-            }
-            None if stop_on_first_path => break,
-            None => {}
+        if admit(loc, block)?.is_break() {
+            break;
         }
     }
     Ok(inspected)

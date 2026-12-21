@@ -66,6 +66,7 @@ pub use virtual_column_v2::VirtualLayoutV2;
 pub use virtual_column_v2::VirtualLeafMetasV2;
 pub use virtual_column_v2::VirtualNodeShapeV2;
 pub use virtual_column_v2::VirtualPathStepV2;
+pub use virtual_column_v2::VirtualSegmentLayoutsBuilderV2;
 pub use virtual_column_v2::VirtualSegmentLayoutsV2;
 pub use virtual_column_v2::VirtualSourceLayoutV2;
 pub use virtual_column_v2::VirtualTypedKindV2;

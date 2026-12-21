@@ -54,6 +54,10 @@ use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::Versioned;
+use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsBuilderV2;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::column_oriented_segment::VirtualBlockInput;
 use databend_storages_common_table_meta::meta::decode_column_hll;
@@ -235,6 +239,9 @@ pub struct TableMutationAggregator {
 
     mutations: HashMap<SegmentIndex, BlockMutations>,
     extended_mutations: HashMap<SegmentIndex, ExtendedBlockMutations>,
+    /// The layout `REFRESH VIRTUAL COLUMN` planned for each segment whose
+    /// blocks get shredded sidecars.
+    virtual_layouts_v2: HashMap<SegmentIndex, Arc<VirtualLayoutV2>>,
     appended_segments: Vec<Location>,
     appended_statistics: Statistics,
     removed_segment_indexes: Vec<SegmentIndex>,
@@ -397,6 +404,7 @@ impl TableMutationAggregator {
             ctx,
             mutations: HashMap::new(),
             extended_mutations: HashMap::new(),
+            virtual_layouts_v2: HashMap::new(),
             appended_segments: vec![],
             base_segments,
             merged_blocks,
@@ -423,6 +431,14 @@ impl TableMutationAggregator {
     ) -> Self {
         self.retained_blocks = blocks;
         self.retained_virtual_schemas = virtual_schemas;
+        self
+    }
+
+    pub fn with_virtual_layouts_v2(
+        mut self,
+        layouts: HashMap<SegmentIndex, Arc<VirtualLayoutV2>>,
+    ) -> Self {
+        self.virtual_layouts_v2 = layouts;
         self
     }
 
@@ -591,6 +607,17 @@ impl TableMutationAggregator {
                     self.write_segment_ctx.cluster_key_info.as_ref(),
                 );
             }
+            MutationLogEntry::AttachVirtualBlockV2 {
+                index,
+                block_location,
+                virtual_block_meta,
+            } => {
+                self.mutations
+                    .entry(index.segment_idx)
+                    .or_default()
+                    .attached_virtual_blocks_v2
+                    .push((index.block_idx, block_location, virtual_block_meta));
+            }
             MutationLogEntry::DoNothing => (),
         }
         Ok(())
@@ -664,8 +691,16 @@ impl TableMutationAggregator {
                     // SegmentStatistics encoding and Zstd compression are CPU-heavy. Perform them
                     // in the bounded worker pool rather than serially before the first write.
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    ctx.write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
-                        .await
+                    // New blocks have no shredded sidecar; a retained block's sidecar
+                    // cannot be resolved without its segment's layouts, so it is dropped.
+                    ctx.write_segment(
+                        new_blocks,
+                        stats,
+                        force_all_blocks_perfect,
+                        virtual_inputs,
+                        None,
+                    )
+                    .await
                 });
             }
         }
@@ -803,6 +838,7 @@ impl TableMutationAggregator {
         for index in segment_indices {
             let segment_mutation = self.mutations.remove(&index).unwrap();
             let location = self.base_segments.get(index).cloned();
+            let planned_layout_v2 = self.virtual_layouts_v2.get(&index).cloned();
             let write_segment_ctx = self.write_segment_ctx.clone();
 
             tasks.push(async move {
@@ -898,9 +934,19 @@ impl TableMutationAggregator {
                                 write_segment_ctx.schema.as_ref(),
                             )?;
                     }
+                    let attached = attach_virtual_blocks_v2(
+                        &mut block_editor,
+                        segment_mutation.attached_virtual_blocks_v2,
+                    );
                     for idx in segment_mutation.deleted_blocks {
                         block_editor.remove(&idx);
                     }
+                    let virtual_layouts_v2 = remap_virtual_blocks_v2(
+                        &mut block_editor,
+                        &attached,
+                        planned_layout_v2.as_deref(),
+                        segment_info.summary.virtual_layouts_v2.as_ref(),
+                    );
 
                     if block_editor.is_empty() {
                         return Ok(SegmentLite {
@@ -922,7 +968,13 @@ impl TableMutationAggregator {
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
+                        .write_segment(
+                            new_blocks,
+                            stats,
+                            force_all_blocks_perfect,
+                            virtual_inputs,
+                            virtual_layouts_v2,
+                        )
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -959,8 +1011,16 @@ impl TableMutationAggregator {
                         virtual_inputs.push(block.virtual_input);
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
+                    // TODO(virtual-column-v2): keep the shredded sidecars of the blocks
+                    // that compaction carries over unchanged; they are dropped for now.
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, force_all_blocks_perfect, virtual_inputs)
+                        .write_segment(
+                            new_blocks,
+                            stats,
+                            force_all_blocks_perfect,
+                            virtual_inputs,
+                            None,
+                        )
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -1111,6 +1171,9 @@ impl ExtendedBlockMutations {
 struct BlockMutations {
     replaced_blocks: Vec<(BlockIndex, PendingSegmentBlock)>,
     appended_column_groups: Vec<(BlockIndex, RewrittenColumnGroup)>,
+    /// Shredded sidecars of blocks, with the location each block had when
+    /// its sidecar was written.
+    attached_virtual_blocks_v2: Vec<(BlockIndex, String, Box<VirtualBlockMetaV2>)>,
     deleted_blocks: Vec<BlockIndex>,
 }
 
@@ -1119,6 +1182,7 @@ impl BlockMutations {
         BlockMutations {
             replaced_blocks: vec![(block_idx, replacement)],
             appended_column_groups: vec![],
+            attached_virtual_blocks_v2: vec![],
             deleted_blocks: vec![],
         }
     }
@@ -1127,6 +1191,7 @@ impl BlockMutations {
         BlockMutations {
             replaced_blocks: vec![],
             appended_column_groups: vec![],
+            attached_virtual_blocks_v2: vec![],
             deleted_blocks: vec![block_idx],
         }
     }
@@ -1175,11 +1240,20 @@ impl WriteSegmentCtx {
         stats: Option<Vec<u8>>,
         force_all_blocks_perfect: bool,
         mut virtual_inputs: Vec<VirtualBlockInput>,
+        virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
     ) -> Result<(Location, Statistics)> {
         let location = self
             .location_gen
             .gen_segment_info_location(self.table_meta_timestamps, false);
         let virtual_schema = build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
+        // Every shredded sidecar must resolve in the layouts of its segment.
+        if virtual_layouts_v2.is_none() {
+            for block in &mut blocks {
+                if block.virtual_block_meta_v2.is_some() {
+                    Arc::make_mut(block).virtual_block_meta_v2 = None;
+                }
+            }
+        }
         let mut new_summary =
             reduce_block_metas(&blocks, self.thresholds, self.cluster_key_info.as_ref())?;
         // A mutation carries blocks over unchanged, such as blocks written before ADD
@@ -1188,8 +1262,7 @@ impl WriteSegmentCtx {
             new_summary = summary;
         }
         new_summary.virtual_segment_schema = virtual_schema;
-        // TODO(virtual-column-v2): keep the layouts of retained blocks'
-        // `virtual_block_meta_v2` in `new_summary.virtual_layouts_v2`.
+        new_summary.virtual_layouts_v2 = virtual_layouts_v2;
         if force_all_blocks_perfect {
             // To fix issue #13217.
             if new_summary.block_count > new_summary.perfect_block_count {
@@ -1235,6 +1308,59 @@ impl WriteSegmentCtx {
             .await?;
         Ok((new_segment.location(location), new_summary))
     }
+}
+
+/// Attaches shredded sidecars to the blocks they were written for, and
+/// returns the blocks that got one. A block whose location changed since its
+/// sidecar was planned is skipped.
+fn attach_virtual_blocks_v2(
+    block_editor: &mut BTreeMap<usize, PendingSegmentBlock>,
+    attached: Vec<(BlockIndex, String, Box<VirtualBlockMetaV2>)>,
+) -> HashSet<BlockIndex> {
+    let mut attached_blocks = HashSet::with_capacity(attached.len());
+    for (idx, block_location, virtual_block_meta) in attached {
+        match block_editor.get_mut(&idx) {
+            Some(block) if block.block_meta.location.0 == block_location => {
+                Arc::make_mut(&mut block.block_meta).virtual_block_meta_v2 =
+                    Some(*virtual_block_meta);
+                attached_blocks.insert(idx);
+            }
+            _ => warn!(
+                "Skip the shredded virtual column sidecar of block {}: the block changed",
+                block_location
+            ),
+        }
+    }
+    attached_blocks
+}
+
+/// The layouts of the shredded sidecars of a segment's blocks, with each
+/// block pointed at its layout. An attached sidecar has the layout planned
+/// for the segment; any other has a layout of the segment it comes from.
+fn remap_virtual_blocks_v2(
+    block_editor: &mut BTreeMap<usize, PendingSegmentBlock>,
+    attached: &HashSet<BlockIndex>,
+    planned_layout: Option<&VirtualLayoutV2>,
+    origin_layouts: Option<&VirtualSegmentLayoutsV2>,
+) -> Option<VirtualSegmentLayoutsV2> {
+    let mut layouts = VirtualSegmentLayoutsBuilderV2::default();
+    for (idx, block) in block_editor.iter_mut() {
+        let Some(layout_index) = block
+            .block_meta
+            .virtual_block_meta_v2
+            .as_ref()
+            .map(|meta| meta.layout_index)
+        else {
+            continue;
+        };
+        let layout = if attached.contains(idx) {
+            planned_layout
+        } else {
+            origin_layouts.and_then(|origin| origin.layout(layout_index))
+        };
+        layouts.remap_block(&mut block.block_meta, layout);
+    }
+    layouts.build()
 }
 
 fn generate_segment_stats(

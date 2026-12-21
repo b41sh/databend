@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_catalog::lock::LockTableOption;
@@ -22,6 +23,7 @@ use databend_common_expression::FromData;
 use databend_common_expression::types::UInt64Type;
 use databend_common_sql::plans::RefreshVirtualColumnPlan;
 use databend_common_storages_fuse::FuseTable;
+use databend_common_storages_fuse::io::VirtualColumnFormat;
 use databend_common_storages_fuse::operations::plan_refresh_virtual_column;
 
 use crate::interpreters::Interpreter;
@@ -120,18 +122,33 @@ impl Interpreter for RefreshVirtualColumnInterpreter {
             let table_meta_timestamps = self
                 .ctx
                 .get_table_meta_timestamps(fuse_table, Some(planned.snapshot.clone()))?;
+            let (kind, virtual_layouts_v2) = match planned.format {
+                VirtualColumnFormat::Legacy => (
+                    RefreshKind::VirtualColumn {
+                        segment_layouts: planned.segment_layouts,
+                        presampled_blocks: planned.presampled_blocks,
+                        table_meta_timestamps: Some(table_meta_timestamps),
+                    },
+                    HashMap::new(),
+                ),
+                VirtualColumnFormat::Variant => (
+                    RefreshKind::VirtualColumnV2 {
+                        segment_layouts: planned.segment_layouts_v2.clone(),
+                        presampled_blocks: planned.presampled_blocks,
+                        table_meta_timestamps: Some(table_meta_timestamps),
+                    },
+                    planned.segment_layouts_v2,
+                ),
+            };
             let physical_plan = build_refresh_physical_plan(
                 &self.ctx,
                 fuse_table,
                 planned.snapshot,
                 planned.parts,
-                RefreshKind::VirtualColumn {
-                    segment_layouts: planned.segment_layouts,
-                    presampled_blocks: planned.presampled_blocks,
-                    table_meta_timestamps: Some(table_meta_timestamps),
-                },
+                kind,
                 RefreshCommitSpec {
                     pre_resolved_mutations: planned.empty_path_mutations,
+                    virtual_layouts_v2,
                     ..Default::default()
                 },
                 table_meta_timestamps,

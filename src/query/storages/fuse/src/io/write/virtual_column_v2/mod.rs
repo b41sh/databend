@@ -38,6 +38,5 @@ pub use planner::VirtualColumnLayoutPlannerV2;
 pub use policy::VirtualColumnFormat;
 pub use policy::VirtualLayoutPolicyV2;
 
-// TODO(virtual-column-v2): step 3 wires the planner and the builder into
-// REFRESH and commits the layouts and block metas of a segment; step 4 reads
-// leaves of a sidecar with the schema of `schema::sidecar_schema`.
+// TODO(virtual-column-v2): step 4 reads leaves of a sidecar with the schema
+// of `schema::sidecar_schema`; INSERT does not write shredded sidecars yet.

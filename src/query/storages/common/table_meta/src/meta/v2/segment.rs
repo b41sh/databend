@@ -667,6 +667,7 @@ impl BlockMeta {
         if touches_variant {
             self.virtual_block_meta = None;
             self.virtual_path_statistics = None;
+            self.virtual_block_meta_v2 = None;
         }
         touches_variant
     }

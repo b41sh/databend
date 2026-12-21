@@ -50,6 +50,7 @@ pub use v2::VirtualLeafMetasV2;
 pub use v2::VirtualNodeShapeV2;
 pub use v2::VirtualPathStepV2;
 pub use v2::VirtualSegmentColumnPath;
+pub use v2::VirtualSegmentLayoutsBuilderV2;
 pub use v2::VirtualSegmentLayoutsV2;
 pub use v2::VirtualSegmentPath;
 pub use v2::VirtualSegmentSchema;

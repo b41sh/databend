@@ -412,7 +412,7 @@ impl TableMetaLocationGenerator {
 
     /// Generates an immutable shredded Variant sidecar location under this table's own
     /// storage prefix, as [`Self::gen_table_virtual_block_location`] does for `_vb_v2`.
-    // TODO(virtual-column-v2): step 3, vacuum the `_vb_variant/` sidecars.
+    // TODO(virtual-column-v2): vacuum the `_vb_variant/` sidecars.
     pub fn gen_table_virtual_variant_block_location(
         &self,
         table_meta_timestamps: Option<TableMetaTimestamps>,

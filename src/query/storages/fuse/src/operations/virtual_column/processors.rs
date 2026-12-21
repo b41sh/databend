@@ -145,6 +145,51 @@ pub(super) async fn write_virtual_column_sidecar(
     Ok(state.draft_virtual_block_meta)
 }
 
+/// Decodes the source block of a refresh input, unless it was sampled
+/// already, and counts it in the scan progress.
+pub(super) fn decode_refresh_input(
+    block_reader: &BlockReader,
+    storage_format: &FuseStorageFormat,
+    scan_progress: &Progress,
+    input: VirtualColumnRefreshInput,
+) -> Result<(BlockMetaIndex, Arc<BlockMeta>, DataBlock)> {
+    let (index, block_meta, block) = match input {
+        VirtualColumnRefreshInput::Raw {
+            index,
+            block_meta,
+            read_res,
+        } => {
+            let block = block_reader.deserialize_files(
+                block_meta.row_count as usize,
+                &block_meta.data_files(),
+                read_res.columns_chunks()?,
+                storage_format,
+            )?;
+            (index, block_meta, block)
+        }
+        VirtualColumnRefreshInput::PreDecoded {
+            index,
+            block_meta,
+            block,
+        } => (index, block_meta, block),
+    };
+    scan_progress.incr(&ProgressValues {
+        rows: block.num_rows(),
+        bytes: block.memory_size(),
+    });
+    Ok((index, block_meta, block))
+}
+
+/// Logs the progress of the sidecar uploads.
+pub(super) fn log_sidecar_progress(processed: &AtomicUsize, total_blocks: usize) {
+    let done = processed.fetch_add(1, Ordering::Relaxed) + 1;
+    if done == 1 || done == total_blocks || done.is_multiple_of(VIRTUAL_COLUMN_PROGRESS_LOG_STEP) {
+        info!("Virtual column build progress: {}/{}", done, total_blocks);
+    } else {
+        debug!("Virtual column build progress: {}/{}", done, total_blocks);
+    }
+}
+
 /// Stage 1 (Async I/O): downloads raw compressed Variant column chunks via
 /// merge-IO (`CachePolicy::READ_ONLY`), reusing any pre-sampled local blocks.
 pub struct VirtualColumnRefreshSource {
@@ -253,31 +298,12 @@ impl BlockMetaTransform<VirtualColumnRefreshInput> for BuildVirtualColumnTransfo
     const NAME: &'static str = "BuildVirtualColumnTransform";
 
     fn transform(&mut self, input: VirtualColumnRefreshInput) -> Result<Vec<DataBlock>> {
-        let (index, block_meta, block) = match input {
-            VirtualColumnRefreshInput::Raw {
-                index,
-                block_meta,
-                read_res,
-            } => {
-                let block = self.block_reader.deserialize_files(
-                    block_meta.row_count as usize,
-                    &block_meta.data_files(),
-                    read_res.columns_chunks()?,
-                    &self.storage_format,
-                )?;
-                (index, block_meta, block)
-            }
-            VirtualColumnRefreshInput::PreDecoded {
-                index,
-                block_meta,
-                block,
-            } => (index, block_meta, block),
-        };
-
-        self.scan_progress.incr(&ProgressValues {
-            rows: block.num_rows(),
-            bytes: block.memory_size(),
-        });
+        let (index, block_meta, block) = decode_refresh_input(
+            &self.block_reader,
+            &self.storage_format,
+            &self.scan_progress,
+            input,
+        )?;
 
         let state = build_virtual_column_state(
             &self.builder_template,
@@ -327,22 +353,7 @@ impl AsyncTransform for WriteVirtualColumnTransform {
             .ok_or_else(|| ErrorCode::Internal("Missing BuiltVirtualColumnSidecar meta"))?;
         let draft_virtual_block_meta =
             write_virtual_column_sidecar(&self.operator, built.state).await?;
-
-        let done = self.processed.fetch_add(1, Ordering::Relaxed) + 1;
-        if done == 1
-            || done == self.total_blocks
-            || done.is_multiple_of(VIRTUAL_COLUMN_PROGRESS_LOG_STEP)
-        {
-            info!(
-                "Virtual column build progress: {}/{}",
-                done, self.total_blocks
-            );
-        } else {
-            debug!(
-                "Virtual column build progress: {}/{}",
-                done, self.total_blocks
-            );
-        }
+        log_sidecar_progress(&self.processed, self.total_blocks);
 
         let mut entries = Vec::new();
         if !(draft_virtual_block_meta.is_authoritative_empty()

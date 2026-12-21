@@ -27,6 +27,7 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::FormatVersion;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
 
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::CompactExtraInfo;
@@ -79,6 +80,14 @@ pub enum MutationLogEntry {
     },
     CompactExtras {
         extras: CompactExtraInfo,
+    },
+    /// A shredded Variant sidecar that `REFRESH VIRTUAL COLUMN` wrote for the
+    /// block at `index`, which is at `block_location` unless the block changed
+    /// since. Its layout is the one the refresh planned for the segment.
+    AttachVirtualBlockV2 {
+        index: BlockMetaIndex,
+        block_location: String,
+        virtual_block_meta: Box<VirtualBlockMetaV2>,
     },
     DoNothing,
 }

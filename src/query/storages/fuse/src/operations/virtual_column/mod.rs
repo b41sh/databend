@@ -18,10 +18,13 @@
 //! - `processors`: 3-stage distributed pipeline processors (`VirtualColumnRefreshSource`
 //!   -> `BuildVirtualColumnTransform` -> `WriteVirtualColumnTransform`) and shared
 //!   build/upload helpers.
+//! - `processors_v2`: stages 2 and 3 for shredded Parquet Variant sidecars
+//!   (`BuildVirtualColumnV2Transform` -> `WriteVirtualColumnV2Transform`).
 //! - `vacuum`: legacy virtual column metadata cleanup and unreferenced sidecar GC.
 
 mod plan;
 mod processors;
+mod processors_v2;
 mod vacuum;
 
 pub use plan::PlannedVirtualColumnRefresh;
@@ -31,6 +34,8 @@ pub use plan::virtual_column_source_fields;
 pub use processors::BuildVirtualColumnTransform;
 pub use processors::VirtualColumnRefreshSource;
 pub use processors::WriteVirtualColumnTransform;
+pub use processors_v2::BuildVirtualColumnV2Transform;
+pub use processors_v2::WriteVirtualColumnV2Transform;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;

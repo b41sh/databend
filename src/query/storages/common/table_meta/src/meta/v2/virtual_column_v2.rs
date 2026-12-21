@@ -21,6 +21,7 @@
 //! layout, so blocks of a segment share them.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -30,6 +31,7 @@ use databend_common_frozen_api::FrozenAPI;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::meta::BlockMeta;
 use crate::meta::Compression;
 use crate::meta::Location;
 use crate::meta::v2::statistics::deserialize_index_scalar;
@@ -341,6 +343,12 @@ impl VirtualBlockMetaV2 {
         let layout = layouts
             .layout(self.layout_index)
             .ok_or_else(|| invalid_block_meta("unknown layout index"))?;
+        self.validate_layout(layout, block_row_count)
+    }
+
+    /// Checks this block against the layout its sidecar was written with,
+    /// whatever its index in a layout table.
+    pub fn validate_layout(&self, layout: &VirtualLayoutV2, block_row_count: u64) -> Result<()> {
         if self.row_count != block_row_count {
             return Err(invalid_block_meta("row count differs from the block"));
         }
@@ -388,6 +396,60 @@ impl VirtualBlockMetaV2 {
             return Err(invalid_block_meta("authoritative source is not in the layout"));
         }
         Ok(())
+    }
+}
+
+/// Builds the layout table of a segment that is written, from the layouts
+/// that the sidecars of its blocks were written with. Equal layouts share an
+/// entry, so the blocks of one refresh share one layout.
+#[derive(Debug, Default)]
+pub struct VirtualSegmentLayoutsBuilderV2 {
+    layouts: Vec<VirtualLayoutV2>,
+}
+
+impl VirtualSegmentLayoutsBuilderV2 {
+    /// Points the sidecar of `block` at its layout in this table. `layout` is
+    /// the layout the sidecar was written with. The sidecar is dropped from
+    /// the block if its layout is unknown, if the table is full, or if the
+    /// sidecar does not match its layout, so that every sidecar of a segment
+    /// resolves in its table.
+    pub fn remap_block(&mut self, block: &mut Arc<BlockMeta>, layout: Option<&VirtualLayoutV2>) {
+        let Some(meta) = block.virtual_block_meta_v2.as_ref() else {
+            return;
+        };
+        let current = meta.layout_index;
+        let index = layout
+            .filter(|layout| meta.validate_layout(layout, block.row_count).is_ok())
+            .and_then(|layout| self.add(layout));
+        match index {
+            Some(index) if index == current => {}
+            Some(index) => {
+                if let Some(meta) = Arc::make_mut(block).virtual_block_meta_v2.as_mut() {
+                    meta.layout_index = index;
+                }
+            }
+            None => Arc::make_mut(block).virtual_block_meta_v2 = None,
+        }
+    }
+
+    fn add(&mut self, layout: &VirtualLayoutV2) -> Option<u16> {
+        if let Some(index) = self.layouts.iter().position(|existing| {
+            existing.schema_fingerprint == layout.schema_fingerprint && existing == layout
+        }) {
+            return u16::try_from(index).ok();
+        }
+        let index = u16::try_from(self.layouts.len()).ok()?;
+        self.layouts.push(layout.clone());
+        Some(index)
+    }
+
+    /// `None` if no block has a sidecar.
+    pub fn build(self) -> Option<VirtualSegmentLayoutsV2> {
+        (!self.layouts.is_empty()).then(|| VirtualSegmentLayoutsV2 {
+            format_version: VIRTUAL_LAYOUT_V2_FORMAT_VERSION,
+            residual_encoding: VIRTUAL_RESIDUAL_ENCODING_JSONB,
+            layouts: self.layouts,
+        })
     }
 }
 
