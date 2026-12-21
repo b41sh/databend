@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use jsonb::keypath::OwnedKeyPaths;
 
@@ -65,6 +67,8 @@ impl ProjectedVirtualPath {
 pub struct ProjectedVirtualSegmentSchema {
     /// Keyed only by source column ID and query-requested canonical path.
     pub sources: HashMap<ColumnId, HashMap<String, ProjectedVirtualSegmentField>>,
+    /// The layouts of the shredded Parquet Variant sidecars of the segment.
+    pub layouts_v2: Option<Arc<VirtualSegmentLayoutsV2>>,
 }
 
 #[derive(Clone, Debug, Default)]

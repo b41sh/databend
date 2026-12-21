@@ -55,6 +55,7 @@ use databend_storages_common_cache::kinds::column;
 use databend_storages_common_index::VirtualColumnSharedDataType;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
+use databend_storages_common_pruner::VirtualBlockReadPlanV2;
 use databend_storages_common_pruner::VirtualFieldReadPlan;
 use databend_storages_common_pruner::VirtualReadSlot;
 use databend_storages_common_pruner::VirtualReadSlotId;
@@ -65,6 +66,7 @@ use log::warn;
 use parquet::arrow::arrow_reader::RowSelection;
 
 use super::VirtualColumnReader;
+use super::virtual_column_reader_v2::decode_sidecar_v2;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::ColumnEncoding;
 use crate::io::read::block::parquet::FieldLevelsCache;
@@ -134,6 +136,10 @@ pub struct VirtualBlockReadResult {
     pub read_slots: Vec<VirtualReadSlot>,
     // Source columns that can be ignored without reading
     pub ignore_column_ids: Option<HashSet<ColumnId>>,
+    /// The plan of the leaves read from a shredded Parquet Variant sidecar.
+    /// When set, `data` holds those leaves and `schema`, `fields` and
+    /// `read_slots` are empty.
+    pub v2: Option<Box<VirtualBlockReadPlanV2>>,
 }
 
 impl VirtualBlockReadResult {
@@ -156,6 +162,7 @@ impl VirtualBlockReadResult {
             fields,
             read_slots,
             ignore_column_ids,
+            v2: None,
         }
     }
 }
@@ -168,6 +175,11 @@ impl VirtualColumnReader {
         virtual_block_meta: Option<&VirtualBlockMetaIndex>,
     ) -> Option<HashSet<ColumnId>> {
         let meta = virtual_block_meta?;
+        // Every path of a shredded source is answered by its sidecar.
+        if meta.v2.is_some() {
+            return (!meta.ignored_source_column_ids.is_empty())
+                .then(|| meta.ignored_source_column_ids.clone());
+        }
         if meta.fields.is_empty()
             || meta.ignored_source_column_ids.is_empty()
             || !meta
@@ -189,6 +201,21 @@ impl VirtualColumnReader {
         let Some(virtual_block_meta) = virtual_block_meta else {
             return None;
         };
+        if let Some(plan) = &virtual_block_meta.v2 {
+            let data = self.read_v2_by_merge_io(read_settings, plan).await?;
+            return Some(VirtualBlockReadResult {
+                virtual_block_location: plan.location.clone(),
+                num_rows,
+                compression: plan.compression,
+                data,
+                schema: Arc::new(TableSchema::empty()),
+                fields: BTreeMap::new(),
+                read_slots: Vec::new(),
+                ignore_column_ids: (!virtual_block_meta.ignored_source_column_ids.is_empty())
+                    .then(|| virtual_block_meta.ignored_source_column_ids.clone()),
+                v2: Some(plan.clone()),
+            });
+        }
         // A stats-only index intentionally carries no sidecar read plan. Keep
         // the source column authoritative and avoid issuing an empty sidecar read.
         if virtual_block_meta.fields.is_empty() {
@@ -332,6 +359,30 @@ impl VirtualColumnReader {
             }
             return Ok(data_block);
         }
+        // Shredded sidecar leaves are decoded with the schema of their nodes.
+        let decoded_v2 = match virtual_data
+            .as_ref()
+            .and_then(|virtual_data| Some((virtual_data, virtual_data.v2.as_deref()?)))
+        {
+            Some((virtual_data, plan)) => {
+                let decoded = decode_sidecar_v2(
+                    plan,
+                    &virtual_data.data,
+                    virtual_data.num_rows,
+                    row_selection.clone(),
+                )?;
+                if decoded.num_rows() != data_block.num_rows() {
+                    return Err(ErrorCode::Internal(format!(
+                        "shredded virtual sidecar {} decoded {} rows, but the block has {}",
+                        virtual_data.virtual_block_location,
+                        decoded.num_rows(),
+                        data_block.num_rows()
+                    )));
+                }
+                Some((decoded, plan.fields.clone()))
+            }
+            None => None,
+        };
         let orig_schema = virtual_data
             .as_ref()
             .map(|virtual_data| virtual_data.schema.clone())
@@ -406,6 +457,22 @@ impl VirtualColumnReader {
         for virtual_column_field in self.virtual_column_info.virtual_column_fields.iter() {
             let target_type: DataType = virtual_column_field.data_type.as_ref().into();
             let is_try = virtual_column_field.is_try;
+
+            if let Some((decoded, fields)) = &decoded_v2
+                && let Some(root) = fields.get(&virtual_column_field.query_column_id)
+            {
+                let column = decoded.eval_path(*root, &virtual_column_field.key_paths)?;
+                let (value, data_type) = cast_to_target_type(
+                    Value::Column(column),
+                    DataType::Variant.wrap_nullable(),
+                    &target_type,
+                    is_try,
+                    &func_ctx,
+                    data_block.num_rows(),
+                )?;
+                data_block.add_value(value, data_type);
+                continue;
+            }
 
             if let Some(plan) = virtual_fields.get(&virtual_column_field.query_column_id) {
                 let (value, data_type) = match plan {

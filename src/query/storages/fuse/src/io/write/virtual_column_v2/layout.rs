@@ -150,8 +150,6 @@ impl LayoutBuilder {
 /// fingerprint itself. Equal layouts have equal fingerprints, so the
 /// fingerprint can tell whether blocks share a layout and key caches of the
 /// sidecar schema, which is derived from the layout alone.
-// TODO(virtual-column-v2): make `layout_fingerprint` visible to the reader of
-// step 4.
 pub(super) fn layout_fingerprint(layout: &VirtualLayoutV2) -> [u8; 16] {
     let mut hasher = Encoder(SipHasher24::new());
     hasher.u32(VIRTUAL_LAYOUT_V2_FORMAT_VERSION as u32);

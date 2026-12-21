@@ -1,0 +1,648 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Reads shredded Parquet Variant sidecars.
+//!
+//! Only the leaves a query plan names are read, by merged range reads of the
+//! sidecar. They are decoded with the Parquet schema of the nodes they belong
+//! to, which gives every leaf the levels it was written with, and each query
+//! path is evaluated row by row on the decoded nodes:
+//!
+//! - an object field or an array element is looked up in the shredded child
+//!   first;
+//! - if the child has no value, the rest of the path is looked up in the Jsonb
+//!   `value` of the node, which holds a value that does not match the node
+//!   whole, or the fields of an object that are not shredded;
+//! - a node a path ends at is rebuilt from its typed value and its residual
+//!   fields, or is its `value`.
+//!
+//! The deepest node with a value answers: a shredded child has a value only
+//! if all its ancestors matched their shapes, in which case their `value`
+//! leaves cannot hold the path.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use arrow_array::Array;
+use arrow_array::ArrayRef;
+use arrow_array::LargeBinaryArray;
+use arrow_array::ListArray;
+use arrow_array::RecordBatch;
+use arrow_array::StructArray;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Date32Type;
+use arrow_array::types::Decimal64Type;
+use arrow_array::types::Decimal128Type;
+use arrow_array::types::Float64Type;
+use arrow_array::types::Int64Type;
+use arrow_array::types::TimestampMicrosecondType;
+use arrow_buffer::NullBuffer;
+use arrow_schema::DataType as ArrowDataType;
+use arrow_schema::Field;
+use arrow_schema::Fields;
+use arrow_schema::Schema;
+use databend_common_base::runtime::profile::Profile;
+use databend_common_base::runtime::profile::ProfileStatisticsName;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::Column;
+use databend_common_expression::ColumnId;
+use databend_common_expression::types::MutableBitmap;
+use databend_common_expression::types::binary::BinaryColumnBuilder;
+use databend_storages_common_cache::CacheKind;
+use databend_storages_common_cache::DiskCachedStorage;
+use databend_storages_common_cache::kinds::column;
+use databend_storages_common_io::ReadSettings;
+use databend_storages_common_pruner::VirtualBlockReadPlanV2;
+use databend_storages_common_pruner::VirtualReadNodeV2;
+use databend_storages_common_pruner::VirtualReadStepV2;
+use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
+use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use jsonb::RawJsonb;
+use jsonb::keypath::KeyPath;
+use jsonb::keypath::OwnedKeyPaths;
+use log::warn;
+use parquet::arrow::ArrowSchemaConverter;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
+use parquet::arrow::arrow_reader::RowSelection;
+use parquet::arrow::parquet_to_arrow_field_levels;
+use parquet::basic::Compression as ParquetCompression;
+
+use super::VirtualColumnReader;
+use crate::BlockReadResult;
+use crate::io::read::block::parquet::RowGroupImplBuilder;
+use crate::io::write::VIRTUAL_V2_ELEMENT;
+use crate::io::write::VIRTUAL_V2_TYPED_VALUE;
+use crate::io::write::VIRTUAL_V2_VALUE;
+use crate::io::write::virtual_v2_typed_data_type;
+
+impl VirtualColumnReader {
+    /// Reads the leaves of `plan` with merged range reads. `None` if the read
+    /// fails; the caller then reads the source columns.
+    pub(super) async fn read_v2_by_merge_io(
+        &self,
+        read_settings: &ReadSettings,
+        plan: &VirtualBlockReadPlanV2,
+    ) -> Option<BlockReadResult> {
+        let ranges: Vec<(ColumnId, Range<u64>)> = plan
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(leaf, range)| (leaf as ColumnId, range.clone()))
+            .collect();
+        // Leaf column chunks are units of the disk cache, as legacy sidecar slots are.
+        let units = DiskCachedStorage::new(self.dal.clone())
+            .read_units(
+                CacheKind::of::<column::Data>(),
+                &plan.location,
+                &ranges,
+                self.policy.disk,
+                read_settings,
+            )
+            .await;
+        match units {
+            Ok(units) => {
+                for (id, range) in &ranges {
+                    if !units.cached.contains_key(id) {
+                        Profile::record_usize_profile(
+                            ProfileStatisticsName::ScanBytesFromRemote,
+                            (range.end - range.start) as usize,
+                        );
+                    }
+                }
+                Some(BlockReadResult::from(units))
+            }
+            Err(error) => {
+                warn!(
+                    "failed to read shredded virtual sidecar, fallback to source columns: location={}, leaf_count={}, error={}",
+                    plan.location,
+                    ranges.len(),
+                    error
+                );
+                None
+            }
+        }
+    }
+}
+
+/// The read nodes of a sidecar, decoded.
+pub(super) struct DecodedSidecarV2 {
+    /// By the index of their root in the plan.
+    roots: HashMap<u32, DecodedRoot>,
+    num_rows: usize,
+}
+
+struct DecodedRoot {
+    /// Null for a SQL NULL row.
+    nulls: Option<NullBuffer>,
+    node: DecodedNode,
+}
+
+struct DecodedNode {
+    value: LargeBinaryArray,
+    typed: DecodedTyped,
+}
+
+enum DecodedTyped {
+    /// Not read.
+    None,
+    Scalar(VirtualTypedKindV2, ArrayRef),
+    /// The fields read, in byte order of their names.
+    Object {
+        nulls: Option<NullBuffer>,
+        fields: Vec<(String, DecodedNode)>,
+    },
+    List {
+        array: ListArray,
+        element: Box<DecodedNode>,
+    },
+}
+
+/// Decodes the leaves of `plan` in `data`, keeping the rows of `selection`.
+pub(super) fn decode_sidecar_v2(
+    plan: &VirtualBlockReadPlanV2,
+    data: &BlockReadResult,
+    num_rows: usize,
+    selection: Option<RowSelection>,
+) -> Result<DecodedSidecarV2> {
+    let children = plan_children(&plan.nodes);
+    let roots = plan
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.parent.is_none())
+        .map(|(index, node)| {
+            let name = match node.step {
+                VirtualReadStepV2::Source(column_id) => column_id.to_string(),
+                _ => return Err(invalid_plan("a root is not a source")),
+            };
+            Ok((
+                index as u32,
+                Field::new(name, group_type(plan, &children, index as u32)?, true),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let schema = Schema::new(roots.iter().map(|(_, field)| field.clone()).collect::<Vec<_>>());
+    let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&schema)?);
+    if parquet_schema.num_columns() != plan.leaves.len() {
+        return Err(invalid_plan("the leaves differ from the nodes"));
+    }
+
+    let column_chunks = data.columns_chunks()?;
+    let mut row_group = RowGroupImplBuilder::new(
+        num_rows,
+        &parquet_schema,
+        ParquetCompression::from(plan.compression),
+    );
+    for leaf in 0..plan.leaves.len() {
+        let chunk = column_chunks
+            .get(&(leaf as ColumnId))
+            .and_then(|item| item.as_raw_data())
+            .ok_or_else(|| invalid_plan("a leaf was not read"))?;
+        row_group.add_column_chunk(leaf, chunk.clone());
+    }
+    let row_group = row_group.build();
+    let field_levels = parquet_to_arrow_field_levels(
+        &parquet_schema,
+        ProjectionMask::all(),
+        Some(schema.fields()),
+    )?;
+    let out_rows = selection.as_ref().map_or(num_rows, RowSelection::row_count);
+    let mut reader = ParquetRecordBatchReader::try_new_with_row_groups(
+        &field_levels,
+        &row_group,
+        out_rows.max(1),
+        selection,
+    )?;
+    let batch = match reader.next() {
+        Some(batch) => batch?,
+        None => RecordBatch::new_empty(Arc::new(schema.clone())),
+    };
+    if reader.next().is_some() {
+        return Err(ErrorCode::Internal(
+            "a shredded virtual sidecar decoded into more than one batch",
+        ));
+    }
+
+    let mut decoded = HashMap::with_capacity(roots.len());
+    for ((index, _), column) in roots.iter().zip(batch.columns()) {
+        let group = column
+            .as_struct_opt()
+            .ok_or_else(|| invalid_plan("a root is not a struct"))?;
+        decoded.insert(*index, DecodedRoot {
+            nulls: group.nulls().cloned(),
+            node: decode_node(plan, &children, *index, group)?,
+        });
+    }
+    Ok(DecodedSidecarV2 {
+        roots: decoded,
+        num_rows: batch.num_rows(),
+    })
+}
+
+fn plan_children(nodes: &[VirtualReadNodeV2]) -> Vec<Vec<u32>> {
+    let mut children = vec![Vec::new(); nodes.len()];
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            children[parent as usize].push(index as u32);
+        }
+    }
+    children
+}
+
+/// The struct of the `value` and the read `typed_value` of a node, as the
+/// sidecar schema has it: nullable leaves and typed values, required object
+/// fields and list elements.
+fn group_type(
+    plan: &VirtualBlockReadPlanV2,
+    children: &[Vec<u32>],
+    index: u32,
+) -> Result<ArrowDataType> {
+    let node = &plan.nodes[index as usize];
+    let mut fields = vec![Field::new(VIRTUAL_V2_VALUE, ArrowDataType::LargeBinary, true)];
+    let node_children = &children[index as usize];
+    let typed = match &node.shape {
+        VirtualNodeShapeV2::Scalar(kind) if node.read_typed => Some(virtual_v2_typed_data_type(kind)),
+        VirtualNodeShapeV2::Object if !node_children.is_empty() => {
+            let fields = node_children
+                .iter()
+                .map(|child| {
+                    let VirtualReadStepV2::Field(name) = &plan.nodes[*child as usize].step else {
+                        return Err(invalid_plan("an object child is not a field"));
+                    };
+                    Ok(Field::new(name, group_type(plan, children, *child)?, false))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(ArrowDataType::Struct(Fields::from(fields)))
+        }
+        VirtualNodeShapeV2::List if !node_children.is_empty() => {
+            let &[element] = node_children.as_slice() else {
+                return Err(invalid_plan("a list must have one element node"));
+            };
+            let element = Field::new(VIRTUAL_V2_ELEMENT, group_type(plan, children, element)?, false);
+            Some(ArrowDataType::List(Arc::new(element)))
+        }
+        _ => None,
+    };
+    if let Some(typed) = typed {
+        fields.push(Field::new(VIRTUAL_V2_TYPED_VALUE, typed, true));
+    }
+    Ok(ArrowDataType::Struct(Fields::from(fields)))
+}
+
+fn decode_node(
+    plan: &VirtualBlockReadPlanV2,
+    children: &[Vec<u32>],
+    index: u32,
+    group: &StructArray,
+) -> Result<DecodedNode> {
+    let value = group
+        .column_by_name(VIRTUAL_V2_VALUE)
+        .and_then(|value| value.as_binary_opt::<i64>())
+        .ok_or_else(|| invalid_plan("a node has no value"))?
+        .clone();
+    let Some(typed) = group.column_by_name(VIRTUAL_V2_TYPED_VALUE) else {
+        return Ok(DecodedNode {
+            value,
+            typed: DecodedTyped::None,
+        });
+    };
+    let typed = match &plan.nodes[index as usize].shape {
+        VirtualNodeShapeV2::Scalar(kind) => DecodedTyped::Scalar(kind.clone(), typed.clone()),
+        VirtualNodeShapeV2::Object => {
+            let object = typed
+                .as_struct_opt()
+                .ok_or_else(|| invalid_plan("an object is not a struct"))?;
+            let fields = children[index as usize]
+                .iter()
+                .map(|child| {
+                    let VirtualReadStepV2::Field(name) = &plan.nodes[*child as usize].step else {
+                        return Err(invalid_plan("an object child is not a field"));
+                    };
+                    let group = object
+                        .column_by_name(name)
+                        .and_then(|group| group.as_struct_opt())
+                        .ok_or_else(|| invalid_plan("an object field was not decoded"))?;
+                    Ok((name.clone(), decode_node(plan, children, *child, group)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            DecodedTyped::Object {
+                nulls: object.nulls().cloned(),
+                fields,
+            }
+        }
+        VirtualNodeShapeV2::List => {
+            let array = typed
+                .as_list_opt::<i32>()
+                .ok_or_else(|| invalid_plan("a list is not a list"))?
+                .clone();
+            let element = *children[index as usize]
+                .first()
+                .ok_or_else(|| invalid_plan("a list has no element"))?;
+            let group = array
+                .values()
+                .as_struct_opt()
+                .ok_or_else(|| invalid_plan("a list element is not a struct"))?;
+            let element = decode_node(plan, children, element, group)?;
+            DecodedTyped::List {
+                array,
+                element: Box::new(element),
+            }
+        }
+    };
+    Ok(DecodedNode { value, typed })
+}
+
+impl DecodedSidecarV2 {
+    pub(super) fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    /// The values at `key_paths` of the source whose root is `root`, as a
+    /// nullable Variant column. NULL where the path has no value.
+    pub(super) fn eval_path(&self, root: u32, key_paths: &OwnedKeyPaths) -> Result<Column> {
+        let root = self
+            .roots
+            .get(&root)
+            .ok_or_else(|| invalid_plan("a source root was not decoded"))?;
+        let steps = key_paths.as_key_paths().paths;
+        let mut builder = BinaryColumnBuilder::with_capacity(self.num_rows, 0);
+        let mut validity = MutableBitmap::with_capacity(self.num_rows);
+        let mut value = Vec::new();
+        for row in 0..self.num_rows {
+            value.clear();
+            let found = is_valid(root.nulls.as_ref(), row) && get(&root.node, row, &steps, &mut value)?;
+            if found {
+                builder.put_slice(&value);
+            }
+            builder.commit_row();
+            validity.push(found);
+        }
+        Ok(Column::Variant(builder.build()).wrap_nullable(Some(validity.into())))
+    }
+}
+
+/// Appends the Jsonb value at `steps` from `node` at `row` to `out`; false if
+/// there is none.
+fn get(node: &DecodedNode, row: usize, steps: &[KeyPath<'_>], out: &mut Vec<u8>) -> Result<bool> {
+    let Some((step, rest)) = steps.split_first() else {
+        return materialize(node, row, out);
+    };
+    match (&node.typed, step) {
+        (DecodedTyped::Object { fields, .. }, KeyPath::Name(key) | KeyPath::QuotedName(key)) => {
+            if let Some((_, child)) = fields.iter().find(|(name, _)| name.as_str() == &**key)
+                && get(child, row, rest, out)?
+            {
+                return Ok(true);
+            }
+        }
+        (DecodedTyped::List { array, element }, KeyPath::Index(index)) => {
+            if array.is_valid(row) {
+                let offsets = array.value_offsets();
+                let (start, end) = (offsets[row] as i64, offsets[row + 1] as i64);
+                let index = *index as i64;
+                let position = if index < 0 { end + index } else { start + index };
+                if position >= start && position < end && get(element, position as usize, rest, out)? {
+                    return Ok(true);
+                }
+            }
+        }
+        _ => {}
+    }
+    // The node holds the rest of the path in its residual value, if anywhere.
+    if !node.value.is_valid(row) {
+        return Ok(false);
+    }
+    RawJsonb::new(node.value.value(row))
+        .get_by_keypath_to(steps.iter(), out)
+        .map_err(jsonb_error)
+}
+
+/// Appends the whole Jsonb value of `node` at `row` to `out`; false if there
+/// is none. The subtree of the node must have been read.
+fn materialize(node: &DecodedNode, row: usize, out: &mut Vec<u8>) -> Result<bool> {
+    match &node.typed {
+        DecodedTyped::Scalar(kind, array) if array.is_valid(row) => {
+            write_scalar(kind, array, row, out)?;
+            return Ok(true);
+        }
+        DecodedTyped::Object { nulls, fields } if is_valid(nulls.as_ref(), row) => {
+            let residual = node.value.is_valid(row).then(|| node.value.value(row));
+            write_object(fields, residual, row, out)?;
+            return Ok(true);
+        }
+        DecodedTyped::List { array, element } if array.is_valid(row) => {
+            let offsets = array.value_offsets();
+            let (start, end) = (offsets[row] as usize, offsets[row + 1] as usize);
+            write_list(element, start..end, out)?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if !node.value.is_valid(row) {
+        return Ok(false);
+    }
+    out.extend_from_slice(node.value.value(row));
+    Ok(true)
+}
+
+/// Writes an object from its shredded fields and the Jsonb object of its
+/// fields that are not shredded, merged in the byte order of the keys.
+fn write_object(
+    fields: &[(String, DecodedNode)],
+    residual: Option<&[u8]>,
+    row: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut data = Vec::new();
+    let mut members: Vec<(&str, Range<usize>)> = Vec::with_capacity(fields.len());
+    for (name, child) in fields {
+        let start = data.len();
+        if materialize(child, row, &mut data)? {
+            members.push((name.as_str(), start..data.len()));
+        }
+    }
+    let mut residual_keys = Vec::new();
+    if let Some(residual) = residual {
+        let mut start = data.len();
+        RawJsonb::new(residual)
+            .object_each_to(&mut data, |key, end| {
+                residual_keys.push((key.to_string(), start..end));
+                start = end;
+            })
+            .map_err(jsonb_error)?
+            .ok_or_else(|| ErrorCode::BadBytes("The residual of a shredded object is not an object"))?;
+    }
+    let mut merged: Vec<(&str, Range<usize>)> = Vec::with_capacity(members.len() + residual_keys.len());
+    let (mut shredded, mut unshredded) = (members.into_iter().peekable(), residual_keys.iter().peekable());
+    loop {
+        let take_unshredded = match (shredded.peek(), unshredded.peek()) {
+            (Some((left, _)), Some((right, _))) => left.as_bytes() > right.as_bytes(),
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => break,
+        };
+        let next = if take_unshredded {
+            unshredded
+                .next()
+                .map(|(key, range)| (key.as_str(), range.clone()))
+        } else {
+            shredded.next()
+        };
+        merged.extend(next);
+    }
+    jsonb::write_jsonb_to(out, |writer| {
+        writer.object(merged.len(), |object| {
+            for (key, _) in &merged {
+                object.key(key)?;
+            }
+            for (_, range) in &merged {
+                object.value(|value| value.raw(RawJsonb::new(&data[range.clone()])))?;
+            }
+            Ok(())
+        })
+    })
+    .map_err(jsonb_error)
+}
+
+/// Writes an array of the elements of `element` at `positions`. An element
+/// always has a value: Jsonb null is stored as a residual value.
+fn write_list(element: &DecodedNode, positions: Range<usize>, out: &mut Vec<u8>) -> Result<()> {
+    let mut data = Vec::new();
+    let mut values = Vec::with_capacity(positions.len());
+    for position in positions {
+        let start = data.len();
+        if !materialize(element, position, &mut data)? {
+            return Err(ErrorCode::BadBytes(
+                "An element of a shredded array has no value",
+            ));
+        }
+        values.push(start..data.len());
+    }
+    jsonb::write_jsonb_to(out, |writer| {
+        writer.array(values.len(), |index, value| {
+            value.raw(RawJsonb::new(&data[values[index].clone()]))
+        })
+    })
+    .map_err(jsonb_error)
+}
+
+/// Writes the typed value of `kind` at `row` as the Jsonb value it was
+/// shredded from.
+fn write_scalar(
+    kind: &VirtualTypedKindV2,
+    array: &ArrayRef,
+    row: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mismatch = || invalid_plan("a typed value differs from its kind");
+    let int64 = || {
+        array
+            .as_primitive_opt::<Int64Type>()
+            .map(|array| array.value(row))
+            .ok_or_else(mismatch)
+    };
+    let micros = || {
+        array
+            .as_primitive_opt::<TimestampMicrosecondType>()
+            .map(|array| array.value(row))
+            .ok_or_else(mismatch)
+    };
+    let written = match kind {
+        VirtualTypedKindV2::Boolean => {
+            let value = array.as_boolean_opt().ok_or_else(mismatch)?.value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.boolean(value))
+        }
+        VirtualTypedKindV2::String => {
+            let value = array.as_string_opt::<i64>().ok_or_else(mismatch)?.value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.string(value))
+        }
+        VirtualTypedKindV2::Binary => {
+            let value = array.as_binary_opt::<i64>().ok_or_else(mismatch)?.value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.binary(value))
+        }
+        // A non-negative integer was a UInt64, as the Jsonb encoder writes zero.
+        VirtualTypedKindV2::Integer => {
+            let value = int64()?;
+            if value < 0 {
+                jsonb::write_jsonb_to(out, |writer| writer.int64(value))
+            } else {
+                jsonb::write_jsonb_to(out, |writer| writer.uint64(value as u64))
+            }
+        }
+        VirtualTypedKindV2::Int64 => {
+            let value = int64()?;
+            jsonb::write_jsonb_to(out, |writer| writer.int64(value))
+        }
+        VirtualTypedKindV2::UInt64 => {
+            let value = int64()?;
+            jsonb::write_jsonb_to(out, |writer| writer.uint64(value as u64))
+        }
+        VirtualTypedKindV2::Float64 => {
+            let value = array
+                .as_primitive_opt::<Float64Type>()
+                .ok_or_else(mismatch)?
+                .value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.float64(value))
+        }
+        VirtualTypedKindV2::Decimal64 { scale } => {
+            let value = array
+                .as_primitive_opt::<Decimal64Type>()
+                .ok_or_else(mismatch)?
+                .value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.decimal64(*scale, value))
+        }
+        VirtualTypedKindV2::Decimal128 { scale } => {
+            let value = array
+                .as_primitive_opt::<Decimal128Type>()
+                .ok_or_else(mismatch)?
+                .value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.decimal128(*scale, value))
+        }
+        VirtualTypedKindV2::Date => {
+            let value = array
+                .as_primitive_opt::<Date32Type>()
+                .ok_or_else(mismatch)?
+                .value(row);
+            jsonb::write_jsonb_to(out, |writer| writer.date(value))
+        }
+        VirtualTypedKindV2::Timestamp => {
+            let value = micros()?;
+            jsonb::write_jsonb_to(out, |writer| writer.timestamp(value))
+        }
+        VirtualTypedKindV2::TimestampNtz => {
+            let value = micros()?;
+            jsonb::write_jsonb_to(out, |writer| writer.timestamp_ntz(value))
+        }
+        VirtualTypedKindV2::TimestampTz { offset } => {
+            let value = micros()?;
+            jsonb::write_jsonb_to(out, |writer| writer.timestamp_tz(value, *offset))
+        }
+    };
+    written.map_err(jsonb_error)
+}
+
+fn is_valid(nulls: Option<&NullBuffer>, row: usize) -> bool {
+    nulls.is_none_or(|nulls| nulls.is_valid(row))
+}
+
+fn jsonb_error(err: jsonb::Error) -> ErrorCode {
+    ErrorCode::BadBytes(format!("Invalid Jsonb in a shredded virtual sidecar: {err}"))
+}
+
+fn invalid_plan(message: &str) -> ErrorCode {
+    ErrorCode::Internal(format!("Invalid shredded virtual column read plan: {message}"))
+}

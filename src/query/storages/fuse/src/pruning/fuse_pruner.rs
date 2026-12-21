@@ -55,8 +55,8 @@ use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_pruner::TopNPruner;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::info;
 use log::warn;
 use opendal::Operator;
@@ -178,16 +178,24 @@ pub struct PruningContext {
 }
 
 impl PruningContext {
+    /// The virtual schema and shredded layouts of a segment, projected to the
+    /// paths the query reads. `None` if the query reads no virtual column or
+    /// the segment has neither.
     pub fn project_virtual_segment_schema(
         &self,
-        schema: Option<&VirtualSegmentSchema>,
+        summary: &Statistics,
     ) -> Option<Arc<ProjectedVirtualSegmentSchema>> {
-        let schema = schema?;
         let requested_paths = self.virtual_column_paths.as_deref()?;
-        Some(Arc::new(ProjectedVirtualSegmentSchema::project(
-            schema,
-            requested_paths,
-        )))
+        let schema = summary.virtual_segment_schema.as_ref();
+        let layouts_v2 = summary.virtual_layouts_v2.as_ref();
+        if schema.is_none() && layouts_v2.is_none() {
+            return None;
+        }
+        let mut projected = schema
+            .map(|schema| ProjectedVirtualSegmentSchema::project(schema, requested_paths))
+            .unwrap_or_default();
+        projected.layouts_v2 = layouts_v2.cloned().map(Arc::new);
+        Some(Arc::new(projected))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -650,9 +658,7 @@ impl FusePruner {
                                 &pruning_cost,
                             )?;
                             let projected_virtual_schema = pruning_ctx
-                                .project_virtual_segment_schema(
-                                    compact_segment_info.summary.virtual_segment_schema.as_ref(),
-                                );
+                                .project_virtual_segment_schema(&compact_segment_info.summary);
                             res.extend(
                                 block_pruner
                                     .pruning(
@@ -709,9 +715,7 @@ impl FusePruner {
                                 }
                             }
                             let projected_virtual_schema = pruning_ctx
-                                .project_virtual_segment_schema(
-                                    info.summary.virtual_segment_schema.as_ref(),
-                                );
+                                .project_virtual_segment_schema(&info.summary);
                             res.extend(
                                 block_pruner
                                     .pruning(

@@ -46,6 +46,7 @@ use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use opendal::Operator;
 
+use super::virtual_column_plan_v2::plan_virtual_block_v2;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::read::load_virtual_column_file_meta;
 
@@ -126,6 +127,20 @@ impl VirtualColumnPruner {
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
         block_meta: Option<&BlockMeta>,
     ) -> Result<Option<VirtualBlockMetaIndex>> {
+        // A shredded sidecar answers every path of its sources, so it is
+        // preferred to a legacy sidecar of the same block.
+        if let Some(block_meta) = block_meta
+            && let Some(layouts) = projected_virtual_schema.and_then(|s| s.layouts_v2.as_deref())
+            && let Some(index) = plan_virtual_block_v2(
+                self.virtual_column_fields.iter().map(|f| &f.field),
+                |id| self.is_unmaterialized_stored_source(Some(block_meta), id),
+                &self.ignorable_source_column_ids,
+                block_meta,
+                layouts,
+            )
+        {
+            return Ok(Some(index));
+        }
         let Some(virtual_block_meta) = virtual_block_meta else {
             return Ok(None);
         };

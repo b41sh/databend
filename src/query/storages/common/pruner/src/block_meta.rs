@@ -28,6 +28,8 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::number::F32;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::Compression;
+use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 
 /// The rows of a block found by an index, attached by the pruner of that index:
 /// the rows the inverted index matched, or the rows the vector index scored.
@@ -118,6 +120,51 @@ pub struct VirtualBlockMetaIndex {
     /// converted to the query-visible logical type. Range pruning derives its
     /// virtual statistics independently from BlockMeta before this stage.
     pub virtual_column_stats: HashMap<ColumnId, ColumnStatistics>,
+    /// The leaves of the shredded Parquet Variant sidecar to read. When set,
+    /// `virtual_block_location`, `fields` and `read_slots` are unused.
+    #[serde(default)]
+    pub v2: Option<Box<VirtualBlockReadPlanV2>>,
+}
+
+/// The part of a shredded Parquet Variant sidecar that a query reads.
+///
+/// It holds the nodes of the layout that the query paths lead through, so a
+/// reader rebuilds the Parquet schema of just these nodes. Leaves keep their
+/// definition and repetition levels in that schema: the levels of a leaf
+/// depend on its ancestors only.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VirtualBlockReadPlanV2 {
+    pub location: String,
+    pub compression: Compression,
+    /// Nodes read, parents before children, in the order of the layout.
+    pub nodes: Vec<VirtualReadNodeV2>,
+    /// Byte ranges of the leaves read, in the depth-first order of `nodes`:
+    /// the `value` leaf of each node, then its `typed_value` leaf if it is a
+    /// scalar whose typed value is read, then the leaves of its children.
+    pub leaves: Vec<Range<u64>>,
+    /// Query column IDs answered by the sidecar, with the node of their
+    /// source root in `nodes`.
+    pub fields: BTreeMap<ColumnId, u32>,
+}
+
+/// A node of a shredded layout that a query reads. Its `value` leaf is
+/// always read.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VirtualReadNodeV2 {
+    /// Index of the parent in `VirtualBlockReadPlanV2::nodes`.
+    pub parent: Option<u32>,
+    pub step: VirtualReadStepV2,
+    pub shape: VirtualNodeShapeV2,
+    /// Whether the `typed_value` leaf of a scalar node is read.
+    pub read_typed: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum VirtualReadStepV2 {
+    /// The root of the source column with this ID.
+    Source(ColumnId),
+    Field(String),
+    ListElement,
 }
 
 #[derive(

@@ -1410,6 +1410,9 @@ impl FuseTable {
             for slot in &virtual_block_meta.read_slots {
                 statistics.read_bytes += slot.len as usize;
             }
+            for leaf in virtual_block_meta.v2.iter().flat_map(|v2| &v2.leaves) {
+                statistics.read_bytes += (leaf.end - leaf.start) as usize;
+            }
 
             // Check whether source columns can be ignored. If not, add bytes of source columns.
             for source_column_id in &virtual_column.source_column_ids {

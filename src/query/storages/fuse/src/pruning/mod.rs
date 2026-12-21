@@ -27,6 +27,7 @@ mod row_filter;
 mod segment_pruner;
 mod spatial_index_pruner;
 mod vector_index_pruner;
+mod virtual_column_plan_v2;
 mod virtual_column_pruner;
 
 pub use block_pruner::BlockPruner;

@@ -14,6 +14,7 @@
 
 mod virtual_column_reader;
 mod virtual_column_reader_parquet;
+mod virtual_column_reader_v2;
 
 pub use virtual_column_reader::VirtualColumnReader;
 pub use virtual_column_reader::load_virtual_column_file_meta;

@@ -37,6 +37,10 @@ pub use builder::VirtualColumnStateV2;
 pub use planner::VirtualColumnLayoutPlannerV2;
 pub use policy::VirtualColumnFormat;
 pub use policy::VirtualLayoutPolicyV2;
+/// The sidecar schema pieces that readers rebuild the read leaves with.
+pub(crate) use schema::ELEMENT;
+pub(crate) use schema::TYPED_VALUE;
+pub(crate) use schema::VALUE;
+pub(crate) use schema::typed_data_type;
 
-// TODO(virtual-column-v2): step 4 reads leaves of a sidecar with the schema
-// of `schema::sidecar_schema`; INSERT does not write shredded sidecars yet.
+// TODO(virtual-column-v2): INSERT does not write shredded sidecars yet.

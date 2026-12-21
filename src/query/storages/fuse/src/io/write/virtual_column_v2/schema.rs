@@ -39,9 +39,9 @@ use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualPathStepV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
 
-pub(super) const VALUE: &str = "value";
-pub(super) const TYPED_VALUE: &str = "typed_value";
-pub(super) const ELEMENT: &str = "element";
+pub(crate) const VALUE: &str = "value";
+pub(crate) const TYPED_VALUE: &str = "typed_value";
+pub(crate) const ELEMENT: &str = "element";
 const UTC: &str = "UTC";
 
 /// The children of each node, in the order of the layout.
@@ -108,7 +108,7 @@ pub(super) fn node_group_type(
 
 /// The Arrow type of a `typed_value` leaf. Every integer kind is INT64; the
 /// layout tells how its values are decoded.
-pub(super) fn typed_data_type(kind: &VirtualTypedKindV2) -> DataType {
+pub(crate) fn typed_data_type(kind: &VirtualTypedKindV2) -> DataType {
     match kind {
         VirtualTypedKindV2::Boolean => DataType::Boolean,
         VirtualTypedKindV2::String => DataType::LargeUtf8,
