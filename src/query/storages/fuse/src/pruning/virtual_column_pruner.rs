@@ -320,6 +320,7 @@ impl VirtualColumnPruner {
                 read_slots: slot_builder.into_slots(),
                 ignored_source_column_ids,
                 virtual_column_stats: HashMap::new(),
+                v2: None,
             };
             return Ok(Some(virtual_block_meta));
         }
@@ -403,6 +404,7 @@ impl VirtualColumnPruner {
                 .copied()
                 .collect(),
             virtual_column_stats,
+            v2: None,
         })
     }
 }
