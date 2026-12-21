@@ -38,6 +38,11 @@ use crate::meta::v2::statistics::serialize_index_scalar;
 /// Version of the layout and block metadata defined in this module.
 pub const VIRTUAL_LAYOUT_V2_FORMAT_VERSION: u16 = 1;
 
+/// Residual `value` leaves hold Jsonb bytes as Databend stores them: the
+/// value that does not match its node, or an object of the fields that are
+/// not shredded. Rows a shredder cannot walk are kept verbatim at the root.
+pub const VIRTUAL_RESIDUAL_ENCODING_JSONB: u16 = 1;
+
 /// Segment-local table of shredded Variant layouts.
 ///
 /// Usually holds one layout. Compaction may keep blocks written with different
@@ -45,8 +50,9 @@ pub const VIRTUAL_LAYOUT_V2_FORMAT_VERSION: u16 = 1;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualSegmentLayoutsV2 {
     pub format_version: u16,
-    /// Version of the Databend Variant codec used for residual `value` leaves.
-    pub codec_version: u16,
+    /// Encoding of the residual `value` leaves, such as
+    /// [`VIRTUAL_RESIDUAL_ENCODING_JSONB`].
+    pub residual_encoding: u16,
     pub layouts: Vec<VirtualLayoutV2>,
 }
 
@@ -75,15 +81,13 @@ pub struct VirtualLayoutV2 {
 pub struct VirtualSourceLayoutV2 {
     pub source_column_id: ColumnId,
     pub root_node: u32,
-    /// Leaf of the Variant field-name dictionary shared by residual values.
-    pub metadata_leaf: u32,
 }
 
 /// One node of a shredded Variant schema.
 ///
-/// Every node has a `value` leaf holding values that do not match its shape,
-/// and object fields that are not shredded. Only scalar nodes have a
-/// `typed_value` leaf; the `typed_value` of objects and lists is a group.
+/// Every node has a `value` leaf holding, as Jsonb, values that do not match
+/// its shape and object fields that are not shredded. Only scalar nodes have
+/// a `typed_value` leaf; the `typed_value` of objects and lists is a group.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualLayoutNodeV2 {
     pub parent: Option<u32>,
@@ -112,17 +116,18 @@ pub enum VirtualNodeShapeV2 {
 
 /// Jsonb values stored in the `typed_value` leaf of a scalar node.
 ///
-/// Only values of exactly this kind, including its parameters, are shredded.
+/// Only values of exactly this kind, including its parameters, are shredded,
+/// and only if decoding the typed value encodes the same Jsonb bytes again.
 /// Every other value, including Jsonb null, Decimal256, Interval and other
-/// timezone offsets, is kept in the `value` leaf by the Databend Variant codec,
-/// so a layout never changes the type of a stored value.
+/// timezone offsets, is kept as Jsonb in the `value` leaf, so a layout never
+/// changes a stored value.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub enum VirtualTypedKindV2 {
     /// Parquet BOOLEAN.
     Boolean,
     /// Parquet BYTE_ARRAY (STRING).
     String,
-    /// Parquet BYTE_ARRAY. Stored verbatim, never interpreted by the codec.
+    /// Parquet BYTE_ARRAY. Stored verbatim.
     Binary,
     /// Parquet INT64. Negative Int64 and UInt64 up to `i64::MAX`; the sign of
     /// the stored value selects the Jsonb number type when it is decoded.
@@ -223,6 +228,12 @@ impl VirtualSegmentLayoutsV2 {
         if self.layouts.len() > u16::MAX as usize + 1 {
             return Err(invalid_layout("too many layouts in a segment"));
         }
+        if self.residual_encoding != VIRTUAL_RESIDUAL_ENCODING_JSONB {
+            return Err(ErrorCode::Unimplemented(format!(
+                "Unsupported virtual column residual encoding {}",
+                self.residual_encoding
+            )));
+        }
         self.layouts.iter().try_for_each(VirtualLayoutV2::validate)
     }
 }
@@ -268,7 +279,6 @@ impl VirtualLayoutV2 {
         }
         let mut roots = vec![false; self.nodes.len()];
         for source in &self.sources {
-            use_leaf(source.metadata_leaf)?;
             match roots.get_mut(source.root_node as usize) {
                 Some(root) if !*root => *root = true,
                 _ => return Err(invalid_layout("invalid or shared source root node")),

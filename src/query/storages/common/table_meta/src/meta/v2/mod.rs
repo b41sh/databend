@@ -59,6 +59,7 @@ pub use statistics::validate_segment_partition_statistics;
 pub use statistics::widen_decimal_scalar;
 pub use table_snapshot_statistics::TableSnapshotStatistics;
 pub use virtual_column_v2::VIRTUAL_LAYOUT_V2_FORMAT_VERSION;
+pub use virtual_column_v2::VIRTUAL_RESIDUAL_ENCODING_JSONB;
 pub use virtual_column_v2::VirtualBlockMetaV2;
 pub use virtual_column_v2::VirtualLayoutNodeV2;
 pub use virtual_column_v2::VirtualLayoutV2;

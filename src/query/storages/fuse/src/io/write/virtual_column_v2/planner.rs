@@ -139,10 +139,9 @@ impl VirtualColumnLayoutPlannerV2 {
             let Some(ancestors) = new_ancestors_of(stats, shapes, candidate.node) else {
                 continue;
             };
-            // A value leaf for each new ancestor, the value and typed leaves
-            // of the path, and the metadata leaf of a source shredded for the
-            // first time.
-            let cost = ancestors.len() + 2 + usize::from(shapes.is_empty());
+            // A value leaf for each new ancestor, and the value and typed
+            // leaves of the path.
+            let cost = ancestors.len() + 2;
             if leaves + cost > self.policy.max_leaves {
                 continue;
             }

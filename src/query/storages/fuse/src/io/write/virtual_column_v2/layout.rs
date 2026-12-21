@@ -41,9 +41,9 @@ pub(super) enum SelectedShape {
 ///
 /// Sources are in the order of their column ids and nodes in preorder, the
 /// fields of an object in the byte order of their names. Leaf ordinals follow
-/// the depth-first order of the Parquet schema of the sidecar: the `metadata`
-/// leaf of a source, then for each node its `value` leaf, its `typed_value`
-/// leaf if it is a scalar, and the leaves of its children.
+/// the depth-first order of the Parquet schema of the sidecar: for each node
+/// its `value` leaf, its `typed_value` leaf if it is a scalar, and the leaves
+/// of its children.
 pub(super) fn build_layout(
     mut sources: Vec<(&SourceStats, &AHashMap<u32, SelectedShape>)>,
 ) -> VirtualLayoutV2 {
@@ -51,12 +51,10 @@ pub(super) fn build_layout(
     let mut builder = LayoutBuilder::default();
     let mut layout_sources = Vec::with_capacity(sources.len());
     for (stats, shapes) in sources {
-        let metadata_leaf = builder.next_leaf();
         let root_node = builder.add_node(stats, shapes, ROOT, None, VirtualPathStepV2::Root);
         layout_sources.push(VirtualSourceLayoutV2 {
             source_column_id: stats.source_column_id,
             root_node,
-            metadata_leaf,
         });
     }
     let mut layout = VirtualLayoutV2 {
@@ -152,8 +150,8 @@ impl LayoutBuilder {
 /// fingerprint itself. Equal layouts have equal fingerprints, so the
 /// fingerprint can tell whether blocks share a layout and key caches of the
 /// sidecar schema, which is derived from the layout alone.
-// TODO(virtual-column-v2): make `layout_fingerprint` visible to the sidecar
-// writer and reader of steps 2 and 4.
+// TODO(virtual-column-v2): make `layout_fingerprint` visible to the reader of
+// step 4.
 pub(super) fn layout_fingerprint(layout: &VirtualLayoutV2) -> [u8; 16] {
     let mut hasher = Encoder(SipHasher24::new());
     hasher.u32(VIRTUAL_LAYOUT_V2_FORMAT_VERSION as u32);
@@ -167,7 +165,6 @@ pub(super) fn layout_fingerprint(layout: &VirtualLayoutV2) -> [u8; 16] {
     for source in &layout.sources {
         hasher.u32(source.source_column_id);
         hasher.u32(source.root_node);
-        hasher.u32(source.metadata_leaf);
     }
     hasher.u32(layout.nodes.len() as u32);
     for node in &layout.nodes {

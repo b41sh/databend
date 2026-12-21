@@ -1,0 +1,487 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Column buffers of the nodes of a layout, and their Arrow arrays.
+
+use std::sync::Arc;
+
+use arrow_array::ArrayRef;
+use arrow_array::BooleanArray;
+use arrow_array::LargeBinaryArray;
+use arrow_array::LargeStringArray;
+use arrow_array::ListArray;
+use arrow_array::PrimitiveArray;
+use arrow_array::StructArray;
+use arrow_array::types::Date32Type;
+use arrow_array::types::Decimal64Type;
+use arrow_array::types::Decimal128Type;
+use arrow_array::types::Float64Type;
+use arrow_array::types::Int64Type;
+use arrow_array::types::TimestampMicrosecondType;
+use arrow_buffer::BooleanBufferBuilder;
+use arrow_buffer::Buffer;
+use arrow_buffer::NullBuffer;
+use arrow_buffer::OffsetBuffer;
+use arrow_buffer::ScalarBuffer;
+use arrow_schema::DataType;
+use arrow_schema::FieldRef;
+use arrow_schema::Fields;
+use databend_common_exception::ErrorCode;
+use databend_common_exception::Result;
+use databend_common_expression::Scalar;
+use databend_common_expression::types::DecimalScalar;
+use databend_common_expression::types::DecimalSize;
+use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::number::F64;
+use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
+use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use jsonb::LeafPos;
+
+/// A value shredded into a `typed_value` leaf. String and binary contents
+/// are a range of the visited Jsonb bytes.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum TypedValue {
+    Boolean(bool),
+    Bytes { offset: usize, len: usize },
+    Int32(i32),
+    Int64(i64),
+    Int128(i128),
+    Float64(f64),
+}
+
+/// A nullable column of byte strings.
+#[derive(Debug)]
+pub(super) struct BytesColumn {
+    data: Vec<u8>,
+    offsets: Vec<i64>,
+    validity: BooleanBufferBuilder,
+    non_null: u64,
+}
+
+impl BytesColumn {
+    fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            offsets: vec![0],
+            validity: BooleanBufferBuilder::new(0),
+            non_null: 0,
+        }
+    }
+
+    pub(super) fn push_null(&mut self) {
+        self.offsets.push(self.data.len() as i64);
+        self.validity.append(false);
+    }
+
+    pub(super) fn push(&mut self, bytes: &[u8]) {
+        self.data.extend_from_slice(bytes);
+        self.end_value();
+    }
+
+    /// Appends `pos` of `doc` as a Jsonb value of its own.
+    pub(super) fn push_jsonb(&mut self, pos: &LeafPos, doc: &[u8]) -> Result<()> {
+        pos.write_jsonb_to(doc, &mut self.data)
+            .map_err(|err| ErrorCode::BadBytes(format!("Invalid Jsonb leaf: {err}")))?;
+        self.end_value();
+        Ok(())
+    }
+
+    fn end_value(&mut self) {
+        self.offsets.push(self.data.len() as i64);
+        self.validity.append(true);
+        self.non_null += 1;
+    }
+
+    pub(super) fn non_null(&self) -> u64 {
+        self.non_null
+    }
+
+    fn finish_binary(&mut self) -> Result<ArrayRef> {
+        let (offsets, data, nulls) = self.take_parts();
+        Ok(Arc::new(LargeBinaryArray::try_new(offsets, data, nulls)?))
+    }
+
+    fn finish_string(&mut self) -> Result<ArrayRef> {
+        let (offsets, data, nulls) = self.take_parts();
+        Ok(Arc::new(LargeStringArray::try_new(offsets, data, nulls)?))
+    }
+
+    fn take_parts(&mut self) -> (OffsetBuffer<i64>, Buffer, Option<NullBuffer>) {
+        let offsets = std::mem::replace(&mut self.offsets, vec![0]);
+        let data = std::mem::take(&mut self.data);
+        (
+            OffsetBuffer::new(ScalarBuffer::from(offsets)),
+            Buffer::from_vec(data),
+            finish_nulls(&mut self.validity),
+        )
+    }
+}
+
+#[derive(Debug)]
+enum ScalarValues {
+    Boolean(BooleanBufferBuilder),
+    Bytes(BytesColumn),
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
+    Int128(Vec<i128>),
+    Float64(Vec<f64>),
+}
+
+/// The `typed_value` leaf of a scalar node.
+#[derive(Debug)]
+pub(super) struct ScalarColumn {
+    kind: VirtualTypedKindV2,
+    values: ScalarValues,
+    /// Unused by `Bytes`, which has its own.
+    validity: BooleanBufferBuilder,
+    non_null: u64,
+}
+
+impl ScalarColumn {
+    fn new(kind: VirtualTypedKindV2) -> Self {
+        let values = match kind {
+            VirtualTypedKindV2::Boolean => ScalarValues::Boolean(BooleanBufferBuilder::new(0)),
+            VirtualTypedKindV2::String | VirtualTypedKindV2::Binary => {
+                ScalarValues::Bytes(BytesColumn::new())
+            }
+            VirtualTypedKindV2::Date => ScalarValues::Int32(Vec::new()),
+            VirtualTypedKindV2::Integer
+            | VirtualTypedKindV2::Int64
+            | VirtualTypedKindV2::UInt64
+            | VirtualTypedKindV2::Decimal64 { .. }
+            | VirtualTypedKindV2::Timestamp
+            | VirtualTypedKindV2::TimestampNtz
+            | VirtualTypedKindV2::TimestampTz { .. } => ScalarValues::Int64(Vec::new()),
+            VirtualTypedKindV2::Decimal128 { .. } => ScalarValues::Int128(Vec::new()),
+            VirtualTypedKindV2::Float64 => ScalarValues::Float64(Vec::new()),
+        };
+        Self {
+            kind,
+            values,
+            validity: BooleanBufferBuilder::new(0),
+            non_null: 0,
+        }
+    }
+
+    pub(super) fn push_null(&mut self) {
+        match &mut self.values {
+            ScalarValues::Boolean(values) => values.append(false),
+            ScalarValues::Bytes(values) => return values.push_null(),
+            ScalarValues::Int32(values) => values.push(0),
+            ScalarValues::Int64(values) => values.push(0),
+            ScalarValues::Int128(values) => values.push(0),
+            ScalarValues::Float64(values) => values.push(0.0),
+        }
+        self.validity.append(false);
+    }
+
+    /// Appends a value that the shredder matched with the kind of this
+    /// column, so it has the variant of `values`.
+    pub(super) fn push(&mut self, value: TypedValue, doc: &[u8]) -> Result<()> {
+        match (&mut self.values, value) {
+            (ScalarValues::Boolean(values), TypedValue::Boolean(value)) => values.append(value),
+            (ScalarValues::Bytes(values), TypedValue::Bytes { offset, len }) => {
+                let bytes = doc
+                    .get(offset..offset + len)
+                    .ok_or_else(|| ErrorCode::BadBytes("Invalid Jsonb leaf"))?;
+                self.non_null += 1;
+                values.push(bytes);
+                return Ok(());
+            }
+            (ScalarValues::Int32(values), TypedValue::Int32(value)) => values.push(value),
+            (ScalarValues::Int64(values), TypedValue::Int64(value)) => values.push(value),
+            (ScalarValues::Int128(values), TypedValue::Int128(value)) => values.push(value),
+            (ScalarValues::Float64(values), TypedValue::Float64(value)) => values.push(value),
+            _ => {
+                return Err(ErrorCode::Internal(format!(
+                    "Shredded value {value:?} does not match {:?}",
+                    self.kind
+                )));
+            }
+        }
+        self.validity.append(true);
+        self.non_null += 1;
+        Ok(())
+    }
+
+    pub(super) fn non_null(&self) -> u64 {
+        self.non_null
+    }
+
+    fn finish(&mut self, data_type: &DataType) -> Result<ArrayRef> {
+        let nulls = finish_nulls(&mut self.validity);
+        Ok(match &mut self.values {
+            ScalarValues::Boolean(values) => Arc::new(BooleanArray::new(values.finish(), nulls)),
+            ScalarValues::Bytes(values) => match data_type {
+                DataType::LargeUtf8 => values.finish_string()?,
+                _ => values.finish_binary()?,
+            },
+            ScalarValues::Int32(values) => Arc::new(
+                PrimitiveArray::<Date32Type>::new(ScalarBuffer::from(std::mem::take(values)), nulls)
+                    .with_data_type(data_type.clone()),
+            ),
+            ScalarValues::Int64(values) => {
+                let values = ScalarBuffer::from(std::mem::take(values));
+                match data_type {
+                    DataType::Decimal64(_, _) => Arc::new(
+                        PrimitiveArray::<Decimal64Type>::new(values, nulls)
+                            .with_data_type(data_type.clone()),
+                    ),
+                    DataType::Timestamp(_, _) => Arc::new(
+                        PrimitiveArray::<TimestampMicrosecondType>::new(values, nulls)
+                            .with_data_type(data_type.clone()),
+                    ),
+                    _ => Arc::new(PrimitiveArray::<Int64Type>::new(values, nulls)),
+                }
+            }
+            ScalarValues::Int128(values) => Arc::new(
+                PrimitiveArray::<Decimal128Type>::new(
+                    ScalarBuffer::from(std::mem::take(values)),
+                    nulls,
+                )
+                .with_data_type(data_type.clone()),
+            ),
+            ScalarValues::Float64(values) => Arc::new(PrimitiveArray::<Float64Type>::new(
+                ScalarBuffer::from(std::mem::take(values)),
+                nulls,
+            )),
+        })
+    }
+
+    /// The min and max of the values, for the kinds that block pruning can
+    /// compare. Computed before `finish`, which takes the values.
+    // TODO(virtual-column-v2): String with truncated bounds, and TimestampTz.
+    fn min_max(&self) -> Option<(Scalar, Scalar)> {
+        if self.non_null == 0 {
+            return None;
+        }
+        let valid = |index: usize| self.validity.get_bit(index);
+        match (&self.kind, &self.values) {
+            (VirtualTypedKindV2::Boolean, ScalarValues::Boolean(values)) => {
+                let (min, max) = bounds((0..values.len()).filter(|i| valid(*i)).map(|i| values.get_bit(i)))?;
+                Some((Scalar::Boolean(min), Scalar::Boolean(max)))
+            }
+            (VirtualTypedKindV2::Date, ScalarValues::Int32(values)) => {
+                let (min, max) = bounds(valid_values(values, valid))?;
+                Some((Scalar::Date(min), Scalar::Date(max)))
+            }
+            (kind, ScalarValues::Int64(values)) => {
+                let (min, max) = bounds(valid_values(values, valid))?;
+                let scalar = |value: i64| match kind {
+                    VirtualTypedKindV2::Integer
+                    | VirtualTypedKindV2::Int64
+                    | VirtualTypedKindV2::UInt64 => {
+                        Some(Scalar::Number(NumberScalar::Int64(value)))
+                    }
+                    VirtualTypedKindV2::Decimal64 { scale } => Some(Scalar::Decimal(
+                        DecimalScalar::Decimal64(value, DecimalSize::new_unchecked(18, *scale)),
+                    )),
+                    VirtualTypedKindV2::Timestamp => Some(Scalar::Timestamp(value)),
+                    VirtualTypedKindV2::TimestampNtz => Some(Scalar::TimestampNtz(value)),
+                    _ => None,
+                };
+                Some((scalar(min)?, scalar(max)?))
+            }
+            (VirtualTypedKindV2::Decimal128 { scale }, ScalarValues::Int128(values)) => {
+                let (min, max) = bounds(valid_values(values, valid))?;
+                let size = DecimalSize::new_unchecked(38, *scale);
+                Some((
+                    Scalar::Decimal(DecimalScalar::Decimal128(min, size)),
+                    Scalar::Decimal(DecimalScalar::Decimal128(max, size)),
+                ))
+            }
+            (VirtualTypedKindV2::Float64, ScalarValues::Float64(values)) => {
+                let values = valid_values(values, valid).map(F64::from);
+                let (min, max) = bounds(values)?;
+                Some((
+                    Scalar::Number(NumberScalar::Float64(min)),
+                    Scalar::Number(NumberScalar::Float64(max)),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn valid_values<'v, T: Copy>(
+    values: &'v [T],
+    valid: impl Fn(usize) -> bool + 'v,
+) -> impl Iterator<Item = T> + 'v {
+    values
+        .iter()
+        .enumerate()
+        .filter(move |(index, _)| valid(*index))
+        .map(|(_, value)| *value)
+}
+
+fn bounds<T: Copy + Ord>(mut values: impl Iterator<Item = T>) -> Option<(T, T)> {
+    let first = values.next()?;
+    Some(values.fold((first, first), |(min, max), value| {
+        (min.min(value), max.max(value))
+    }))
+}
+
+#[derive(Debug)]
+pub(super) enum TypedColumns {
+    Scalar(ScalarColumn),
+    /// Whether the value at each slot is an object, whose fields are the
+    /// children of the node.
+    Object { validity: BooleanBufferBuilder },
+    /// Whether the value at each slot is an array, and the end of its
+    /// elements in the element node.
+    List {
+        validity: BooleanBufferBuilder,
+        offsets: Vec<i32>,
+    },
+}
+
+/// The columns of one node: its residual `value` and its `typed_value`.
+#[derive(Debug)]
+pub(super) struct NodeColumns {
+    pub(super) value: BytesColumn,
+    pub(super) typed: TypedColumns,
+}
+
+impl NodeColumns {
+    pub(super) fn new(shape: &VirtualNodeShapeV2) -> Self {
+        let typed = match shape {
+            VirtualNodeShapeV2::Scalar(kind) => TypedColumns::Scalar(ScalarColumn::new(kind.clone())),
+            VirtualNodeShapeV2::Object => TypedColumns::Object {
+                validity: BooleanBufferBuilder::new(0),
+            },
+            VirtualNodeShapeV2::List => TypedColumns::List {
+                validity: BooleanBufferBuilder::new(0),
+                offsets: vec![0],
+            },
+        };
+        Self {
+            value: BytesColumn::new(),
+            typed,
+        }
+    }
+
+    pub(super) fn typed_non_null(&self) -> Option<u64> {
+        match &self.typed {
+            TypedColumns::Scalar(column) => Some(column.non_null()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn typed_min_max(&self) -> Option<(Scalar, Scalar)> {
+        match &self.typed {
+            TypedColumns::Scalar(column) => column.min_max(),
+            _ => None,
+        }
+    }
+}
+
+/// Takes the buffers of a node and its descendants into the group array of
+/// `group_type`, the struct of its `value` and `typed_value`.
+pub(super) fn finish_node(
+    columns: &mut [NodeColumns],
+    children: &[Vec<u32>],
+    node: u32,
+    group_type: &DataType,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef> {
+    let DataType::Struct(group_fields) = group_type else {
+        return Err(invalid_schema("a node is not a struct"));
+    };
+    if group_fields.len() != 2 {
+        return Err(invalid_schema("a node must have value and typed_value"));
+    }
+    let typed_field = &group_fields[1];
+    let value = columns[node as usize].value.finish_binary()?;
+    // The buffers of this node are taken first, so that its children can be
+    // finished with `columns`.
+    let typed = match &mut columns[node as usize].typed {
+        TypedColumns::Scalar(column) => Typed::Done(column.finish(typed_field.data_type())?),
+        TypedColumns::Object { validity } => Typed::Object(finish_nulls(validity)),
+        TypedColumns::List { validity, offsets } => Typed::List(
+            finish_nulls(validity),
+            OffsetBuffer::new(ScalarBuffer::from(std::mem::replace(offsets, vec![0]))),
+        ),
+    };
+    let typed = match (typed, typed_field.data_type()) {
+        (Typed::Done(array), _) => array,
+        (Typed::Object(typed_nulls), DataType::Struct(fields)) => {
+            finish_object(columns, children, node, fields, typed_nulls)?
+        }
+        (Typed::List(typed_nulls, offsets), DataType::List(element_field)) => {
+            finish_list(columns, children, node, element_field, offsets, typed_nulls)?
+        }
+        _ => return Err(invalid_schema("a typed value differs from the layout")),
+    };
+    Ok(Arc::new(StructArray::try_new(
+        group_fields.clone(),
+        vec![value, typed],
+        nulls,
+    )?))
+}
+
+/// The typed array of a node, or the buffers of a container whose children
+/// are still to be finished.
+enum Typed {
+    Done(ArrayRef),
+    Object(Option<NullBuffer>),
+    List(Option<NullBuffer>, OffsetBuffer<i32>),
+}
+
+fn finish_object(
+    columns: &mut [NodeColumns],
+    children: &[Vec<u32>],
+    node: u32,
+    fields: &Fields,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef> {
+    if fields.len() != children[node as usize].len() {
+        return Err(invalid_schema("object fields differ from the layout"));
+    }
+    let arrays = children[node as usize]
+        .iter()
+        .zip(fields.iter())
+        .map(|(child, field)| finish_node(columns, children, *child, field.data_type(), None))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(StructArray::try_new(fields.clone(), arrays, nulls)?))
+}
+
+fn finish_list(
+    columns: &mut [NodeColumns],
+    children: &[Vec<u32>],
+    node: u32,
+    element_field: &FieldRef,
+    offsets: OffsetBuffer<i32>,
+    nulls: Option<NullBuffer>,
+) -> Result<ArrayRef> {
+    let &[element] = children[node as usize].as_slice() else {
+        return Err(invalid_schema("a list must have one element node"));
+    };
+    let values = finish_node(columns, children, element, element_field.data_type(), None)?;
+    Ok(Arc::new(ListArray::try_new(
+        element_field.clone(),
+        offsets,
+        values,
+        nulls,
+    )?))
+}
+
+/// `None` if every slot is valid.
+pub(super) fn finish_nulls(validity: &mut BooleanBufferBuilder) -> Option<NullBuffer> {
+    let nulls = NullBuffer::new(validity.finish());
+    (nulls.null_count() > 0).then_some(nulls)
+}
+
+fn invalid_schema(message: &str) -> ErrorCode {
+    ErrorCode::Internal(format!("Virtual column sidecar schema: {message}"))
+}

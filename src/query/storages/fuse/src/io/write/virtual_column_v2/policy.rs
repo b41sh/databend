@@ -47,8 +47,8 @@ impl VirtualColumnFormat {
 /// floating point rounding.
 #[derive(Clone, Copy, Debug)]
 pub struct VirtualLayoutPolicyV2 {
-    /// Parquet leaves of one sidecar, including the metadata and residual
-    /// leaves. Every block of a segment records an entry per leaf.
+    /// Parquet leaves of one sidecar, including the residual `value` leaves.
+    /// Every block of a segment records an entry per leaf.
     pub max_leaves: usize,
     /// Distinct paths tracked per source column while collecting statistics.
     pub max_path_statistics: usize,

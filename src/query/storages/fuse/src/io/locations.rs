@@ -49,6 +49,7 @@ use crate::constants::FUSE_TBL_SNAPSHOT_PREFIX;
 use crate::constants::FUSE_TBL_SNAPSHOT_STATISTICS_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX;
 use crate::constants::FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1;
+use crate::constants::FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX;
 use crate::index::filters::BlockFilter;
 
 static SNAPSHOT_V0: SnapshotVersion = SnapshotVersion::V0(PhantomData);
@@ -86,6 +87,7 @@ pub struct TableMetaLocationGenerator {
     vector_index_v2_location_prefix: String,
     spatial_index_location_prefix: String,
     virtual_block_location_prefix: String,
+    virtual_variant_block_location_prefix: String,
     segment_statistics_location_prefix: String,
     segment_zone_map_location_prefix: String,
 }
@@ -118,6 +120,11 @@ impl TableMetaLocationGenerator {
         } else {
             format!("{}/{}/", trimmed_prefix, FUSE_TBL_VIRTUAL_BLOCK_PREFIX)
         };
+        let virtual_variant_block_location_prefix = if trimmed_prefix.is_empty() {
+            format!("{}/", FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX)
+        } else {
+            format!("{}/{}/", trimmed_prefix, FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX)
+        };
         let segment_statistics_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_STATISTICS_PREFIX);
         let segment_zone_map_location_prefix =
@@ -138,6 +145,7 @@ impl TableMetaLocationGenerator {
             vector_index_v2_location_prefix,
             spatial_index_location_prefix,
             virtual_block_location_prefix,
+            virtual_variant_block_location_prefix,
             segment_statistics_location_prefix,
             segment_zone_map_location_prefix,
         }
@@ -174,6 +182,10 @@ impl TableMetaLocationGenerator {
 
     pub fn virtual_block_location_prefix(&self) -> &str {
         &self.virtual_block_location_prefix
+    }
+
+    pub fn virtual_variant_block_location_prefix(&self) -> &str {
+        &self.virtual_variant_block_location_prefix
     }
 
     pub fn segment_location_prefix(&self) -> &str {
@@ -395,6 +407,31 @@ impl TableMetaLocationGenerator {
                     generation.as_simple(),
                 )
             }
+        }
+    }
+
+    /// Generates an immutable shredded Variant sidecar location under this table's own
+    /// storage prefix, as [`Self::gen_table_virtual_block_location`] does for `_vb_v2`.
+    // TODO(virtual-column-v2): step 3, vacuum the `_vb_variant/` sidecars.
+    pub fn gen_table_virtual_variant_block_location(
+        &self,
+        table_meta_timestamps: Option<TableMetaTimestamps>,
+    ) -> String {
+        match table_meta_timestamps {
+            Some(timestamps) => {
+                let generation = uuid_from_date_time(timestamps.segment_block_timestamp);
+                format!(
+                    "{}{}{}.parquet",
+                    self.virtual_variant_block_location_prefix,
+                    VACUUM2_OBJECT_KEY_PREFIX,
+                    generation.as_simple(),
+                )
+            }
+            None => format!(
+                "{}{}.parquet",
+                self.virtual_variant_block_location_prefix,
+                Uuid::now_v7().as_simple(),
+            ),
         }
     }
 

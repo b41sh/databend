@@ -16,17 +16,28 @@
 //!
 //! Step 1 plans a segment-local [`VirtualLayoutV2`] from the observed shapes and
 //! scalar types of the source Variant values, including the fields inside arrays.
+//! Step 2 shreds the rows of a block into a sidecar of that layout and describes
+//! its leaves in a [`VirtualBlockMetaV2`]. Residual values are stored as Jsonb.
 //!
 //! [`VirtualLayoutV2`]: databend_storages_common_table_meta::meta::VirtualLayoutV2
+//! [`VirtualBlockMetaV2`]: databend_storages_common_table_meta::meta::VirtualBlockMetaV2
 
+mod builder;
+mod columns;
 mod layout;
+mod leaf_meta;
 mod planner;
 mod policy;
+mod schema;
+mod shredder;
 mod statistics;
 
+pub use builder::VirtualColumnBuilderV2;
+pub use builder::VirtualColumnStateV2;
 pub use planner::VirtualColumnLayoutPlannerV2;
 pub use policy::VirtualColumnFormat;
 pub use policy::VirtualLayoutPolicyV2;
 
-// TODO(virtual-column-v2): step 2, the shredder that writes a sidecar from a
-// layout, and the Arrow schema of a layout shared with the reader.
+// TODO(virtual-column-v2): step 3 wires the planner and the builder into
+// REFRESH and commits the layouts and block metas of a segment; step 4 reads
+// leaves of a sidecar with the schema of `schema::sidecar_schema`.

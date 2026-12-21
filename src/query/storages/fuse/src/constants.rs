@@ -82,6 +82,8 @@ pub const FUSE_TBL_LAST_SNAPSHOT_HINT: &str = "last_snapshot_location_hint";
 pub const FUSE_TBL_LAST_SNAPSHOT_HINT_V2: &str = "last_snapshot_location_hint_v2";
 pub const FUSE_TBL_VIRTUAL_BLOCK_PREFIX: &str = "_vb_v2";
 pub const FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1: &str = "_vb";
+/// Shredded Parquet Variant sidecars (`virtual_column_format = 'variant'`).
+pub const FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX: &str = "_vb_variant";
 pub const FUSE_TBL_AGG_INDEX_PREFIX: &str = "_i_a";
 /// Legacy inverted-index container prefix.
 pub const FUSE_TBL_INVERTED_INDEX_PREFIX: &str = "_i_i";
