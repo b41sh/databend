@@ -24,11 +24,12 @@ use parquet::file::metadata::ParquetMetaData;
 /// What the shredder counted for each leaf of a sidecar.
 pub(super) struct LeafCounts {
     /// Values that are not null, indexed by leaf ordinal. Parquet statistics
-    /// are not written, so null counts come from these.
+    /// are not written, so the counts come from the shredder.
     pub(super) non_null: Vec<u64>,
-    /// Min and max of the `typed_value` leaves whose `value` leaf is all
-    /// null, sorted by leaf.
-    pub(super) typed_stats: Vec<(u32, Scalar, Scalar)>,
+    /// Min and max of the `typed_value` leaves whose `value` leaf holds
+    /// nothing but JSON nulls, if anything, sorted by leaf, with whether it
+    /// holds JSON nulls.
+    pub(super) typed_stats: Vec<(u32, Scalar, Scalar, bool)>,
 }
 
 /// The leaf metadata of a sidecar of a single row group, whose columns are
@@ -51,22 +52,18 @@ pub(super) fn leaf_metas(file_meta: &ParquetMetaData, counts: LeafCounts) -> Res
 
     let mut starts = Vec::with_capacity(columns.len());
     let mut lens = Vec::with_capacity(columns.len());
-    let mut num_values = Vec::with_capacity(columns.len());
-    let mut null_counts = Vec::with_capacity(columns.len());
     for (column, non_null) in columns.iter().zip(&counts.non_null) {
         let (start, len) = column.byte_range();
-        let values = column.num_values() as u64;
         // A leaf below a list has a value for each empty or null list too,
         // which the shredder does not count.
-        let nulls = values.checked_sub(*non_null).ok_or_else(|| {
-            ErrorCode::ParquetFileInvalid(format!(
-                "A virtual column leaf has {values} values, fewer than the {non_null} written"
-            ))
-        })?;
+        if (column.num_values() as u64) < *non_null {
+            return Err(ErrorCode::ParquetFileInvalid(format!(
+                "A virtual column leaf has {} values, fewer than the {non_null} written",
+                column.num_values()
+            )));
+        }
         starts.push(start);
         lens.push(len);
-        num_values.push(values);
-        null_counts.push(nulls);
     }
 
     let contiguous = starts
@@ -78,12 +75,16 @@ pub(super) fn leaf_metas(file_meta: &ParquetMetaData, counts: LeafCounts) -> Res
         first_offset: starts.first().copied().unwrap_or(0),
         offsets: (!contiguous).then_some(starts),
         lens,
-        num_values,
-        null_counts,
+        non_null_counts: counts.non_null,
         typed_stats: counts
             .typed_stats
             .into_iter()
-            .map(|(leaf, min, max)| VirtualTypedLeafStatsV2 { leaf, min, max })
+            .map(|(leaf, min, max, residual_json_nulls)| VirtualTypedLeafStatsV2 {
+                leaf,
+                min,
+                max,
+                residual_json_nulls,
+            })
             .collect(),
     })
 }

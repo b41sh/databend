@@ -163,7 +163,14 @@ pub(super) fn plan_virtual_block_v2<'a>(
             VirtualPathStepV2::ListElement => VirtualReadStepV2::ListElement,
         };
         let read_typed = read_subtree[id] && matches!(node.shape, VirtualNodeShapeV2::Scalar(_));
-        let node_read_value = read_value[id] || read_subtree[id];
+        // A `value` leaf without a value in the block is not read, unless the
+        // node would then read no leaf.
+        let reads_below = read_typed
+            || children[id]
+                .iter()
+                .any(|child| included[*child as usize]);
+        let node_read_value = (read_value[id] || read_subtree[id])
+            && (meta.leaves.non_null_counts[node.value_leaf as usize] > 0 || !reads_below);
         if node_read_value {
             leaves.push(ranges.get(node.value_leaf as usize)?.clone());
         }
@@ -178,9 +185,8 @@ pub(super) fn plan_virtual_block_v2<'a>(
             let ordinal = leaf as usize;
             let range = &ranges[ordinal];
             let bytes = range.end - range.start;
-            let num_values = meta.leaves.num_values[ordinal];
-            let non_null = num_values - meta.leaves.null_counts[ordinal];
-            leaf_details.push((nodes.len(), parent, kind, leaf, range.start, bytes, num_values, non_null));
+            let non_null = meta.leaves.non_null_counts[ordinal];
+            leaf_details.push((nodes.len(), parent, kind, leaf, range.start, bytes, non_null));
             if kind == "value" {
                 value_bytes += bytes;
             } else {
@@ -208,7 +214,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
         .map(|node| (&node.step, &node.shape, node.read_value))
         .collect::<Vec<_>>();
     println!(
-        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_key_hashes={:?} any_key_nodes={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,num_values,non_null)={leaf_details:?}",
+        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_key_hashes={:?} any_key_nodes={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,non_null)={leaf_details:?}",
         block_meta.location.0,
         meta.location.0,
         meta.compression,
@@ -245,7 +251,7 @@ fn print_block_meta_v2(block_meta: &BlockMeta, meta: &VirtualBlockMetaV2) {
     });
     let leaves = &meta.leaves;
     println!(
-        "[VC_DIAG] v2_block_meta block={} rows={} encoded(block_meta={} v2={} leaves={} typed_stats={} residual_keys={}) residual_keys(recorded={} key_hashes={key_hashes} any_key_nodes={any_key_nodes:?} decoded_heap={residual_heap_bytes}) layout_index={} location={} file_size={} compression={:?} row_count={} unshredded_rows={:?} authoritative_sources={:?} leaves(count={} first_offset={} offsets={:?} lens={:?} num_values={:?} null_counts={:?}) typed_stats={:?}",
+        "[VC_DIAG] v2_block_meta block={} rows={} encoded(block_meta={} v2={} leaves={} typed_stats={} residual_keys={}) residual_keys(recorded={} key_hashes={key_hashes} any_key_nodes={any_key_nodes:?} decoded_heap={residual_heap_bytes}) layout_index={} location={} file_size={} compression={:?} row_count={} unshredded_rows={:?} authoritative_sources={:?} leaves(count={} first_offset={} offsets={:?} lens={:?} non_null_counts={:?}) typed_stats={:?}",
         block_meta.location.0,
         block_meta.row_count,
         vc_diag_encoded_len(block_meta),
@@ -265,8 +271,7 @@ fn print_block_meta_v2(block_meta: &BlockMeta, meta: &VirtualBlockMetaV2) {
         leaves.first_offset,
         leaves.offsets,
         leaves.lens,
-        leaves.num_values,
-        leaves.null_counts,
+        leaves.non_null_counts,
         leaves.typed_stats,
     );
 }
@@ -380,6 +385,10 @@ fn value_may_hold(
     to_field: bool,
 ) -> bool {
     let layout_node = &layout.nodes[node as usize];
+    // A `value` leaf without a value in the block holds nothing.
+    if meta.leaves.non_null_counts[layout_node.value_leaf as usize] == 0 {
+        return false;
+    }
     let OwnedKeyPath::Name(key) = step else {
         return true;
     };

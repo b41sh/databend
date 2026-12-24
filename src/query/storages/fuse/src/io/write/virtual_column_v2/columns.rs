@@ -351,6 +351,8 @@ pub(super) enum TypedColumns {
 pub(super) struct NodeColumns {
     pub(super) value: BytesColumn,
     pub(super) typed: TypedColumns,
+    /// Residual values that are not a JSON null.
+    pub(super) residual_non_json_null: u64,
 }
 
 impl NodeColumns {
@@ -368,6 +370,7 @@ impl NodeColumns {
         Self {
             value: BytesColumn::new(),
             typed,
+            residual_non_json_null: 0,
         }
     }
 

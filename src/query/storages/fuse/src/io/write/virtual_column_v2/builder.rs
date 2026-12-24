@@ -281,7 +281,8 @@ impl SourceRows<'_> {
 }
 
 /// The non-null values of each leaf, and the min and max of the typed leaves
-/// whose `value` leaf is all null, which are then exact for the path.
+/// whose `value` leaf holds nothing but JSON nulls, which are then exact for
+/// the values of the path that are not null.
 fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts {
     let mut non_null = vec![0; layout.leaf_count as usize];
     let mut typed_stats = Vec::new();
@@ -290,14 +291,14 @@ fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts 
         non_null[node.value_leaf as usize] = residual;
         if let Some(leaf) = node.typed_value_leaf {
             non_null[leaf as usize] = columns.typed_non_null().unwrap_or(0);
-            if residual == 0
+            if columns.residual_non_json_null == 0
                 && let Some((min, max)) = columns.typed_min_max()
             {
-                typed_stats.push((leaf, min, max));
+                typed_stats.push((leaf, min, max, residual > 0));
             }
         }
     }
-    typed_stats.sort_by_key(|(leaf, _, _)| *leaf);
+    typed_stats.sort_by_key(|(leaf, ..)| *leaf);
     LeafCounts {
         non_null,
         typed_stats,
@@ -375,14 +376,14 @@ fn print_sidecar_schema(
         }
         let _ = writeln!(
             lines,
-            "  leaf={ordinal} path={} node={node:?} kind={kind} shape={shape:?} physical={:?} logical={:?} max_def={} max_rep={} num_values={} nulls={} compressed={compressed} uncompressed={uncompressed} encodings={:?}",
+            "  leaf={ordinal} path={} node={node:?} kind={kind} shape={shape:?} physical={:?} logical={:?} max_def={} max_rep={} num_values={} non_null={} compressed={compressed} uncompressed={uncompressed} encodings={:?}",
             column.column_path().string(),
             column.column_type(),
             descr.logical_type_ref(),
             descr.max_def_level(),
             descr.max_rep_level(),
             column.num_values(),
-            leaves.null_counts.get(ordinal).copied().unwrap_or_default(),
+            leaves.non_null_counts.get(ordinal).copied().unwrap_or_default(),
             column.encodings().collect::<Vec<_>>(),
         );
     }

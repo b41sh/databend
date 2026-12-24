@@ -101,8 +101,7 @@ fn virtual_block_meta_v2(v: &VirtualBlockMetaV2) -> usize {
     location(&v.location)
         + option(&leaves.offsets, |offsets| vec(offsets, none))
         + vec(&leaves.lens, none)
-        + vec(&leaves.num_values, none)
-        + vec(&leaves.null_counts, none)
+        + vec(&leaves.non_null_counts, none)
         + vec(&leaves.typed_stats, |s| scalar(&s.min) + scalar(&s.max))
         + vec(&v.authoritative_sources, none)
         + option(&v.residual_key_hashes, |keys| {

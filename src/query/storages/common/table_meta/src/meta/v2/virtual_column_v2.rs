@@ -286,12 +286,14 @@ pub struct VirtualLeafMetasV2 {
     /// Explicit start of every leaf, for sidecars whose chunks are not contiguous.
     pub offsets: Option<Vec<u64>>,
     pub lens: Vec<u64>,
-    /// Parquet values of each leaf. A leaf below a list counts list levels, so
-    /// it can differ from the block row count.
-    pub num_values: Vec<u64>,
-    pub null_counts: Vec<u64>,
-    /// Sorted by `leaf`. Only for `typed_value` leaves whose paired `value` leaf
-    /// is entirely NULL; otherwise residual values could match any predicate.
+    /// Values that are not null in each leaf. A leaf below a list counts
+    /// list elements. Empty in metadata written before it was recorded, which
+    /// then fails validation, so that the sidecar is not used.
+    #[serde(default)]
+    pub non_null_counts: Vec<u64>,
+    /// Sorted by `leaf`. Only for `typed_value` leaves whose paired `value`
+    /// leaf holds nothing but JSON nulls, if anything: other residual values
+    /// could match any predicate.
     pub typed_stats: Vec<VirtualTypedLeafStatsV2>,
 }
 
@@ -309,6 +311,13 @@ pub struct VirtualTypedLeafStatsV2 {
         deserialize_with = "deserialize_index_scalar"
     )]
     pub max: Scalar,
+    /// Whether some values of the path are JSON null, kept in the paired
+    /// `value` leaf and not covered by `min` and `max`. A JSON null cast to
+    /// a SQL type is NULL, so the stats still bound typed comparisons; a
+    /// predicate on the Variant value itself, or one true for NULL, cannot
+    /// use them.
+    #[serde(default)]
+    pub residual_json_nulls: bool,
 }
 
 impl VirtualSegmentLayoutsV2 {
@@ -451,19 +460,10 @@ impl VirtualBlockMetaV2 {
         let leaves = &self.leaves;
         let leaf_count = layout.leaf_count as usize;
         if leaves.lens.len() != leaf_count
-            || leaves.num_values.len() != leaf_count
-            || leaves.null_counts.len() != leaf_count
+            || leaves.non_null_counts.len() != leaf_count
             || leaves.offsets.as_ref().is_some_and(|offsets| offsets.len() != leaf_count)
         {
             return Err(invalid_block_meta("leaf count differs from the layout"));
-        }
-        if leaves
-            .null_counts
-            .iter()
-            .zip(&leaves.num_values)
-            .any(|(nulls, values)| nulls > values)
-        {
-            return Err(invalid_block_meta("null count exceeds value count"));
         }
         if leaves.ranges()?.iter().any(|range| range.end > self.file_size) {
             return Err(invalid_block_meta("leaf range exceeds the file size"));
@@ -478,9 +478,11 @@ impl VirtualBlockMetaV2 {
                 .iter()
                 .find(|node| node.typed_value_leaf == Some(stats.leaf))
                 .ok_or_else(|| invalid_block_meta("stats of a leaf that is not typed"))?;
-            let value = node.value_leaf as usize;
-            if leaves.null_counts[value] != leaves.num_values[value] {
-                return Err(invalid_block_meta("typed stats with residual values"));
+            let residual = leaves.non_null_counts[node.value_leaf as usize];
+            if (residual > 0) != stats.residual_json_nulls {
+                return Err(invalid_block_meta(
+                    "typed stats disagree with their residual values",
+                ));
             }
         }
 

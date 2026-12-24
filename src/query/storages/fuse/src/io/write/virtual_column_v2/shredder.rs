@@ -198,10 +198,18 @@ impl WalkState {
                     append_typed_missing(plan, columns, *node);
                 }
                 Op::Value(node, source) => {
-                    let value = &mut columns[*node as usize].value;
+                    let columns_of_node = &mut columns[*node as usize];
                     match source {
-                        ValueSource::Leaf(pos) => value.push_jsonb(pos, doc)?,
-                        ValueSource::Row => value.push(doc),
+                        ValueSource::Leaf(pos) => {
+                            if pos.kind() != LeafKind::Null {
+                                columns_of_node.residual_non_json_null += 1;
+                            }
+                            columns_of_node.value.push_jsonb(pos, doc)?
+                        }
+                        ValueSource::Row => {
+                            columns_of_node.residual_non_json_null += 1;
+                            columns_of_node.value.push(doc)
+                        }
                     }
                     append_typed_missing(plan, columns, *node);
                 }
