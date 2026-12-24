@@ -484,15 +484,21 @@ impl VirtualColumnReader {
             if let Some((decoded, fields)) = &decoded_v2
                 && let Some(root) = fields.get(&field.query_column_id)
             {
-                let column = decoded.eval_path(*root, &field.key_paths)?;
-                let (value, data_type) = cast_to_target_type(
-                    Value::Column(column),
-                    DataType::Variant.wrap_nullable(),
-                    &target_type,
-                    field.is_try,
-                    &func_ctx,
-                    num_rows,
-                )?;
+                let (value, data_type) = match root {
+                    Some(root) => {
+                        let column = decoded.eval_path(*root, &field.key_paths)?;
+                        cast_to_target_type(
+                            Value::Column(column),
+                            DataType::Variant.wrap_nullable(),
+                            &target_type,
+                            field.is_try,
+                            &func_ctx,
+                            num_rows,
+                        )?
+                    }
+                    // No leaf of the sidecar can hold the path.
+                    None => (Value::Scalar(Scalar::Null), target_type.wrap_nullable()),
+                };
                 data_block.add_value(value, data_type);
                 continue;
             }

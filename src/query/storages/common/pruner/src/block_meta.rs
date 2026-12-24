@@ -139,22 +139,26 @@ pub struct VirtualBlockReadPlanV2 {
     /// Nodes read, parents before children, in the order of the layout.
     pub nodes: Vec<VirtualReadNodeV2>,
     /// Byte ranges of the leaves read, in the depth-first order of `nodes`:
-    /// the `value` leaf of each node, then its `typed_value` leaf if it is a
-    /// scalar whose typed value is read, then the leaves of its children.
+    /// the `value` leaf of each node if it is read, then its `typed_value`
+    /// leaf if it is a scalar whose typed value is read, then the leaves of
+    /// its children.
     pub leaves: Vec<Range<u64>>,
     /// Query column IDs answered by the sidecar, with the node of their
-    /// source root in `nodes`.
-    pub fields: BTreeMap<ColumnId, u32>,
+    /// source root in `nodes`, or `None` if their path has no value in the
+    /// block: no leaf of the sidecar can hold it.
+    pub fields: BTreeMap<ColumnId, Option<u32>>,
 }
 
-/// A node of a shredded layout that a query reads. Its `value` leaf is
-/// always read.
+/// A node of a shredded layout that a query reads.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VirtualReadNodeV2 {
     /// Index of the parent in `VirtualBlockReadPlanV2::nodes`.
     pub parent: Option<u32>,
     pub step: VirtualReadStepV2,
     pub shape: VirtualNodeShapeV2,
+    /// Whether the `value` leaf is read. It is not when no row can hold a
+    /// queried path in it, as when the paths lead into a field of an object.
+    pub read_value: bool,
     /// Whether the `typed_value` leaf of a scalar node is read.
     pub read_typed: bool,
 }

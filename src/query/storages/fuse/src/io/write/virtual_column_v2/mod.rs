@@ -28,6 +28,7 @@ mod layout;
 mod leaf_meta;
 mod planner;
 mod policy;
+mod residual_keys;
 mod schema;
 mod shredder;
 mod statistics;

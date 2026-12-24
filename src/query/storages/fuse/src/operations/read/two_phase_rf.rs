@@ -297,9 +297,19 @@ impl TwoPhaseRfPlan {
             .map(|m| m.offset_length().1)
             .sum();
         let virt_bytes: u64 = if self.has_virtual_reader {
-            vmeta
-                .filter(|vm| !vm.fields.is_empty())
-                .map_or(0, |vm| vm.read_slots.iter().map(|s| s.len).sum())
+            vmeta.map_or(0, |vm| {
+                let v1: u64 = match vm.fields.is_empty() {
+                    true => 0,
+                    false => vm.read_slots.iter().map(|s| s.len).sum(),
+                };
+                let v2: u64 = vm
+                    .v2
+                    .iter()
+                    .flat_map(|plan| &plan.leaves)
+                    .map(|leaf| leaf.end - leaf.start)
+                    .sum();
+                v1 + v2
+            })
         } else {
             0
         };
@@ -326,7 +336,8 @@ impl TwoPhaseRfPlan {
                 .iter()
                 .all(|id| !vm.ignored_source_column_ids.contains(id))
         });
-        let has_virt = self.has_virtual_reader && vmeta.is_some_and(|vm| !vm.fields.is_empty());
+        let has_virt = self.has_virtual_reader
+            && vmeta.is_some_and(|vm| !vm.fields.is_empty() || vm.v2.is_some());
         let rf_bytes: u64 = self
             .rf_col_ids
             .iter()

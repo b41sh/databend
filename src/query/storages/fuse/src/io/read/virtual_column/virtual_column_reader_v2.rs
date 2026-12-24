@@ -23,7 +23,8 @@
 //!   first;
 //! - if the child has no value, the rest of the path is looked up in the Jsonb
 //!   `value` of the node, which holds a value that does not match the node
-//!   whole, or the fields of an object that are not shredded;
+//!   whole, or the fields of an object that are not shredded; a `value` leaf
+//!   the plan does not read cannot hold the path;
 //! - a node a path ends at is rebuilt from its typed value and its residual
 //!   fields, or is its `value`.
 //!
@@ -153,7 +154,8 @@ struct DecodedRoot {
 }
 
 struct DecodedNode {
-    value: LargeBinaryArray,
+    /// `None` if the `value` leaf was not read.
+    value: Option<LargeBinaryArray>,
     typed: DecodedTyped,
 }
 
@@ -179,6 +181,13 @@ pub(super) fn decode_sidecar_v2(
     num_rows: usize,
     selection: Option<RowSelection>,
 ) -> Result<DecodedSidecarV2> {
+    // No leaf is read when no queried path can have a value in the block.
+    if plan.nodes.is_empty() {
+        return Ok(DecodedSidecarV2 {
+            roots: HashMap::new(),
+            num_rows: selection.as_ref().map_or(num_rows, RowSelection::row_count),
+        });
+    }
     let children = plan_children(&plan.nodes);
     let roots = plan
         .nodes
@@ -264,7 +273,7 @@ fn plan_children(nodes: &[VirtualReadNodeV2]) -> Vec<Vec<u32>> {
     children
 }
 
-/// The struct of the `value` and the read `typed_value` of a node, as the
+/// The struct of the read `value` and `typed_value` of a node, as the
 /// sidecar schema has it: nullable leaves and typed values, required object
 /// fields and list elements.
 fn group_type(
@@ -273,7 +282,10 @@ fn group_type(
     index: u32,
 ) -> Result<ArrowDataType> {
     let node = &plan.nodes[index as usize];
-    let mut fields = vec![Field::new(VIRTUAL_V2_VALUE, ArrowDataType::LargeBinary, true)];
+    let mut fields = Vec::with_capacity(2);
+    if node.read_value {
+        fields.push(Field::new(VIRTUAL_V2_VALUE, ArrowDataType::LargeBinary, true));
+    }
     let node_children = &children[index as usize];
     let typed = match &node.shape {
         VirtualNodeShapeV2::Scalar(kind) if node.read_typed => Some(virtual_v2_typed_data_type(kind)),
@@ -301,6 +313,9 @@ fn group_type(
     if let Some(typed) = typed {
         fields.push(Field::new(VIRTUAL_V2_TYPED_VALUE, typed, true));
     }
+    if fields.is_empty() {
+        return Err(invalid_plan("a node reads no leaf"));
+    }
     Ok(ArrowDataType::Struct(Fields::from(fields)))
 }
 
@@ -310,11 +325,16 @@ fn decode_node(
     index: u32,
     group: &StructArray,
 ) -> Result<DecodedNode> {
-    let value = group
-        .column_by_name(VIRTUAL_V2_VALUE)
-        .and_then(|value| value.as_binary_opt::<i64>())
-        .ok_or_else(|| invalid_plan("a node has no value"))?
-        .clone();
+    let value = match plan.nodes[index as usize].read_value {
+        true => Some(
+            group
+                .column_by_name(VIRTUAL_V2_VALUE)
+                .and_then(|value| value.as_binary_opt::<i64>())
+                .ok_or_else(|| invalid_plan("a node has no value"))?
+                .clone(),
+        ),
+        false => None,
+    };
     let Some(typed) = group.column_by_name(VIRTUAL_V2_TYPED_VALUE) else {
         return Ok(DecodedNode {
             value,
@@ -410,6 +430,15 @@ fn get(node: &DecodedNode, row: usize, steps: &[KeyPath<'_>], out: &mut Vec<u8>)
                 return Ok(true);
             }
         }
+        // Jsonb looks an index up in an object as the name of its decimal string.
+        (DecodedTyped::Object { fields, .. }, KeyPath::Index(index)) => {
+            let key = index.to_string();
+            if let Some((_, child)) = fields.iter().find(|(name, _)| *name == key)
+                && get(child, row, rest, out)?
+            {
+                return Ok(true);
+            }
+        }
         (DecodedTyped::List { array, element }, KeyPath::Index(index)) => {
             if array.is_valid(row) {
                 let offsets = array.value_offsets();
@@ -424,10 +453,11 @@ fn get(node: &DecodedNode, row: usize, steps: &[KeyPath<'_>], out: &mut Vec<u8>)
         _ => {}
     }
     // The node holds the rest of the path in its residual value, if anywhere.
-    if !node.value.is_valid(row) {
+    // A value leaf that is not read cannot hold it.
+    let Some(value) = node.value.as_ref().filter(|value| value.is_valid(row)) else {
         return Ok(false);
-    }
-    RawJsonb::new(node.value.value(row))
+    };
+    RawJsonb::new(value.value(row))
         .get_by_keypath_to(steps.iter(), out)
         .map_err(jsonb_error)
 }
@@ -441,7 +471,11 @@ fn materialize(node: &DecodedNode, row: usize, out: &mut Vec<u8>) -> Result<bool
             return Ok(true);
         }
         DecodedTyped::Object { nulls, fields } if is_valid(nulls.as_ref(), row) => {
-            let residual = node.value.is_valid(row).then(|| node.value.value(row));
+            let residual = node
+                .value
+                .as_ref()
+                .filter(|value| value.is_valid(row))
+                .map(|value| value.value(row));
             write_object(fields, residual, row, out)?;
             return Ok(true);
         }
@@ -453,10 +487,10 @@ fn materialize(node: &DecodedNode, row: usize, out: &mut Vec<u8>) -> Result<bool
         }
         _ => {}
     }
-    if !node.value.is_valid(row) {
+    let Some(value) = node.value.as_ref().filter(|value| value.is_valid(row)) else {
         return Ok(false);
-    }
-    out.extend_from_slice(node.value.value(row));
+    };
+    out.extend_from_slice(value.value(row));
     Ok(true)
 }
 

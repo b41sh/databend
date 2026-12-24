@@ -175,8 +175,62 @@ pub struct VirtualBlockMetaV2 {
     /// also requires a segment format that older binaries reject.
     #[serde(default)]
     pub authoritative_sources: Vec<ColumnId>,
-    // TODO(virtual-column-v2): add per-block residual path summaries to skip
-    // blocks for sparse paths that are not shredded.
+    /// Values of the sources, one per row and source, kept whole in the
+    /// `value` of their root because they could not be shredded; `None` if
+    /// not recorded. Such a value can hold any path in its root `value`.
+    #[serde(default)]
+    pub unshredded_rows: Option<u64>,
+    /// The keys of the residual objects of the object nodes; `None` if not
+    /// recorded, in which case any key may be in any residual object.
+    #[serde(default)]
+    pub residual_keys: Option<VirtualResidualKeysV2>,
+}
+
+/// The keys that the residual `value` objects of the object nodes of a
+/// sidecar hold. A field of the layout is never in the residual of its
+/// object, so these are keys outside the layout.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualResidualKeysV2 {
+    /// The object nodes with residual keys, sorted by node. An object node
+    /// not here has no residual object in the block.
+    pub nodes: Vec<VirtualNodeResidualKeysV2>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
+pub struct VirtualNodeResidualKeysV2 {
+    pub node: u32,
+    /// The keys in byte order, or `None` if there were too many to record.
+    pub keys: Option<Vec<String>>,
+}
+
+impl VirtualResidualKeysV2 {
+    /// Whether the residual object of `node` may hold `key` in some row.
+    pub fn may_contain(&self, node: u32, key: &str) -> bool {
+        match self.nodes.binary_search_by_key(&node, |keys| keys.node) {
+            Ok(index) => self.nodes[index].keys.as_ref().is_none_or(|keys| {
+                keys.binary_search_by(|probe| probe.as_bytes().cmp(key.as_bytes()))
+                    .is_ok()
+            }),
+            Err(_) => false,
+        }
+    }
+
+    fn validate(&self, layout: &VirtualLayoutV2) -> Result<()> {
+        if !self.nodes.windows(2).all(|pair| pair[0].node < pair[1].node) {
+            return Err(invalid_block_meta("residual key nodes are not sorted and unique"));
+        }
+        for node in &self.nodes {
+            if layout.node(node.node).map(|n| &n.shape) != Some(&VirtualNodeShapeV2::Object) {
+                return Err(invalid_block_meta("residual keys of a node that is not an object"));
+            }
+            if let Some(keys) = &node.keys
+                && !keys.windows(2).all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
+            {
+                return Err(invalid_block_meta("residual keys are not sorted and unique"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Column chunk metadata of all leaves of a sidecar, indexed by leaf ordinal.
@@ -394,6 +448,9 @@ impl VirtualBlockMetaV2 {
             .all(|id| layout.source(*id).is_some())
         {
             return Err(invalid_block_meta("authoritative source is not in the layout"));
+        }
+        if let Some(residual_keys) = &self.residual_keys {
+            residual_keys.validate(layout)?;
         }
         Ok(())
     }

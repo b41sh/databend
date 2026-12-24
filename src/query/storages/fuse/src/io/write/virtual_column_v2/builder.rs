@@ -197,6 +197,7 @@ impl VirtualColumnBuilderV2 {
             plan,
             mut columns,
             sources,
+            walk,
             rows,
             fallback_rows,
             ..
@@ -241,6 +242,8 @@ impl VirtualColumnBuilderV2 {
                 row_count: rows,
                 leaves,
                 authoritative_sources: Vec::new(),
+                unshredded_rows: Some(fallback_rows),
+                residual_keys: Some(walk.seen_residual_keys.finish()),
             },
         })
     }

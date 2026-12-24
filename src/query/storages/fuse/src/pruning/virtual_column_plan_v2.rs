@@ -15,12 +15,14 @@
 //! Plans the leaves of a shredded Parquet Variant sidecar that a query reads.
 //!
 //! A query path is followed through the layout as far as it goes: object
-//! fields by name, array indexes into the list element. Every node on the way
-//! has its `value` leaf read, since a value that does not match the shape of
-//! a node is stored whole in it. The node the path ends at has its whole
-//! subtree read when the path ends there, so that its value can be rebuilt;
-//! otherwise the rest of the path is looked up in its `value`. A shredded
-//! sidecar is lossless, so every path of a shredded source is answered by it.
+//! fields by name, array indexes into the list element. A value that does not
+//! match the shape of a node is stored whole in its `value` leaf, and so are
+//! the fields of an object outside the layout; a `value` leaf on the way is
+//! read only if it may hold the rest of the path, see `value_may_hold`. The
+//! node the path ends at has its whole subtree read when the path ends
+//! there, so that its value can be rebuilt; otherwise the rest of the path is
+//! looked up in its `value`. A shredded sidecar is lossless, so every path of
+//! a shredded source is answered by it, and a path no leaf can hold is NULL.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -32,6 +34,7 @@ use databend_storages_common_pruner::VirtualBlockReadPlanV2;
 use databend_storages_common_pruner::VirtualReadNodeV2;
 use databend_storages_common_pruner::VirtualReadStepV2;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
 use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualPathStepV2;
@@ -60,9 +63,13 @@ pub(super) fn plan_virtual_block_v2<'a>(
     }
     let ranges = meta.leaves.ranges().ok()?;
     let children = node_children(layout);
+    // Values of a source that could not be shredded are stored whole at its root.
+    let unshredded = meta.unshredded_rows.is_none_or(|rows| rows > 0);
 
     let mut read_value = vec![false; layout.nodes.len()];
     let mut read_subtree = vec![false; layout.nodes.len()];
+    // The root node of the source of each field, or `None` if no leaf can
+    // hold its path, which is then NULL in every row.
     let mut answered = BTreeMap::new();
     let mut fallback_source_column_ids = HashSet::new();
     for field in fields {
@@ -74,29 +81,55 @@ pub(super) fn plan_virtual_block_v2<'a>(
             fallback_source_column_ids.insert(source_column_id);
             continue;
         };
+        let mut reads = false;
         let mut node = source.root_node;
-        read_value[node as usize] = true;
         let mut rest = field.key_paths.paths.as_slice();
         while let Some((step, tail)) = rest.split_first() {
             let Some(child) = child_at(layout, &children, node, step) else {
                 break;
             };
+            if value_may_hold(layout, meta, unshredded, node, step, true) {
+                read_value[node as usize] = true;
+                reads = true;
+            }
             node = child;
-            read_value[node as usize] = true;
             rest = tail;
         }
-        if rest.is_empty() {
-            read_subtree[node as usize] = true;
+        match rest.first() {
+            None => {
+                read_subtree[node as usize] = true;
+                reads = true;
+            }
+            Some(step) if value_may_hold(layout, meta, unshredded, node, step, false) => {
+                read_value[node as usize] = true;
+                reads = true;
+            }
+            Some(_) => {}
         }
-        answered.insert(field.query_column_id, source.root_node);
+        answered.insert(field.query_column_id, reads.then_some(source.root_node));
     }
     if answered.is_empty() {
         return None;
     }
 
-    // A node is read if a path leads through it or it is in a subtree that is
-    // read whole. Parents precede children, so the ancestors of a read node
-    // are read, and nodes keep the order of the layout.
+    // A node is read if its `value` leaf is, if it is in a subtree that is
+    // read whole, or if a node below it is read. Parents precede children,
+    // and nodes keep the order of the layout.
+    for (id, node) in layout.nodes.iter().enumerate() {
+        if let Some(parent) = node.parent {
+            read_subtree[id] |= read_subtree[parent as usize];
+        }
+    }
+    let mut included: Vec<bool> = (0..layout.nodes.len())
+        .map(|id| read_value[id] || read_subtree[id])
+        .collect();
+    for id in (0..layout.nodes.len()).rev() {
+        if included[id]
+            && let Some(parent) = layout.nodes[id].parent
+        {
+            included[parent as usize] = true;
+        }
+    }
     let mut plan_index = vec![None; layout.nodes.len()];
     let mut nodes = Vec::new();
     let mut leaves = Vec::new();
@@ -105,10 +138,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
     let mut value_bytes = 0;
     let mut typed_value_bytes = 0;
     for (id, node) in layout.nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            read_subtree[id] |= read_subtree[parent as usize];
-        }
-        if !read_subtree[id] && !read_value[id] {
+        if !included[id] {
             continue;
         }
         let parent = match node.parent {
@@ -129,12 +159,15 @@ pub(super) fn plan_virtual_block_v2<'a>(
             VirtualPathStepV2::ListElement => VirtualReadStepV2::ListElement,
         };
         let read_typed = read_subtree[id] && matches!(node.shape, VirtualNodeShapeV2::Scalar(_));
-        leaves.push(ranges.get(node.value_leaf as usize)?.clone());
+        let node_read_value = read_value[id] || read_subtree[id];
+        if node_read_value {
+            leaves.push(ranges.get(node.value_leaf as usize)?.clone());
+        }
         if read_typed {
             leaves.push(ranges.get(node.typed_value_leaf? as usize)?.clone());
         }
         for (kind, leaf) in [
-            ("value", Some(node.value_leaf)),
+            ("value", Some(node.value_leaf).filter(|_| node_read_value)),
             ("typed_value", node.typed_value_leaf.filter(|_| read_typed)),
         ] {
             let Some(leaf) = leaf else { continue };
@@ -155,22 +188,28 @@ pub(super) fn plan_virtual_block_v2<'a>(
             parent,
             step,
             shape: node.shape.clone(),
+            read_value: node_read_value,
             read_typed,
         });
     }
     let fields = answered
         .into_iter()
-        .map(|(query_column_id, root)| Some((query_column_id, plan_index[root as usize]?)))
+        .map(|(query_column_id, root)| match root {
+            Some(root) => Some((query_column_id, Some(plan_index[root as usize]?))),
+            None => Some((query_column_id, None)),
+        })
         .collect::<Option<BTreeMap<_, _>>>()?;
     let node_steps = nodes
         .iter()
-        .map(|node| (&node.step, &node.shape))
+        .map(|node| (&node.step, &node.shape, node.read_value))
         .collect::<Vec<_>>();
     println!(
-        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,num_values,non_null)={leaf_details:?}",
+        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_keys={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,num_values,non_null)={leaf_details:?}",
         block_meta.location.0,
         meta.location.0,
         meta.compression,
+        meta.unshredded_rows,
+        meta.residual_keys,
     );
 
     Some(VirtualBlockMetaIndex {
@@ -200,7 +239,8 @@ fn node_children(layout: &VirtualLayoutV2) -> Vec<Vec<u32>> {
 }
 
 /// The child of `node` that `step` leads to: the field of an object by name,
-/// or the element of a list for any index.
+/// an index looking up its decimal string as a name as Jsonb does, or the
+/// element of a list for any index.
 fn child_at(
     layout: &VirtualLayoutV2,
     children: &[Vec<u32>],
@@ -208,11 +248,48 @@ fn child_at(
     step: &OwnedKeyPath,
 ) -> Option<u32> {
     let children = &children[node as usize];
+    let field = |key: &str| {
+        children
+            .iter()
+            .copied()
+            .find(|child| layout.field_name(&layout.nodes[*child as usize].step) == Some(key))
+    };
     match (&layout.nodes[node as usize].shape, step) {
-        (VirtualNodeShapeV2::Object, OwnedKeyPath::Name(key)) => children.iter().copied().find(|child| {
-            layout.field_name(&layout.nodes[*child as usize].step) == Some(key.as_str())
-        }),
+        (VirtualNodeShapeV2::Object, OwnedKeyPath::Name(key)) => field(key),
+        (VirtualNodeShapeV2::Object, OwnedKeyPath::Index(index)) => field(&index.to_string()),
         (VirtualNodeShapeV2::List, OwnedKeyPath::Index(_)) => children.first().copied(),
         _ => None,
     }
+}
+
+/// Whether the `value` leaf of `node` may hold the value at `step` from the
+/// node in some row; `step` leads to a field of the layout if `to_field`.
+///
+/// Only a name step at an object node can rule the leaf out. A field of the
+/// layout is never in the residual object of its object, and the keys outside
+/// the layout are in `residual_keys`. A value that does not match an object
+/// node is stored whole and is not an object, so no name selects in it,
+/// except the whole value of a source that could not be shredded, at its root.
+fn value_may_hold(
+    layout: &VirtualLayoutV2,
+    meta: &VirtualBlockMetaV2,
+    unshredded: bool,
+    node: u32,
+    step: &OwnedKeyPath,
+    to_field: bool,
+) -> bool {
+    let layout_node = &layout.nodes[node as usize];
+    let OwnedKeyPath::Name(key) = step else {
+        return true;
+    };
+    if layout_node.shape != VirtualNodeShapeV2::Object
+        || (layout_node.parent.is_none() && unshredded)
+    {
+        return true;
+    }
+    !to_field
+        && meta
+            .residual_keys
+            .as_ref()
+            .is_none_or(|keys| keys.may_contain(node, key))
 }

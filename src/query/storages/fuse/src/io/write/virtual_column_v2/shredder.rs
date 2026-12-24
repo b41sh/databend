@@ -56,6 +56,7 @@ use jsonb::RawJsonb;
 use super::columns::NodeColumns;
 use super::columns::TypedColumns;
 use super::columns::TypedValue;
+use super::residual_keys::ResidualKeysCollector;
 
 /// The shapes and children of the nodes of a layout, for the walk.
 pub(super) struct ShredPlan {
@@ -153,6 +154,8 @@ pub(super) struct WalkState {
     scratch: Vec<u8>,
     member: Vec<u8>,
     error: Option<ErrorCode>,
+    /// The residual keys of every walked row, kept across rows.
+    pub(super) seen_residual_keys: ResidualKeysCollector,
 }
 
 impl WalkState {
@@ -324,6 +327,7 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
             key: start..state.residual_keys.len(),
             pos: None,
         });
+        state.seen_residual_keys.add(frame.node, key);
         Slot::Residual
     }
 
