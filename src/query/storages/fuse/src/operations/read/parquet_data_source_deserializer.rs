@@ -196,6 +196,22 @@ impl DeserializeDataTransform {
         let mut columns_chunks = read_res.data.columns_chunks()?;
         let part = FuseBlockPartInfo::from_part(&part_info)?;
 
+        // Temporary VC_DIAG: identify base Variant chunks that actually reach this scan.
+        let source_chunks = self.virtual_reader.as_ref().as_ref().map(|reader| {
+            let mut chunks = reader
+                .virtual_column_info
+                .source_column_ids
+                .iter()
+                .filter_map(|id| {
+                    let chunk = columns_chunks.get(id)?;
+                    let (_, len) = part.columns_meta.get(id)?.offset_length();
+                    Some((*id, len, chunk.as_column_array().is_some()))
+                })
+                .collect::<Vec<_>>();
+            chunks.sort_unstable();
+            chunks
+        });
+
         let all_true = self.all_true_reader.is_some() && part.prewhere_all_true();
         self.init_read_state(all_true)?;
 
@@ -241,10 +257,27 @@ impl DeserializeDataTransform {
         // accounted for, so add them to the scan statistics.
         if let Some(virtual_reader) = self.virtual_reader.as_ref() {
             let bytes_before = data_block.memory_size();
-            let virtual_block_location = read_res
-                .virtual_data
-                .as_ref()
-                .map(|data| data.virtual_block_location.clone());
+            let base_scan_bytes = scan_stats.bytes;
+            let (format, virtual_block_location) = match &read_res.virtual_data {
+                Some(data) if data.v2.is_some() => ("v2", Some(data.virtual_block_location.clone())),
+                Some(data) => ("v1", Some(data.virtual_block_location.clone())),
+                None => ("source", None),
+            };
+            let requested = virtual_reader
+                .virtual_column_info
+                .virtual_column_fields
+                .iter()
+                .map(|field| {
+                    let id = field.query_column_id;
+                    let served_by_sidecar = read_res.virtual_data.as_ref().is_some_and(|data| {
+                        data.v2.as_ref().map_or_else(
+                            || data.fields.contains_key(&id),
+                            |plan| plan.fields.contains_key(&id),
+                        )
+                    });
+                    (id, field.source_column_id, &field.name, &field.data_type, field.null_only, served_by_sidecar)
+                })
+                .collect::<Vec<_>>();
             // `src_schema` describes the block `ReadState` returned, which leaves out the
             // columns only its early stage reads, followed by the virtual columns.
             data_block = virtual_reader
@@ -265,9 +298,15 @@ impl DeserializeDataTransform {
                         error
                     );
                 })?;
-            scan_stats.add_decoded_bytes(
-                data_block.memory_size().saturating_sub(bytes_before),
+            let decoded_delta_bytes = data_block.memory_size().saturating_sub(bytes_before);
+            scan_stats.add_decoded_bytes(decoded_delta_bytes, data_block.num_rows());
+            println!(
+                "[VC_DIAG] scan query_id={} format={format} block={} sidecar={virtual_block_location:?} requested(id,source_id,name,type,null_only,sidecar_plan)={requested:?} base_variant_chunks(id,bytes,memory_cached)={source_chunks:?} rows={} decoded_rows={} base_scan_bytes={base_scan_bytes} decoded_delta_bytes={decoded_delta_bytes} scan_bytes={}",
+                self.ctx.get_id(),
+                part.location,
+                scan_stats.rows,
                 data_block.num_rows(),
+                scan_stats.bytes,
             );
         }
 

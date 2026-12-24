@@ -26,6 +26,7 @@ use databend_common_expression::TableSchemaRef;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
 use databend_storages_common_table_meta::meta::VirtualLayoutV2;
+use databend_storages_common_table_meta::meta::VirtualLeafMetasV2;
 use log::info;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
@@ -225,6 +226,7 @@ impl VirtualColumnBuilderV2 {
         let leaves = leaf_metas(&file_meta, counts)?;
         let location = location_generator.gen_table_virtual_variant_block_location(table_meta_timestamps);
         let file_size = payload.len() as u64;
+        print_sidecar_schema(&location, rows, fallback_rows, file_size, &layout, &file_meta, &leaves);
         info!(
             "Generated shredded virtual column sidecar {}: rows={}, unshredded_rows={}, leaves={}, bytes={}",
             location, rows, fallback_rows, layout.leaf_count, file_size
@@ -326,6 +328,68 @@ fn write_parquet(
     writer.write(batch)?;
     let file_meta = writer.close()?;
     Ok((payload, file_meta))
+}
+
+// Temporary VC_DIAG: prints the physical Parquet schema of a sidecar and the
+// type and size of every leaf column chunk.
+fn print_sidecar_schema(
+    location: &str,
+    rows: u64,
+    fallback_rows: u64,
+    file_size: u64,
+    layout: &VirtualLayoutV2,
+    file_meta: &ParquetMetaData,
+    leaves: &VirtualLeafMetasV2,
+) {
+    use std::fmt::Write as _;
+
+    let mut schema = Vec::new();
+    parquet::schema::printer::print_schema(&mut schema, file_meta.file_metadata().schema());
+    // The layout node, leaf kind and node shape of every leaf ordinal.
+    let mut owners = vec![None; layout.leaf_count as usize];
+    for (id, node) in layout.nodes.iter().enumerate() {
+        owners[node.value_leaf as usize] = Some((id, "value", &node.shape));
+        if let Some(leaf) = node.typed_value_leaf {
+            owners[leaf as usize] = Some((id, "typed_value", &node.shape));
+        }
+    }
+    let mut lines = String::new();
+    let (mut value_bytes, mut typed_value_bytes) = (0, 0);
+    let (mut compressed_total, mut uncompressed_total) = (0, 0);
+    for (ordinal, column) in file_meta.row_group(0).columns().iter().enumerate() {
+        let descr = column.column_descr();
+        let (node, kind, shape) = match owners.get(ordinal).copied().flatten() {
+            Some((node, kind, shape)) => (Some(node), kind, Some(shape)),
+            None => (None, "unknown", None),
+        };
+        let compressed = column.compressed_size();
+        let uncompressed = column.uncompressed_size();
+        compressed_total += compressed;
+        uncompressed_total += uncompressed;
+        match kind {
+            "value" => value_bytes += compressed,
+            _ => typed_value_bytes += compressed,
+        }
+        let _ = writeln!(
+            lines,
+            "  leaf={ordinal} path={} node={node:?} kind={kind} shape={shape:?} physical={:?} logical={:?} max_def={} max_rep={} num_values={} nulls={} compressed={compressed} uncompressed={uncompressed} encodings={:?}",
+            column.column_path().string(),
+            column.column_type(),
+            descr.logical_type_ref(),
+            descr.max_def_level(),
+            descr.max_rep_level(),
+            column.num_values(),
+            leaves.null_counts.get(ordinal).copied().unwrap_or_default(),
+            column.encodings().collect::<Vec<_>>(),
+        );
+    }
+    println!(
+        "[VC_DIAG] v2_sidecar_schema location={location} rows={rows} unshredded_rows={fallback_rows} nodes={} leaves={} file_size={file_size} compressed_total={compressed_total} uncompressed_total={uncompressed_total} value_compressed={value_bytes} typed_value_compressed={typed_value_bytes} footer_and_other={}\n{}{lines}",
+        layout.nodes.len(),
+        layout.leaf_count,
+        file_size as i64 - compressed_total,
+        String::from_utf8_lossy(&schema),
+    );
 }
 
 fn not_variant() -> ErrorCode {

@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalIORuntime;
@@ -40,6 +41,7 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_functions::local_fn;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
+use databend_storages_common_cache::UnitsRead;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
@@ -265,6 +267,19 @@ impl VirtualColumnReader {
             .await;
         let block_read_res = match units {
             Ok(units) => {
+                let slots = virtual_block_meta
+                    .read_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(id, slot)| (id, slot.offset, slot.len, &slot.data_type, slot.num_values))
+                    .collect::<Vec<_>>();
+                println!(
+                    "[VC_DIAG] v1_plan query_id={} sidecar={virtual_loc} compression={:?} fields={:?} slots(id,offset,bytes,type,num_values)={slots:?}",
+                    self.ctx.get_id(),
+                    self.compression,
+                    virtual_block_meta.fields,
+                );
+                self.print_sidecar_io("v1", virtual_loc, &ranges, &units);
                 for (id, range) in &ranges {
                     if !units.cached.contains_key(id) {
                         Profile::record_usize_profile(
@@ -298,6 +313,40 @@ impl VirtualColumnReader {
             virtual_block_meta.read_slots.clone(),
             ignore_column_ids,
         ))
+    }
+
+    // Temporary VC_DIAG: sum the same selected ranges as the profile, and
+    // separately count the fetched buffers including any bytes between ranges.
+    pub(super) fn print_sidecar_io(
+        &self,
+        format: &str,
+        location: &str,
+        ranges: &[(ColumnId, Range<u64>)],
+        units: &UnitsRead,
+    ) {
+        let mut cache_hit_bytes = 0;
+        let mut cache_miss_bytes = 0;
+        for (id, range) in ranges {
+            let len = range.end - range.start;
+            if units.cached.contains_key(id) {
+                cache_hit_bytes += len;
+            } else {
+                cache_miss_bytes += len;
+            }
+        }
+        let merged_buffer_bytes: usize = units
+            .fetched
+            .owner_memory
+            .chunks
+            .values()
+            .map(|chunk| chunk.len())
+            .sum();
+        println!(
+            "[VC_DIAG] sidecar_io query_id={} format={format} sidecar={location} ranges={} selected_bytes={} cache_hit_bytes={cache_hit_bytes} cache_miss_bytes={cache_miss_bytes} merged_buffer_bytes={merged_buffer_bytes}",
+            self.ctx.get_id(),
+            ranges.len(),
+            cache_hit_bytes + cache_miss_bytes,
+        );
     }
 
     pub fn deserialize_virtual_columns(

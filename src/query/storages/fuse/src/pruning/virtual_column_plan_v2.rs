@@ -100,6 +100,10 @@ pub(super) fn plan_virtual_block_v2<'a>(
     let mut plan_index = vec![None; layout.nodes.len()];
     let mut nodes = Vec::new();
     let mut leaves = Vec::new();
+    // Temporary VC_DIAG: map the projected ranges back to physical Parquet leaves.
+    let mut leaf_details = Vec::new();
+    let mut value_bytes = 0;
+    let mut typed_value_bytes = 0;
     for (id, node) in layout.nodes.iter().enumerate() {
         if let Some(parent) = node.parent {
             read_subtree[id] |= read_subtree[parent as usize];
@@ -129,6 +133,23 @@ pub(super) fn plan_virtual_block_v2<'a>(
         if read_typed {
             leaves.push(ranges.get(node.typed_value_leaf? as usize)?.clone());
         }
+        for (kind, leaf) in [
+            ("value", Some(node.value_leaf)),
+            ("typed_value", node.typed_value_leaf.filter(|_| read_typed)),
+        ] {
+            let Some(leaf) = leaf else { continue };
+            let ordinal = leaf as usize;
+            let range = &ranges[ordinal];
+            let bytes = range.end - range.start;
+            let num_values = meta.leaves.num_values[ordinal];
+            let non_null = num_values - meta.leaves.null_counts[ordinal];
+            leaf_details.push((nodes.len(), parent, kind, leaf, range.start, bytes, num_values, non_null));
+            if kind == "value" {
+                value_bytes += bytes;
+            } else {
+                typed_value_bytes += bytes;
+            }
+        }
         plan_index[id] = Some(nodes.len() as u32);
         nodes.push(VirtualReadNodeV2 {
             parent,
@@ -141,6 +162,16 @@ pub(super) fn plan_virtual_block_v2<'a>(
         .into_iter()
         .map(|(query_column_id, root)| Some((query_column_id, plan_index[root as usize]?)))
         .collect::<Option<BTreeMap<_, _>>>()?;
+    let node_steps = nodes
+        .iter()
+        .map(|node| (&node.step, &node.shape))
+        .collect::<Vec<_>>();
+    println!(
+        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,num_values,non_null)={leaf_details:?}",
+        block_meta.location.0,
+        meta.location.0,
+        meta.compression,
+    );
 
     Some(VirtualBlockMetaIndex {
         ignored_source_column_ids: ignorable_source_column_ids
