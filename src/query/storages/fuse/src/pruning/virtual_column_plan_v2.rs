@@ -34,11 +34,14 @@ use databend_storages_common_pruner::VirtualBlockReadPlanV2;
 use databend_storages_common_pruner::VirtualReadNodeV2;
 use databend_storages_common_pruner::VirtualReadStepV2;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::MetaEncoding;
+use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
 use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualPathStepV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
+use databend_storages_common_table_meta::meta::format::encode;
 use jsonb::keypath::OwnedKeyPath;
 use log::warn;
 
@@ -62,6 +65,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
         return None;
     }
     let ranges = meta.leaves.ranges().ok()?;
+    print_block_meta_v2(block_meta, meta);
     let children = node_children(layout);
     // Values of a source that could not be shredded are stored whole at its root.
     let unshredded = meta.unshredded_rows.is_none_or(|rows| rows > 0);
@@ -204,12 +208,13 @@ pub(super) fn plan_virtual_block_v2<'a>(
         .map(|node| (&node.step, &node.shape, node.read_value))
         .collect::<Vec<_>>();
     println!(
-        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_keys={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,num_values,non_null)={leaf_details:?}",
+        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_key_hashes={:?} any_key_nodes={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,num_values,non_null)={leaf_details:?}",
         block_meta.location.0,
         meta.location.0,
         meta.compression,
         meta.unshredded_rows,
-        meta.residual_keys,
+        meta.residual_key_hashes.as_ref().map(|keys| keys.key_hash_count()),
+        meta.residual_key_hashes.as_ref().map(|keys| &keys.any_key_nodes),
     );
 
     Some(VirtualBlockMetaIndex {
@@ -226,6 +231,102 @@ pub(super) fn plan_virtual_block_v2<'a>(
         })),
         ..Default::default()
     })
+}
+
+// Temporary VC_DIAG: what a block stores for its shredded sidecar, and how
+// much of the encoded and in-memory block metadata that is.
+fn print_block_meta_v2(block_meta: &BlockMeta, meta: &VirtualBlockMetaV2) {
+    let residual = meta.residual_key_hashes.as_ref();
+    let key_hashes = residual.map_or(0, |keys| keys.key_hash_count());
+    let any_key_nodes = residual.map(|keys| &keys.any_key_nodes);
+    // Heap of the decoded keys: the hash bytes and the nodes of any key.
+    let residual_heap_bytes = residual.map_or(0, |keys| {
+        keys.key_hashes.capacity() + keys.any_key_nodes.capacity() * std::mem::size_of::<u32>()
+    });
+    let leaves = &meta.leaves;
+    println!(
+        "[VC_DIAG] v2_block_meta block={} rows={} encoded(block_meta={} v2={} leaves={} typed_stats={} residual_keys={}) residual_keys(recorded={} key_hashes={key_hashes} any_key_nodes={any_key_nodes:?} decoded_heap={residual_heap_bytes}) layout_index={} location={} file_size={} compression={:?} row_count={} unshredded_rows={:?} authoritative_sources={:?} leaves(count={} first_offset={} offsets={:?} lens={:?} num_values={:?} null_counts={:?}) typed_stats={:?}",
+        block_meta.location.0,
+        block_meta.row_count,
+        vc_diag_encoded_len(block_meta),
+        vc_diag_encoded_len(meta),
+        vc_diag_encoded_len(&meta.leaves),
+        vc_diag_encoded_len(&meta.leaves.typed_stats),
+        vc_diag_encoded_len(&meta.residual_key_hashes),
+        residual.is_some(),
+        meta.layout_index,
+        meta.location.0,
+        meta.file_size,
+        meta.compression,
+        meta.row_count,
+        meta.unshredded_rows,
+        meta.authoritative_sources,
+        leaves.len(),
+        leaves.first_offset,
+        leaves.offsets,
+        leaves.lens,
+        leaves.num_values,
+        leaves.null_counts,
+        leaves.typed_stats,
+    );
+}
+
+// Temporary VC_DIAG: the shredded layouts that a segment stores in its summary.
+pub(super) fn print_segment_layouts_v2(summary: &Statistics, layouts: &VirtualSegmentLayoutsV2) {
+    use std::fmt::Write as _;
+
+    let mut lines = String::new();
+    for (index, layout) in layouts.layouts.iter().enumerate() {
+        let fingerprint: String = layout
+            .schema_fingerprint
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let _ = writeln!(
+            lines,
+            "  layout={index} encoded={} fingerprint={fingerprint} leaf_count={} names={} sources={:?} nodes={}",
+            vc_diag_encoded_len(layout),
+            layout.leaf_count,
+            layout.names.len(),
+            layout
+                .sources
+                .iter()
+                .map(|source| (source.source_column_id, source.root_node))
+                .collect::<Vec<_>>(),
+            layout.nodes.len(),
+        );
+        for (id, node) in layout.nodes.iter().enumerate() {
+            let step = match &node.step {
+                VirtualPathStepV2::Root => "<root>".to_string(),
+                VirtualPathStepV2::Field(name) => layout
+                    .names
+                    .get(*name as usize)
+                    .map_or_else(|| format!("<name {name}>"), |name| format!("{name:?}")),
+                VirtualPathStepV2::ListElement => "[*]".to_string(),
+            };
+            let _ = writeln!(
+                lines,
+                "    node={id} parent={:?} step={step} shape={:?} value_leaf={} typed_value_leaf={:?}",
+                node.parent, node.shape, node.value_leaf, node.typed_value_leaf,
+            );
+        }
+    }
+    println!(
+        "[VC_DIAG] v2_segment_layouts blocks={} rows={} encoded(summary={} layouts={}) format_version={} residual_encoding={} layouts={}\n{lines}",
+        summary.block_count,
+        summary.row_count,
+        vc_diag_encoded_len(summary),
+        vc_diag_encoded_len(layouts),
+        layouts.format_version,
+        layouts.residual_encoding,
+        layouts.layouts.len(),
+    );
+}
+
+/// Temporary VC_DIAG: bytes of `value` in MessagePack, as segments encode
+/// block metadata before compressing it.
+fn vc_diag_encoded_len<T: serde::Serialize>(value: &T) -> usize {
+    encode(&MetaEncoding::MessagePack, value).map_or(0, |bytes| bytes.len())
 }
 
 fn node_children(layout: &VirtualLayoutV2) -> Vec<Vec<u32>> {
@@ -267,7 +368,7 @@ fn child_at(
 ///
 /// Only a name step at an object node can rule the leaf out. A field of the
 /// layout is never in the residual object of its object, and the keys outside
-/// the layout are in `residual_keys`. A value that does not match an object
+/// the layout are in `residual_key_hashes`. A value that does not match an object
 /// node is stored whole and is not an object, so no name selects in it,
 /// except the whole value of a source that could not be shredded, at its root.
 fn value_may_hold(
@@ -289,7 +390,7 @@ fn value_may_hold(
     }
     !to_field
         && meta
-            .residual_keys
+            .residual_key_hashes
             .as_ref()
             .is_none_or(|keys| keys.may_contain(node, key))
 }

@@ -47,7 +47,6 @@ pub use v2::VirtualColumnPhysicalType;
 pub use v2::VirtualLayoutNodeV2;
 pub use v2::VirtualLayoutV2;
 pub use v2::VirtualLeafMetasV2;
-pub use v2::VirtualNodeResidualKeysV2;
 pub use v2::VirtualNodeShapeV2;
 pub use v2::VirtualPathStepV2;
 pub use v2::VirtualResidualKeysV2;

@@ -243,7 +243,7 @@ impl VirtualColumnBuilderV2 {
                 leaves,
                 authoritative_sources: Vec::new(),
                 unshredded_rows: Some(fallback_rows),
-                residual_keys: Some(walk.seen_residual_keys.finish()),
+                residual_key_hashes: Some(walk.seen_residual_keys.finish()),
             },
         })
     }

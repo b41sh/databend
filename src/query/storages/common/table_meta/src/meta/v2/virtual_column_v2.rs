@@ -20,6 +20,7 @@
 //! each leaf ordinal is stored in its own sidecar. Paths are stored only in the
 //! layout, so blocks of a segment share them.
 
+use std::hash::Hasher;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ use databend_common_expression::Scalar;
 use databend_common_frozen_api::FrozenAPI;
 use serde::Deserialize;
 use serde::Serialize;
+use siphasher::sip::SipHasher13;
 
 use crate::meta::BlockMeta;
 use crate::meta::Compression;
@@ -180,54 +182,94 @@ pub struct VirtualBlockMetaV2 {
     /// not recorded. Such a value can hold any path in its root `value`.
     #[serde(default)]
     pub unshredded_rows: Option<u64>,
-    /// The keys of the residual objects of the object nodes; `None` if not
-    /// recorded, in which case any key may be in any residual object.
+    /// The hashed keys of the residual objects of the object nodes; `None`
+    /// if not recorded, in which case any key may be in any residual object.
     #[serde(default)]
-    pub residual_keys: Option<VirtualResidualKeysV2>,
+    pub residual_key_hashes: Option<VirtualResidualKeysV2>,
 }
 
 /// The keys that the residual `value` objects of the object nodes of a
-/// sidecar hold. A field of the layout is never in the residual of its
-/// object, so these are keys outside the layout.
+/// sidecar hold, as hashes. A field of the layout is never in the residual of
+/// its object, so these are keys outside the layout. A hash may collide,
+/// which only makes a reader read a `value` leaf it could skip.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualResidualKeysV2 {
-    /// The object nodes with residual keys, sorted by node. An object node
-    /// not here has no residual object in the block.
-    pub nodes: Vec<VirtualNodeResidualKeysV2>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
-pub struct VirtualNodeResidualKeysV2 {
-    pub node: u32,
-    /// The keys in byte order, or `None` if there were too many to record.
-    pub keys: Option<Vec<String>>,
+    /// [`Self::key_hash`] of every residual key of every object node, as
+    /// sorted, distinct little-endian `u32`s. One allocation, whatever the
+    /// number of keys.
+    #[serde(with = "serde_bytes")]
+    pub key_hashes: Vec<u8>,
+    /// Object nodes, sorted, whose residual objects may hold any key: they
+    /// had too many keys to record.
+    pub any_key_nodes: Vec<u32>,
 }
 
 impl VirtualResidualKeysV2 {
+    /// The hash of `key` in the residual object of `node`: the low 32 bits
+    /// of SipHash-1-3, with zero keys, of the little-endian node and the key
+    /// bytes. Persisted, so it must not change.
+    pub fn key_hash(node: u32, key: &str) -> u32 {
+        let mut hasher = SipHasher13::new();
+        hasher.write(&node.to_le_bytes());
+        hasher.write(key.as_bytes());
+        hasher.finish() as u32
+    }
+
+    /// Encodes sorted, distinct hashes as [`Self::key_hashes`].
+    pub fn encode_key_hashes(hashes: &[u32]) -> Vec<u8> {
+        hashes.iter().flat_map(|hash| hash.to_le_bytes()).collect()
+    }
+
+    pub fn key_hash_count(&self) -> usize {
+        self.key_hashes.len() / 4
+    }
+
+    fn key_hash_at(&self, index: usize) -> u32 {
+        let start = index * 4;
+        u32::from_le_bytes([
+            self.key_hashes[start],
+            self.key_hashes[start + 1],
+            self.key_hashes[start + 2],
+            self.key_hashes[start + 3],
+        ])
+    }
+
     /// Whether the residual object of `node` may hold `key` in some row.
     pub fn may_contain(&self, node: u32, key: &str) -> bool {
-        match self.nodes.binary_search_by_key(&node, |keys| keys.node) {
-            Ok(index) => self.nodes[index].keys.as_ref().is_none_or(|keys| {
-                keys.binary_search_by(|probe| probe.as_bytes().cmp(key.as_bytes()))
-                    .is_ok()
-            }),
-            Err(_) => false,
+        if self.any_key_nodes.binary_search(&node).is_ok() {
+            return true;
         }
+        let hash = Self::key_hash(node, key);
+        let (mut low, mut high) = (0, self.key_hash_count());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            match self.key_hash_at(middle).cmp(&hash) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
     }
 
     fn validate(&self, layout: &VirtualLayoutV2) -> Result<()> {
-        if !self.nodes.windows(2).all(|pair| pair[0].node < pair[1].node) {
+        if self.key_hashes.len() % 4 != 0 {
+            return Err(invalid_block_meta("residual key hashes are not u32s"));
+        }
+        if !(1..self.key_hash_count())
+            .all(|index| self.key_hash_at(index - 1) < self.key_hash_at(index))
+        {
+            return Err(invalid_block_meta("residual key hashes are not sorted and unique"));
+        }
+        if !self.any_key_nodes.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(invalid_block_meta("residual key nodes are not sorted and unique"));
         }
-        for node in &self.nodes {
-            if layout.node(node.node).map(|n| &n.shape) != Some(&VirtualNodeShapeV2::Object) {
-                return Err(invalid_block_meta("residual keys of a node that is not an object"));
-            }
-            if let Some(keys) = &node.keys
-                && !keys.windows(2).all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
-            {
-                return Err(invalid_block_meta("residual keys are not sorted and unique"));
-            }
+        if !self
+            .any_key_nodes
+            .iter()
+            .all(|node| layout.node(*node).map(|n| &n.shape) == Some(&VirtualNodeShapeV2::Object))
+        {
+            return Err(invalid_block_meta("residual keys of a node that is not an object"));
         }
         Ok(())
     }
@@ -449,7 +491,7 @@ impl VirtualBlockMetaV2 {
         {
             return Err(invalid_block_meta("authoritative source is not in the layout"));
         }
-        if let Some(residual_keys) = &self.residual_keys {
+        if let Some(residual_keys) = &self.residual_key_hashes {
             residual_keys.validate(layout)?;
         }
         Ok(())

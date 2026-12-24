@@ -14,23 +14,21 @@
 
 //! The keys of the residual objects of the object nodes of a sidecar.
 //!
-//! They are kept in the block metadata so that a query for a key outside the
-//! layout reads a residual `value` leaf only if the key is in it. The keys of
-//! a node are recorded up to a bound, and past it the node may hold any key.
+//! They are kept in the block metadata as hashes, so that a query for a key
+//! outside the layout reads a residual `value` leaf only if the key may be in
+//! it. The keys of a node are recorded up to a bound, and past it the node may
+//! hold any key.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
-use databend_storages_common_table_meta::meta::VirtualNodeResidualKeysV2;
 use databend_storages_common_table_meta::meta::VirtualResidualKeysV2;
 
 /// Distinct keys recorded for one node.
 const MAX_KEYS_PER_NODE: usize = 64;
-/// A longer key is not recorded, and its node may hold any key.
-const MAX_KEY_BYTES: usize = 256;
-/// Bytes of the keys of a sidecar recorded in its block metadata. Past it,
-/// the nodes with the most bytes of keys may hold any key.
-const MAX_BYTES: usize = 16 * 1024;
+/// Key hashes of a sidecar recorded in its block metadata, 4 bytes each.
+/// Past it, the nodes with the most keys may hold any key.
+const MAX_KEY_HASHES: usize = 1024;
 
 /// The residual keys of the object nodes seen in the rows of a sidecar.
 #[derive(Default)]
@@ -40,7 +38,8 @@ pub(super) struct ResidualKeysCollector {
 }
 
 enum NodeKeys {
-    Keys(BTreeSet<String>),
+    /// Their [`VirtualResidualKeysV2::key_hash`].
+    Hashes(HashSet<u32>),
     /// Too many keys to record.
     Any,
 }
@@ -52,52 +51,54 @@ impl ResidualKeysCollector {
         if self.nodes.len() <= index {
             self.nodes.resize_with(index + 1, || None);
         }
-        let keys = self.nodes[index].get_or_insert_with(|| NodeKeys::Keys(BTreeSet::new()));
-        let NodeKeys::Keys(set) = keys else {
+        let keys = self.nodes[index].get_or_insert_with(|| NodeKeys::Hashes(HashSet::new()));
+        let NodeKeys::Hashes(hashes) = keys else {
             return;
         };
-        if set.contains(key) {
+        let hash = VirtualResidualKeysV2::key_hash(node, key);
+        if hashes.contains(&hash) {
             return;
         }
-        if set.len() >= MAX_KEYS_PER_NODE || key.len() > MAX_KEY_BYTES {
+        if hashes.len() >= MAX_KEYS_PER_NODE {
             *keys = NodeKeys::Any;
             return;
         }
-        set.insert(key.to_string());
+        hashes.insert(hash);
     }
 
-    pub(super) fn finish(self) -> VirtualResidualKeysV2 {
-        let mut nodes: Vec<VirtualNodeResidualKeysV2> = self
-            .nodes
-            .into_iter()
-            .enumerate()
-            .filter_map(|(node, keys)| {
-                Some(VirtualNodeResidualKeysV2 {
-                    node: node as u32,
-                    keys: match keys? {
-                        NodeKeys::Keys(set) => Some(set.into_iter().collect()),
-                        NodeKeys::Any => None,
-                    },
-                })
-            })
-            .collect();
-        let bytes = |node: &VirtualNodeResidualKeysV2| {
-            node.keys
-                .as_ref()
-                .map_or(0, |keys| keys.iter().map(String::len).sum::<usize>())
+    pub(super) fn finish(mut self) -> VirtualResidualKeysV2 {
+        let key_count = |keys: &Option<NodeKeys>| match keys {
+            Some(NodeKeys::Hashes(hashes)) => hashes.len(),
+            _ => 0,
         };
-        let mut total: usize = nodes.iter().map(bytes).sum();
-        if total > MAX_BYTES {
-            let mut largest: Vec<usize> = (0..nodes.len()).collect();
-            largest.sort_by_key(|index| Reverse(bytes(&nodes[*index])));
-            for index in largest {
-                if total <= MAX_BYTES {
+        let mut total: usize = self.nodes.iter().map(key_count).sum();
+        if total > MAX_KEY_HASHES {
+            let mut largest: Vec<usize> = (0..self.nodes.len()).collect();
+            largest.sort_by_key(|node| Reverse(key_count(&self.nodes[*node])));
+            for node in largest {
+                if total <= MAX_KEY_HASHES {
                     break;
                 }
-                total -= bytes(&nodes[index]);
-                nodes[index].keys = None;
+                total -= key_count(&self.nodes[node]);
+                self.nodes[node] = Some(NodeKeys::Any);
             }
         }
-        VirtualResidualKeysV2 { nodes }
+
+        let mut hashes = Vec::with_capacity(total);
+        let mut any_key_nodes = Vec::new();
+        for (node, keys) in self.nodes.into_iter().enumerate() {
+            match keys {
+                Some(NodeKeys::Hashes(node_hashes)) => hashes.extend(node_hashes),
+                Some(NodeKeys::Any) => any_key_nodes.push(node as u32),
+                None => {}
+            }
+        }
+        // Keys of different nodes may share a hash.
+        hashes.sort_unstable();
+        hashes.dedup();
+        VirtualResidualKeysV2 {
+            key_hashes: VirtualResidualKeysV2::encode_key_hashes(&hashes),
+            any_key_nodes,
+        }
     }
 }
