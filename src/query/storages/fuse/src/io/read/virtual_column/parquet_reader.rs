@@ -486,10 +486,11 @@ impl VirtualColumnReader {
             {
                 let (value, data_type) = match root {
                     Some(root) => {
-                        let column = decoded.eval_path(*root, &field.key_paths)?;
+                        let column = decoded.eval_path(*root, &field.key_paths, &target_type)?;
+                        let data_type = column.data_type();
                         cast_to_target_type(
                             Value::Column(column),
-                            DataType::Variant.wrap_nullable(),
+                            data_type,
                             &target_type,
                             field.is_try,
                             &func_ctx,

@@ -16,8 +16,8 @@
 //!
 //! Only the leaves a query plan names are read, by merged range reads of the
 //! sidecar. They are decoded with the Parquet schema of the nodes they belong
-//! to, which gives every leaf the levels it was written with, and each query
-//! path is evaluated row by row on the decoded nodes:
+//! to, which gives every leaf the levels it was written with. Resolve object
+//! fields once per batch. Only list offsets and residual lookups depend on the row:
 //!
 //! - an object field or an array element is looked up in the shredded child
 //!   first;
@@ -56,10 +56,12 @@ use arrow_schema::Fields;
 use arrow_schema::Schema;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
+use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
+use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_storages_common_cache::CacheKind;
@@ -392,20 +394,38 @@ impl DecodedSidecarV2 {
         self.num_rows
     }
 
-    /// The values at `key_paths` of the source whose root is `root`, as a
-    /// nullable Variant column. NULL where the path has no value.
-    pub(super) fn eval_path(&self, root: u32, key_paths: &OwnedKeyPaths) -> Result<Column> {
+    /// Return a nullable String directly when possible, otherwise a nullable
+    /// Variant for the caller's usual cast. Missing paths are SQL NULL.
+    pub(super) fn eval_path(
+        &self,
+        root: u32,
+        key_paths: &OwnedKeyPaths,
+        target_type: &DataType,
+    ) -> Result<Column> {
         let root = self
             .roots
             .get(&root)
             .ok_or_else(|| invalid_plan("a source root was not decoded"))?;
         let steps = key_paths.as_key_paths().paths;
+        let path = ResolvedPath::new(&root.node, &steps);
+        if target_type.remove_nullable().is_string()
+            && path.lookups.is_empty()
+            && let Some(node) = path.target
+            && let DecodedTyped::Scalar(VirtualTypedKindV2::String, array) = &node.typed
+            && node.residual().is_none()
+        {
+            // Parquet definition levels make missing object fields null in the
+            // leaf. Keep the source SQL NULL mask as in the Variant path.
+            let column = Column::from_arrow_rs(array.clone(), &DataType::String.wrap_nullable())?;
+            return Ok(column.wrap_nullable(root.nulls.clone().map(Bitmap::from_null_buffer)));
+        }
         let mut builder = BinaryColumnBuilder::with_capacity(self.num_rows, 0);
         let mut validity = MutableBitmap::with_capacity(self.num_rows);
         let mut value = Vec::new();
         for row in 0..self.num_rows {
             value.clear();
-            let found = is_valid(root.nulls.as_ref(), row) && get(&root.node, row, &steps, &mut value)?;
+            let found = is_valid(root.nulls.as_ref(), row)
+                && path.get(row, &path.lookups, &steps, &mut value)?;
             if found {
                 builder.put_slice(&value);
             }
@@ -416,50 +436,92 @@ impl DecodedSidecarV2 {
     }
 }
 
-/// Appends the Jsonb value at `steps` from `node` at `row` to `out`; false if
-/// there is none.
-fn get(node: &DecodedNode, row: usize, steps: &[KeyPath<'_>], out: &mut Vec<u8>) -> Result<bool> {
-    let Some((step, rest)) = steps.split_first() else {
-        return materialize(node, row, out);
-    };
-    match (&node.typed, step) {
-        (DecodedTyped::Object { fields, .. }, KeyPath::Name(key) | KeyPath::QuotedName(key)) => {
-            if let Some((_, child)) = fields.iter().find(|(name, _)| name.as_str() == &**key)
-                && get(child, row, rest, out)?
-            {
-                return Ok(true);
+impl DecodedNode {
+    fn residual(&self) -> Option<&LargeBinaryArray> {
+        self.value.as_ref().filter(|v| v.null_count() < v.len())
+    }
+}
+
+struct ResolvedPath<'a> {
+    target: Option<&'a DecodedNode>,
+    lookups: Vec<Lookup<'a>>,
+}
+
+enum Lookup<'a> {
+    Residual(&'a LargeBinaryArray, usize),
+    Index(&'a ListArray, i32),
+}
+
+impl<'a> ResolvedPath<'a> {
+    fn new(root: &'a DecodedNode, steps: &[KeyPath<'_>]) -> Self {
+        let mut target = Some(root);
+        let mut lookups = Vec::new();
+        for (depth, step) in steps.iter().enumerate() {
+            let Some(node) = target else { break };
+            // Record the fallback before changing row coordinates at a list.
+            if let Some(value) = node.residual() {
+                lookups.push(Lookup::Residual(value, depth));
             }
+            target = match (&node.typed, step) {
+                (DecodedTyped::Object { fields, .. }, step) => {
+                    // Jsonb looks up an object index by its decimal field name.
+                    let key: &str = match step {
+                        KeyPath::Name(name) | KeyPath::QuotedName(name) => name.as_ref(),
+                        KeyPath::Index(i) => &i.to_string(),
+                    };
+                    fields
+                        .iter()
+                        .find(|(name, _)| name.as_str() == key)
+                        .map(|(_, child)| child)
+                }
+                (DecodedTyped::List { array, element }, KeyPath::Index(index)) => {
+                    lookups.push(Lookup::Index(array, *index));
+                    Some(element.as_ref())
+                }
+                _ => None,
+            };
         }
-        // Jsonb looks an index up in an object as the name of its decimal string.
-        (DecodedTyped::Object { fields, .. }, KeyPath::Index(index)) => {
-            let key = index.to_string();
-            if let Some((_, child)) = fields.iter().find(|(name, _)| *name == key)
-                && get(child, row, rest, out)?
-            {
-                return Ok(true);
-            }
-        }
-        (DecodedTyped::List { array, element }, KeyPath::Index(index)) => {
-            if array.is_valid(row) {
-                let offsets = array.value_offsets();
-                let (start, end) = (offsets[row] as i64, offsets[row + 1] as i64);
-                let index = *index as i64;
-                let position = if index < 0 { end + index } else { start + index };
-                if position >= start && position < end && get(element, position as usize, rest, out)? {
+        Self { target, lookups }
+    }
+
+    fn get(
+        &self,
+        row: usize,
+        lookups: &[Lookup<'_>],
+        steps: &[KeyPath<'_>],
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        match lookups.split_first() {
+            None => match self.target {
+                Some(node) => materialize(node, row, out),
+                None => Ok(false),
+            },
+            Some((Lookup::Residual(value, depth), rest)) => {
+                if self.get(row, rest, steps, out)? {
                     return Ok(true);
                 }
+                if value.is_null(row) {
+                    return Ok(false);
+                }
+                RawJsonb::new(value.value(row))
+                    .get_by_keypath_to(steps[*depth..].iter(), out)
+                    .map_err(jsonb_error)
+            }
+            Some((Lookup::Index(array, index), rest)) => {
+                if array.is_null(row) {
+                    return Ok(false);
+                }
+                let offsets = array.value_offsets();
+                let (start, end) = (offsets[row] as i64, offsets[row + 1] as i64);
+                let index = i64::from(*index);
+                let position = if index < 0 { end + index } else { start + index };
+                if !(start..end).contains(&position) {
+                    return Ok(false);
+                }
+                self.get(position as usize, rest, steps, out)
             }
         }
-        _ => {}
     }
-    // The node holds the rest of the path in its residual value, if anywhere.
-    // A value leaf that is not read cannot hold it.
-    let Some(value) = node.value.as_ref().filter(|value| value.is_valid(row)) else {
-        return Ok(false);
-    };
-    RawJsonb::new(value.value(row))
-        .get_by_keypath_to(steps.iter(), out)
-        .map_err(jsonb_error)
 }
 
 /// Appends the whole Jsonb value of `node` at `row` to `out`; false if there
