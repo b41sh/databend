@@ -387,13 +387,13 @@ fn print_sidecar_schema(
             column.encodings().collect::<Vec<_>>(),
         );
     }
-    println!(
-        "[VC_DIAG] v2_sidecar_schema location={location} rows={rows} unshredded_rows={fallback_rows} nodes={} leaves={} file_size={file_size} compressed_total={compressed_total} uncompressed_total={uncompressed_total} value_compressed={value_bytes} typed_value_compressed={typed_value_bytes} footer_and_other={}\n{}{lines}",
-        layout.nodes.len(),
-        layout.leaf_count,
-        file_size as i64 - compressed_total,
-        String::from_utf8_lossy(&schema),
-    );
+    //println!(
+    //    "[VC_DIAG] v2_sidecar_schema location={location} rows={rows} unshredded_rows={fallback_rows} nodes={} leaves={} file_size={file_size} compressed_total={compressed_total} uncompressed_total={uncompressed_total} value_compressed={value_bytes} typed_value_compressed={typed_value_bytes} footer_and_other={}\n{}{lines}",
+    //    layout.nodes.len(),
+    //    layout.leaf_count,
+    //    file_size as i64 - compressed_total,
+    //    String::from_utf8_lossy(&schema),
+    //);
 }
 
 fn not_variant() -> ErrorCode {

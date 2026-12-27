@@ -65,7 +65,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
         return None;
     }
     let ranges = meta.leaves.ranges().ok()?;
-    print_block_meta_v2(block_meta, meta);
+    //print_block_meta_v2(block_meta, meta);
     let children = node_children(layout);
     // Values of a source that could not be shredded are stored whole at its root.
     let unshredded = meta.unshredded_rows.is_none_or(|rows| rows > 0);
@@ -213,15 +213,15 @@ pub(super) fn plan_virtual_block_v2<'a>(
         .iter()
         .map(|node| (&node.step, &node.shape, node.read_value))
         .collect::<Vec<_>>();
-    println!(
-        "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_key_hashes={:?} any_key_nodes={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,non_null)={leaf_details:?}",
-        block_meta.location.0,
-        meta.location.0,
-        meta.compression,
-        meta.unshredded_rows,
-        meta.residual_key_hashes.as_ref().map(|keys| keys.key_hash_count()),
-        meta.residual_key_hashes.as_ref().map(|keys| &keys.any_key_nodes),
-    );
+    //println!(
+    //    "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_key_hashes={:?} any_key_nodes={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,non_null)={leaf_details:?}",
+    //    block_meta.location.0,
+    //    meta.location.0,
+    //    meta.compression,
+    //    meta.unshredded_rows,
+    //    meta.residual_key_hashes.as_ref().map(|keys| keys.key_hash_count()),
+    //    meta.residual_key_hashes.as_ref().map(|keys| &keys.any_key_nodes),
+    //);
 
     Some(VirtualBlockMetaIndex {
         ignored_source_column_ids: ignorable_source_column_ids

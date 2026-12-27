@@ -273,12 +273,12 @@ impl VirtualColumnReader {
                     .enumerate()
                     .map(|(id, slot)| (id, slot.offset, slot.len, &slot.data_type, slot.num_values))
                     .collect::<Vec<_>>();
-                println!(
-                    "[VC_DIAG] v1_plan query_id={} sidecar={virtual_loc} compression={:?} fields={:?} slots(id,offset,bytes,type,num_values)={slots:?}",
-                    self.ctx.get_id(),
-                    self.compression,
-                    virtual_block_meta.fields,
-                );
+                //println!(
+                //    "[VC_DIAG] v1_plan query_id={} sidecar={virtual_loc} compression={:?} fields={:?} slots(id,offset,bytes,type,num_values)={slots:?}",
+                //    self.ctx.get_id(),
+                //    self.compression,
+                //    virtual_block_meta.fields,
+                //);
                 self.print_sidecar_io("v1", virtual_loc, &ranges, &units);
                 for (id, range) in &ranges {
                     if !units.cached.contains_key(id) {
@@ -341,12 +341,12 @@ impl VirtualColumnReader {
             .values()
             .map(|chunk| chunk.len())
             .sum();
-        println!(
-            "[VC_DIAG] sidecar_io query_id={} format={format} sidecar={location} ranges={} selected_bytes={} cache_hit_bytes={cache_hit_bytes} cache_miss_bytes={cache_miss_bytes} merged_buffer_bytes={merged_buffer_bytes}",
-            self.ctx.get_id(),
-            ranges.len(),
-            cache_hit_bytes + cache_miss_bytes,
-        );
+        //println!(
+        //    "[VC_DIAG] sidecar_io query_id={} format={format} sidecar={location} ranges={} selected_bytes={} cache_hit_bytes={cache_hit_bytes} cache_miss_bytes={cache_miss_bytes} merged_buffer_bytes={merged_buffer_bytes}",
+        //    self.ctx.get_id(),
+        //    ranges.len(),
+        //    cache_hit_bytes + cache_miss_bytes,
+        //);
     }
 
     pub fn deserialize_virtual_columns(

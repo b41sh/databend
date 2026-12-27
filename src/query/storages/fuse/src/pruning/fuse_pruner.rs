@@ -195,9 +195,9 @@ impl PruningContext {
             .map(|schema| ProjectedVirtualSegmentSchema::project(schema, requested_paths))
             .unwrap_or_default();
         projected.layouts_v2 = layouts_v2.cloned().map(Arc::new);
-        if let Some(layouts) = layouts_v2 {
-            super::virtual_column_plan_v2::print_segment_layouts_v2(summary, layouts);
-        }
+        //if let Some(layouts) = layouts_v2 {
+        //    super::virtual_column_plan_v2::print_segment_layouts_v2(summary, layouts);
+        //}
         Some(Arc::new(projected))
     }
 

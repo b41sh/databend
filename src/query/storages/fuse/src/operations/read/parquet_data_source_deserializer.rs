@@ -300,14 +300,14 @@ impl DeserializeDataTransform {
                 })?;
             let decoded_delta_bytes = data_block.memory_size().saturating_sub(bytes_before);
             scan_stats.add_decoded_bytes(decoded_delta_bytes, data_block.num_rows());
-            println!(
-                "[VC_DIAG] scan query_id={} format={format} block={} sidecar={virtual_block_location:?} requested(id,source_id,name,type,null_only,sidecar_plan)={requested:?} base_variant_chunks(id,bytes,memory_cached)={source_chunks:?} rows={} decoded_rows={} base_scan_bytes={base_scan_bytes} decoded_delta_bytes={decoded_delta_bytes} scan_bytes={}",
-                self.ctx.get_id(),
-                part.location,
-                scan_stats.rows,
-                data_block.num_rows(),
-                scan_stats.bytes,
-            );
+            //println!(
+            //    "[VC_DIAG] scan query_id={} format={format} block={} sidecar={virtual_block_location:?} requested(id,source_id,name,type,null_only,sidecar_plan)={requested:?} base_variant_chunks(id,bytes,memory_cached)={source_chunks:?} rows={} decoded_rows={} base_scan_bytes={base_scan_bytes} decoded_delta_bytes={decoded_delta_bytes} scan_bytes={}",
+            //    self.ctx.get_id(),
+            //    part.location,
+            //    scan_stats.rows,
+            //    data_block.num_rows(),
+            //    scan_stats.bytes,
+            //);
         }
 
         self.record_scan(start.elapsed(), scan_stats);
