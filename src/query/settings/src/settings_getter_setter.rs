@@ -66,6 +66,12 @@ pub enum OutofMemoryBehavior {
     Spilling,
 }
 
+impl OutofMemoryBehavior {
+    pub fn is_spilling(self) -> bool {
+        matches!(self, Self::Spilling)
+    }
+}
+
 impl SpillFileFormat {
     pub fn range() -> Vec<String> {
         ["arrow", "parquet"]
@@ -464,14 +470,6 @@ impl Settings {
         Ok(self.try_get_u64("materialized_cte_spilling_memory_ratio")? as usize)
     }
 
-    pub fn get_join_spilling_partition_bits(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_partition_bits")? as usize)
-    }
-
-    pub fn get_join_spilling_buffer_threshold_per_proc(&self) -> Result<usize> {
-        Ok(self.try_get_u64("join_spilling_buffer_threshold_per_proc_mb")? as usize)
-    }
-
     pub fn get_spill_writer_memory_pool_size_mb(&self) -> Result<usize> {
         Ok(self.try_get_u64("spill_writer_memory_pool_size_mb")? as usize)
     }
@@ -798,6 +796,10 @@ impl Settings {
         Ok(self.try_get_u64("enable_partial_update_dual_write")? != 0)
     }
 
+    pub fn get_enable_maintenance_ttl(&self) -> Result<bool> {
+        Ok(self.try_get_u64("enable_maintenance_ttl")? != 0)
+    }
+
     pub fn get_enable_compact_after_write(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_compact_after_write")? != 0)
     }
@@ -837,18 +839,6 @@ impl Settings {
 
     pub fn get_enable_recluster_inverted_index_merge(&self) -> Result<bool> {
         Ok(self.try_get_u64("enable_recluster_inverted_index_merge")? != 0)
-    }
-
-    pub fn get_enable_recluster_multiway_merge(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_recluster_multiway_merge")? != 0)
-    }
-
-    pub fn get_enable_range_recluster(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_range_recluster")? != 0)
-    }
-
-    pub fn get_recluster_depth_reduction(&self) -> Result<u64> {
-        self.try_get_u64("recluster_depth_reduction")
     }
 
     pub fn set_recluster_block_size(&self, val: u64) -> Result<()> {
@@ -1307,10 +1297,6 @@ impl Settings {
 
     pub fn get_queries_queue_retry_timeout(&self) -> Result<u64> {
         self.try_get_u64("queries_queue_retry_timeout")
-    }
-
-    pub fn get_enable_experimental_new_join(&self) -> Result<bool> {
-        Ok(self.try_get_u64("enable_experimental_new_join")? == 1)
     }
 
     pub fn get_s3_storage_class(&self) -> Result<S3StorageClass> {

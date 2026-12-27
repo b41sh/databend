@@ -32,6 +32,7 @@ pub use block_meta::VirtualReadSlot;
 pub use block_meta::VirtualReadSlotId;
 pub use block_meta::VirtualReadStepV2;
 pub use databend_storages_common_index::VirtualColumnSharedDataType;
+pub use internal_column_pruner::InternalColumnPruneResult;
 pub use internal_column_pruner::InternalColumnPruner;
 pub use limiter_pruner::Limiter;
 pub use limiter_pruner::LimiterPruner;

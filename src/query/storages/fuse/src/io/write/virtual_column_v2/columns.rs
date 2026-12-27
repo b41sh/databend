@@ -46,7 +46,7 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::number::F64;
 use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
-use jsonb::LeafPos;
+use jsonb::LeafSpan;
 
 /// A value shredded into a `typed_value` leaf. String and binary contents
 /// are a range of the visited Jsonb bytes.
@@ -90,7 +90,7 @@ impl BytesColumn {
     }
 
     /// Appends `pos` of `doc` as a Jsonb value of its own.
-    pub(super) fn push_jsonb(&mut self, pos: &LeafPos, doc: &[u8]) -> Result<()> {
+    pub(super) fn push_jsonb(&mut self, pos: &LeafSpan, doc: &[u8]) -> Result<()> {
         pos.write_jsonb_to(doc, &mut self.data)
             .map_err(|err| ErrorCode::BadBytes(format!("Invalid Jsonb leaf: {err}")))?;
         self.end_value();

@@ -46,7 +46,7 @@ use jsonb::ArrayVisit;
 use jsonb::ExtensionValue;
 use jsonb::Leaf;
 use jsonb::LeafKind;
-use jsonb::LeafPos;
+use jsonb::LeafSpan;
 use jsonb::LeafValue;
 use jsonb::LeafVisitor;
 use jsonb::Number;
@@ -105,7 +105,7 @@ impl ShredPlan {
 #[derive(Clone, Copy, Debug)]
 enum ValueSource {
     /// A leaf of the row.
-    Leaf(LeafPos),
+    Leaf(LeafSpan),
     /// The whole row, which could not be walked.
     Row,
 }
@@ -131,7 +131,7 @@ enum Op {
 /// A field of an object that is not in the layout.
 struct ResidualMember {
     key: Range<usize>,
-    pos: Option<LeafPos>,
+    pos: Option<LeafSpan>,
 }
 
 /// An object node whose members are being walked.
@@ -385,7 +385,7 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
     }
 
     fn leaf(&mut self, slot: Slot, leaf: Leaf<'a>) {
-        let pos = leaf.pos();
+        let pos = leaf.span();
         let node = match slot {
             Slot::Residual => {
                 match self.state.residual_members.last_mut() {
@@ -464,18 +464,18 @@ impl WalkState {
 /// integers in their shortest width, NaN and infinities as their own tags,
 /// decimals and timestamps with timezone in their current format.
 pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<TypedValue> {
-    let pos = leaf.pos();
-    let len = pos.len();
+    let pos = leaf.span();
+    let len = pos.payload_len();
     match (kind, leaf.kind()) {
         (VirtualTypedKindV2::Boolean, LeafKind::False) => Some(TypedValue::Boolean(false)),
         (VirtualTypedKindV2::Boolean, LeafKind::True) => Some(TypedValue::Boolean(true)),
         (VirtualTypedKindV2::String, LeafKind::String) => Some(TypedValue::Bytes {
-            offset: pos.offset(),
+            offset: pos.payload_offset(),
             len,
         }),
         // The payload of a binary is its extension tag and its bytes.
         (VirtualTypedKindV2::Binary, LeafKind::Binary) if len >= 1 => Some(TypedValue::Bytes {
-            offset: pos.offset() + 1,
+            offset: pos.payload_offset() + 1,
             len: len - 1,
         }),
         (

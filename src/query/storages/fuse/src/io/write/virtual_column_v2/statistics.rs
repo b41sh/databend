@@ -360,7 +360,7 @@ impl<'a> LeafVisitor<'a> for StatsVisitor<'_> {
             // The stored width and scale are read without decoding. A value
             // out of the range of its stored width is still counted by it;
             // the writer shreds only values that decode as the typed kind.
-            LeafKind::Decimal => match (leaf.pos().decimal_bits(), leaf.decimal_scale()) {
+            LeafKind::Decimal => match (leaf.decimal_bits(), leaf.decimal_scale()) {
                 (Some(64), Some(scale)) => {
                     stats.decimal64.add(scale, weight, usize::MAX);
                     return;

@@ -59,7 +59,7 @@ pub struct CommitSink {
 
     // Used for recluster.
     pub recluster_info: Option<ReclusterInfoSideCar>,
-    /// Present only for materializing a row-level TTL definition.
+    /// The TTL the deleted rows expired by: the commit fails if the table no longer has it.
     #[serde(default)]
     pub expected_ttl: Option<String>,
 }
@@ -225,6 +225,7 @@ impl IPhysicalPlan for CommitSink {
                             .with_virtual_layouts_v2(
                                 virtual_layouts_v2.cloned().unwrap_or_default(),
                             )
+                            .with_deleted_rows(recluster_info.deleted_rows)
                             .with_initial_log_entries(pre_resolved_mutations.iter().cloned())
                         })?;
                 }
