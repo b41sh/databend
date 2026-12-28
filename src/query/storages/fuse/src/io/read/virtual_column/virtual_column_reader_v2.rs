@@ -57,11 +57,16 @@ use arrow_schema::Fields;
 use arrow_schema::Schema;
 use databend_common_base::runtime::profile::Profile;
 use databend_common_base::runtime::profile::ProfileStatisticsName;
+use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
+use databend_common_expression::DataBlock;
+use databend_common_expression::FunctionContext;
+use databend_common_expression::Scalar;
+use databend_common_expression::Value;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
@@ -91,6 +96,7 @@ use parquet::schema::types::SchemaDescPtr;
 
 use super::VirtualColumnReader;
 use super::VirtualParquetSchemaCache;
+use super::plan_eval::cast_to_target_type;
 use super::typed_scalar_v2::read_typed_scalar;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::RowGroupImplBuilder;
@@ -238,6 +244,8 @@ pub(super) fn decode_sidecar_v2(
     data: &BlockReadResult,
     num_rows: usize,
     selection: Option<RowSelection>,
+    // A stage's projected leaf ordinals refer to chunks of the original merged read.
+    chunk_ids: Option<&[ColumnId]>,
     cache: Option<&mut VirtualParquetSchemaCache>,
 ) -> Result<DecodedSidecarV2> {
     // No leaf is read when no queried path can have a value in the block.
@@ -262,8 +270,9 @@ pub(super) fn decode_sidecar_v2(
         ParquetCompression::from(plan.compression),
     );
     for leaf in 0..plan.leaves.len() {
+        let chunk_id = chunk_ids.map_or(leaf as ColumnId, |ids| ids[leaf]);
         let chunk = column_chunks
-            .get(&(leaf as ColumnId))
+            .get(&chunk_id)
             .and_then(|item| item.as_raw_data())
             .ok_or_else(|| invalid_plan("a leaf was not read"))?;
         row_group.add_column_chunk(leaf, chunk.clone());
@@ -448,6 +457,33 @@ fn decode_node(
 }
 
 impl DecodedSidecarV2 {
+    pub(super) fn append_field(
+        &self,
+        block: &mut DataBlock,
+        field: &VirtualColumnField,
+        root: Option<u32>,
+        ctx: &FunctionContext,
+    ) -> Result<()> {
+        let target = DataType::from(field.data_type.as_ref());
+        let (value, ty) = match root {
+            Some(root) => {
+                let column = self.eval_path(root, &field.key_paths, &target)?;
+                let ty = column.data_type();
+                cast_to_target_type(
+                    Value::Column(column),
+                    ty,
+                    &target,
+                    field.is_try,
+                    ctx,
+                    self.num_rows,
+                )?
+            }
+            None => (Value::Scalar(Scalar::Null), target.wrap_nullable()),
+        };
+        block.add_value(value, ty);
+        Ok(())
+    }
+
     pub(super) fn num_rows(&self) -> usize {
         self.num_rows
     }

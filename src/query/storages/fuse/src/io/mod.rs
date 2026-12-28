@@ -63,6 +63,7 @@ pub use read::TableFileOwner;
 pub use read::VirtualBlockReadResult;
 pub use read::VirtualColumnReader;
 pub use read::VirtualParquetSchemaCache;
+pub(crate) use read::VirtualPrewhereV2;
 pub use read::build_columns_meta;
 pub use read::cut_page;
 pub use read::read_segment_stats;
