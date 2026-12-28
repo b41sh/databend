@@ -1165,6 +1165,11 @@ impl ReclusterScanner {
                         .into_iter()
                         .map(|index| RetainedBlockMeta {
                             block_meta: segment.blocks[index].clone(),
+                            virtual_layout_v2: segment
+                                .summary
+                                .virtual_layout_for_block(&segment.blocks[index])
+                                .cloned()
+                                .map(Arc::new),
                             hll: stats
                                 .as_ref()
                                 .and_then(|s| s.block_hlls.get(index))

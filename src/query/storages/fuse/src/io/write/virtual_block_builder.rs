@@ -1,0 +1,159 @@
+// Copyright 2021 Datafuse Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use databend_common_catalog::plan::VirtualColumnLayout;
+use databend_common_catalog::table::Table;
+use databend_common_exception::Result;
+use databend_common_expression::DataBlock;
+use databend_common_expression::TableSchemaRef;
+use databend_common_sql::executor::physical_plans::MutationKind;
+use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::Location;
+use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+
+use super::JsonPathStatisticsBuilder;
+use super::VirtualColumnBuilder;
+use super::VirtualColumnBuilderV2;
+use super::VirtualColumnFormat;
+use super::VirtualColumnLayoutPlannerV2;
+use super::VirtualColumnState;
+use super::VirtualLayoutPolicyV2;
+use super::WriteSettings;
+use crate::FuseTable;
+use crate::io::TableMetaLocationGenerator;
+use crate::operations::virtual_column_source_fields;
+
+/// A maintenance writer owns one output block, not a whole segment. A legacy
+/// path layout cannot describe list elements or the dominant scalar kinds.
+#[derive(Clone)]
+pub enum VirtualBlockBuilder {
+    Legacy(Box<VirtualColumnBuilder>),
+    Variant {
+        schema: TableSchemaRef,
+        offsets: Vec<usize>,
+        policy: VirtualLayoutPolicyV2,
+        batches: Vec<DataBlock>,
+    },
+}
+
+impl VirtualBlockBuilder {
+    pub(crate) fn for_block_write(
+        table: &FuseTable,
+        schema: TableSchemaRef,
+        kind: MutationKind,
+    ) -> (Option<Self>, Option<JsonPathStatisticsBuilder>) {
+        // Column-oriented segments cannot persist virtual block metadata.
+        if !table.enable_virtual_column()
+            || (table.virtual_column_format() == VirtualColumnFormat::Variant
+                && table.is_column_oriented())
+        {
+            return (None, None);
+        }
+        let policy = table.virtual_column_layout_policy();
+        match (table.virtual_column_format(), kind) {
+            (
+                VirtualColumnFormat::Legacy,
+                MutationKind::Recluster | MutationKind::Compact | MutationKind::Refresh,
+            ) => (
+                VirtualColumnBuilder::try_create(schema, policy)
+                    .ok()
+                    .map(|b| Self::Legacy(Box::new(b))),
+                None,
+            ),
+            (VirtualColumnFormat::Variant, MutationKind::Compact | MutationKind::Recluster) => {
+                let (schema, offsets) = virtual_column_source_fields(&schema);
+                let builder = (!offsets.is_empty()).then(|| Self::Variant {
+                    schema,
+                    offsets,
+                    policy: table.virtual_layout_policy_v2(),
+                    batches: Vec::new(),
+                });
+                (builder, None)
+            }
+            _ => (
+                None,
+                JsonPathStatisticsBuilder::try_create(schema, policy).ok(),
+            ),
+        }
+    }
+
+    pub(crate) fn with_adaptive_layout(self, layout: Arc<VirtualColumnLayout>) -> Self {
+        match self {
+            Self::Legacy(builder) => Self::Legacy(Box::new(builder.with_adaptive_layout(layout))),
+            variant => variant,
+        }
+    }
+
+    pub(super) fn add_block(&mut self, block: &DataBlock) -> Result<()> {
+        match self {
+            Self::Legacy(builder) => builder.add_block(block),
+            Self::Variant {
+                offsets, batches, ..
+            } => {
+                // Pin only the Variant buffers until this output block closes.
+                let entries = offsets
+                    .iter()
+                    .map(|&i| block.get_by_offset(i).clone())
+                    .collect();
+                batches.push(DataBlock::new(entries, block.num_rows()));
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn finalize_for_table(
+        self,
+        settings: &WriteSettings,
+        location: &Location,
+        generator: &TableMetaLocationGenerator,
+        timestamps: Option<TableMetaTimestamps>,
+    ) -> Result<Option<VirtualColumnState>> {
+        let (schema, policy, batches) = match self {
+            Self::Legacy(mut builder) => {
+                return builder
+                    .finalize_for_table(settings, location, generator, timestamps)
+                    .map(Some);
+            }
+            Self::Variant {
+                schema,
+                policy,
+                batches,
+                ..
+            } => (schema, policy, batches),
+        };
+        let mut planner = VirtualColumnLayoutPlannerV2::try_create(schema.clone(), policy)?;
+        for batch in &batches {
+            planner.add_block(batch)?;
+        }
+        let Some(layout) = planner.build()? else {
+            return Ok(None);
+        };
+        let layout = Arc::new(layout);
+        let mut builder = VirtualColumnBuilderV2::try_create(schema, layout.clone())?;
+        for batch in batches {
+            builder.add_block(&batch)?;
+        }
+        let state = builder.finalize(settings, generator, timestamps)?;
+        Ok(Some(VirtualColumnState {
+            data: state.data,
+            draft_virtual_block_meta: DraftVirtualBlockMeta {
+                shredded: Some(Box::new((state.meta, layout))),
+                virtual_columns: None,
+                path_statistics: None,
+            },
+        }))
+    }
+}

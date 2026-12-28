@@ -31,6 +31,7 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::Statistics;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use parking_lot::RwLock;
 use rand::prelude::SliceRandom;
@@ -647,6 +648,8 @@ pub struct RetainedBlockMeta {
     pub top_n: Option<BlockTopN>,
     /// Local index into the enclosing container's `virtual_schemas`.
     pub virtual_schema_index: usize,
+    /// Resolved before the block loses its source segment's layout table.
+    pub virtual_layout_v2: Option<Arc<VirtualLayoutV2>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]

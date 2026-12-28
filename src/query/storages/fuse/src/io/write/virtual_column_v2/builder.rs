@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_buffer::BooleanBufferBuilder;
 use arrow_schema::SchemaRef;
 use databend_common_exception::ErrorCode;
@@ -32,14 +31,20 @@ use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
 use log::info;
 use parquet::arrow::ArrowSchemaConverter;
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_writer::ArrowWriterOptions;
+use parquet::arrow::arrow_writer::ByteArrayEncoder;
+use parquet::arrow::arrow_writer::compute_leaves;
+use parquet::arrow::arrow_writer::write_byte_array_column;
+use parquet::arrow::arrow_writer::write_leaf_column;
 use parquet::basic::Encoding;
+use parquet::basic::Type as PhysicalType;
+use parquet::column::writer::GenericColumnWriter;
+use parquet::column::writer::get_column_writer;
 use parquet::file::properties::WriterVersion;
+use parquet::file::writer::SerializedFileWriter;
 
 use super::columns::NodeColumns;
 use super::columns::TypedColumns;
-use super::columns::finish_node;
+use super::columns::drain_leaves;
 use super::columns::finish_nulls;
 use super::layout::layout_fingerprint;
 use super::leaf_meta::LeafCounts;
@@ -211,28 +216,52 @@ impl VirtualColumnBuilderV2 {
 
         // Counted before the arrays take the buffers.
         let counts = leaf_counts(&layout, &columns);
-        let options = writer_options(&schema, &layout, &columns, &counts, write_settings)?;
-        let arrays = sources
-            .into_iter()
-            .zip(schema.fields().iter())
-            .map(|(mut source, field)| {
-                let nulls = finish_nulls(&mut source.validity);
-                finish_node(
-                    &mut columns,
-                    &plan.children,
-                    source.root,
-                    field.data_type(),
-                    nulls,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        drop(columns);
-        let batch = RecordBatch::try_new(schema.clone(), arrays)?;
         let mut payload = Vec::new();
-        let mut writer = ArrowWriter::try_new_with_options(&mut payload, schema, options)?;
-        writer.write(&batch)?;
+        let mut writer = parquet_writer(
+            &mut payload,
+            &schema,
+            &layout,
+            &columns,
+            &counts,
+            write_settings,
+        )?;
+        let mut group = writer.next_row_group()?;
+        for (mut source, field) in sources.into_iter().zip(schema.fields()) {
+            drain_leaves(
+                &mut columns,
+                &plan.children,
+                source.root,
+                field,
+                finish_nulls(&mut source.validity),
+                &mut |field, array| {
+                    let leaves = compute_leaves(&field, &array)?;
+                    let [leaf] = leaves.as_slice() else {
+                        return Err(ErrorCode::Internal("Expected one projected Variant leaf"));
+                    };
+                    group
+                        .next_column_with_factory(|desc, props, pages, close| {
+                            // Match ArrowWriter's specialized encoder for strings and binary.
+                            if desc.physical_type() == PhysicalType::BYTE_ARRAY {
+                                let mut writer = GenericColumnWriter::<ByteArrayEncoder>::new(
+                                    desc, props, pages,
+                                );
+                                write_byte_array_column(&mut writer, leaf)?;
+                                close(writer.close()?)
+                            } else {
+                                let mut writer = get_column_writer(desc, props, pages);
+                                write_leaf_column(&mut writer, leaf)?;
+                                close(writer.close()?)
+                            }
+                        })?
+                        .ok_or_else(|| {
+                            ErrorCode::Internal("More Variant leaves than Parquet columns")
+                        })?;
+                    Ok(())
+                },
+            )?;
+        }
+        group.close()?;
         let file_meta = writer.close()?;
-        drop(batch);
 
         let leaves = leaf_metas(&file_meta, counts)?;
         let location =
@@ -322,14 +351,14 @@ fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts 
 }
 
 /// Use the physical descriptor rather than parsing JSON keys as dotted paths.
-/// Pass the descriptor on to ArrowWriter so it is only constructed once.
-fn writer_options(
+fn parquet_writer<'a>(
+    payload: &'a mut Vec<u8>,
     schema: &SchemaRef,
     layout: &VirtualLayoutV2,
     columns: &[NodeColumns],
     counts: &LeafCounts,
     settings: &WriteSettings,
-) -> Result<ArrowWriterOptions> {
+) -> Result<SerializedFileWriter<&'a mut Vec<u8>>> {
     let descriptor = ArrowSchemaConverter::new().convert(schema)?;
     let mut props = parquet_writer_defaults(
         settings.table_compression,
@@ -363,10 +392,11 @@ fn writer_options(
             }
         }
     }
-    Ok(ArrowWriterOptions::new()
-        .with_parquet_schema(descriptor)
-        .with_properties(props.build())
-        .with_skip_arrow_metadata(true))
+    Ok(SerializedFileWriter::new(
+        payload,
+        descriptor.root_schema_ptr(),
+        Arc::new(props.build()),
+    )?)
 }
 
 fn not_variant() -> ErrorCode {

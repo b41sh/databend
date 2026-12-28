@@ -26,6 +26,7 @@ use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsBuilderV2;
 use databend_storages_common_table_meta::meta::column_oriented_segment::*;
 use databend_storages_common_table_meta::meta::encode_column_hll;
 use databend_storages_common_table_meta::meta::merge_column_hll_mut;
@@ -57,14 +58,21 @@ impl SegmentBuilder for RowOrientedSegmentBuilder {
         additional_stats_meta: Option<AdditionalStatsMeta>,
     ) -> Result<Self::Segment> {
         let mut builder = std::mem::take(self);
+        let mut layouts = VirtualSegmentLayoutsBuilderV2::default();
+        for (block, input) in builder
+            .blocks_metas
+            .iter_mut()
+            .zip(&mut builder.virtual_inputs)
+        {
+            input.register_layout(block, &mut layouts)?;
+        }
         let virtual_schema =
             build_virtual_segment_schema(&mut builder.blocks_metas, &mut builder.virtual_inputs)?;
         let mut stat =
             super::reduce_block_metas(&builder.blocks_metas, thresholds, cluster_key_info)?;
         stat.additional_stats_meta = additional_stats_meta;
         stat.virtual_segment_schema = virtual_schema;
-        // TODO(virtual-column-v2): collect the layouts referenced by the blocks'
-        // `virtual_block_meta_v2` into `stat.virtual_layouts_v2`.
+        stat.virtual_layouts_v2 = layouts.build();
         let segment = SegmentInfo::new(builder.blocks_metas, stat);
         Ok(segment)
     }

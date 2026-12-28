@@ -70,7 +70,7 @@ use crate::io::FuseCaches;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::write::JsonPathStatisticsBuilder;
 use crate::io::write::SpatialIndexState;
-use crate::io::write::VirtualColumnBuilder;
+use crate::io::write::VirtualBlockBuilder;
 use crate::io::write::VirtualColumnState;
 use crate::io::write::WriteSettings;
 use crate::io::write::block_index::BlockIndexSpec;
@@ -160,7 +160,7 @@ pub struct BlockBuilder {
     pub ndv_columns_map: BTreeMap<FieldIndex, TableField>,
     pub top_n: Option<(BTreeMap<FieldIndex, TableField>, usize)>,
     pub block_index_specs: Vec<Arc<dyn BlockIndexSpec>>,
-    pub virtual_column_builder: Option<VirtualColumnBuilder>,
+    pub virtual_column_builder: Option<VirtualBlockBuilder>,
     pub json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     pub table_meta_timestamps: TableMetaTimestamps,
     /// Indicates whether column_hlls should be serialized into RawBlockHLL
@@ -258,27 +258,23 @@ impl BlockBuilder {
             if let Some(ref virtual_column_builder) = self.virtual_column_builder {
                 let mut virtual_column_builder = virtual_column_builder.clone();
                 virtual_column_builder.add_block(&data_block)?;
-                let virtual_column_state = virtual_column_builder.finalize_for_table(
+                virtual_column_builder.finalize_for_table(
                     &self.write_settings,
                     &block_location,
                     &self.meta_locations,
                     Some(self.table_meta_timestamps),
-                )?;
-                Some(virtual_column_state)
+                )?
             } else {
                 None
             };
-        let path_statistics = if virtual_column_state.is_some() {
-            virtual_column_state
-                .as_ref()
-                .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
-        } else if let Some(ref statistics_builder) = self.json_path_statistics_builder {
-            let mut statistics_builder = statistics_builder.clone();
-            statistics_builder.add_block(&data_block)?;
-            Some(statistics_builder.finalize())
-        } else {
-            None
-        };
+        let path_statistics =
+            if let Some(ref statistics_builder) = self.json_path_statistics_builder {
+                let mut statistics_builder = statistics_builder.clone();
+                statistics_builder.add_block(&data_block)?;
+                Some(statistics_builder.finalize())
+            } else {
+                None
+            };
 
         let row_count = data_block.num_rows() as u64;
         let col_stats = gen_columns_statistics(
@@ -408,17 +404,15 @@ impl BlockWriter {
         virtual_column_state: Option<&VirtualColumnState>,
         path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
     ) -> ExtendedBlockMeta {
-        let draft_virtual_block_meta = match (
-            virtual_column_state
-                .and_then(|state| state.draft_virtual_block_meta.virtual_columns.clone()),
-            path_statistics,
-        ) {
-            (None, None) => None,
-            (virtual_columns, path_statistics) => Some(DraftVirtualBlockMeta {
-                virtual_columns,
-                path_statistics,
-            }),
-        };
+        let draft_virtual_block_meta = virtual_column_state
+            .map(|state| state.draft_virtual_block_meta.clone())
+            .or_else(|| {
+                path_statistics.map(|stats| DraftVirtualBlockMeta {
+                    shredded: None,
+                    virtual_columns: None,
+                    path_statistics: Some(stats),
+                })
+            });
         ExtendedBlockMeta {
             block_meta,
             draft_virtual_block_meta,
@@ -602,20 +596,17 @@ impl BlockWriter {
         virtual_column_state: Option<VirtualColumnState>,
     ) -> Result<()> {
         if let Some(virtual_column_state) = virtual_column_state {
-            let Some(virtual_columns) = &virtual_column_state
-                .draft_virtual_block_meta
-                .virtual_columns
+            let Some((location, index_size)) =
+                virtual_column_state.draft_virtual_block_meta.sidecar()
             else {
                 return Ok(());
             };
-            if virtual_columns.virtual_column_size == 0 {
+            if index_size == 0 {
                 return Ok(());
             }
             let start = Instant::now();
 
-            let index_size = virtual_columns.virtual_column_size;
-            let location = &virtual_columns.virtual_location.0;
-            write_data(virtual_column_state.data, dal, location).await?;
+            write_data(virtual_column_state.data, dal, &location.0).await?;
             metrics_inc_block_virtual_column_write_nums(1);
             metrics_inc_block_virtual_column_write_bytes(index_size);
             metrics_inc_block_virtual_column_write_milliseconds(start.elapsed().as_millis() as u64);

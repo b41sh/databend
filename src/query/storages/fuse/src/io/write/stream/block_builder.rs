@@ -62,7 +62,7 @@ use crate::io::JsonPathStatisticsBuilder;
 use crate::io::SpatialIndexBuilder;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VectorIndexBuilder;
-use crate::io::VirtualColumnBuilder;
+use crate::io::VirtualBlockBuilder;
 use crate::io::WriteSettings;
 use crate::io::create_inverted_index_builders;
 use crate::io::write::BlockStatsBuilder;
@@ -182,7 +182,7 @@ pub struct StreamBlockBuilder {
     block_writer: ArrowParquetWriter,
     inverted_index_writers: Vec<(String, InvertedIndexWriter)>,
     bloom_index_builder: BloomIndexBuilder,
-    virtual_column_builder: Option<VirtualColumnBuilder>,
+    virtual_column_builder: Option<VirtualBlockBuilder>,
     json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     vector_index_builder: Option<VectorIndexBuilder>,
     spatial_index_builder: Option<SpatialIndexBuilder>,
@@ -377,26 +377,20 @@ impl StreamBlockBuilder {
             });
         }
         let virtual_column_state =
-            if let Some(ref mut virtual_column_builder) = self.virtual_column_builder {
-                let virtual_column_state = virtual_column_builder.finalize_for_table(
+            if let Some(virtual_column_builder) = self.virtual_column_builder.take() {
+                virtual_column_builder.finalize_for_table(
                     &self.properties.write_settings,
                     &block_location,
                     &self.properties.meta_locations,
                     Some(self.properties.table_meta_timestamps),
-                )?;
-                Some(virtual_column_state)
+                )?
             } else {
                 None
             };
         let path_statistics = self
             .json_path_statistics_builder
             .as_mut()
-            .map(JsonPathStatisticsBuilder::finalize)
-            .or_else(|| {
-                virtual_column_state
-                    .as_ref()
-                    .and_then(|state| state.draft_virtual_block_meta.path_statistics.clone())
-            });
+            .map(JsonPathStatisticsBuilder::finalize);
         let (col_metas, block_raw_data) =
             self.block_writer.finish(&self.properties.source_schema)?;
         let file_size = block_raw_data.len();
@@ -534,7 +528,7 @@ pub struct StreamBlockProperties {
     top_n: Option<(BTreeMap<FieldIndex, TableField>, usize)>,
     ngram_args: Vec<NgramArgs>,
     inverted_index_builders: Vec<InvertedIndexBuilder>,
-    virtual_column_builder: Option<VirtualColumnBuilder>,
+    virtual_column_builder: Option<VirtualBlockBuilder>,
     json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     table_meta_timestamps: TableMetaTimestamps,
     table_indexes: BTreeMap<String, TableIndex>,
@@ -591,7 +585,7 @@ impl StreamBlockProperties {
         let inverted_index_builders = create_inverted_index_builders(table)?;
 
         let (virtual_column_builder, json_path_statistics_builder) =
-            VirtualColumnBuilder::for_block_write(table, source_schema.clone(), kind);
+            VirtualBlockBuilder::for_block_write(table, source_schema.clone(), kind);
 
         let mut stats_columns = vec![];
         let mut distinct_columns = vec![];

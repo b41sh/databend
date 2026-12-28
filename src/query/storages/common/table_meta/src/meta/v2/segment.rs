@@ -55,6 +55,7 @@ use crate::meta::VectorColumnStatistics;
 use crate::meta::VectorDistanceType;
 use crate::meta::Versioned;
 use crate::meta::VirtualBlockMetaV2;
+use crate::meta::VirtualLayoutV2;
 use crate::meta::pack_vector_statistics;
 use crate::meta::v0;
 use crate::meta::v1;
@@ -69,6 +70,14 @@ pub struct SegmentInfo {
     pub blocks: Vec<Arc<BlockMeta>>,
     /// summary statistics
     pub summary: Statistics,
+}
+
+impl Statistics {
+    pub fn virtual_layout_for_block(&self, block: &BlockMeta) -> Option<&VirtualLayoutV2> {
+        self.virtual_layouts_v2
+            .as_ref()?
+            .layout(block.virtual_block_meta_v2.as_ref()?.layout_index)
+    }
 }
 
 impl SegmentInfo {
@@ -340,16 +349,28 @@ pub struct DraftVirtualColumnBlockMeta {
 /// Independent optional payloads produced while writing a block.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DraftVirtualBlockMeta {
+    /// In-flight only: the destination segment assigns the final layout index.
+    pub shredded: Option<Box<(VirtualBlockMetaV2, Arc<VirtualLayoutV2>)>>,
     pub virtual_columns: Option<DraftVirtualColumnBlockMeta>,
     pub path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
 }
 
 impl DraftVirtualBlockMeta {
+    pub fn sidecar(&self) -> Option<(&Location, u64)> {
+        if let Some(draft) = &self.shredded {
+            return Some((&draft.0.location, draft.0.file_size));
+        }
+        self.virtual_columns
+            .as_ref()
+            .map(|meta| (&meta.virtual_location, meta.virtual_column_size))
+    }
+
     /// Authoritative draft stating every Variant source in the block was scanned
     /// and yielded zero extractable JSON object paths (no `_vb_v2` file written).
     #[inline]
     pub fn empty_paths() -> Self {
         Self {
+            shredded: None,
             virtual_columns: None,
             path_statistics: Some(HashMap::new()),
         }
@@ -357,7 +378,8 @@ impl DraftVirtualBlockMeta {
 
     #[inline]
     pub fn is_authoritative_empty(&self) -> bool {
-        self.virtual_columns.is_none()
+        self.shredded.is_none()
+            && self.virtual_columns.is_none()
             && self.path_statistics.as_ref().is_some_and(HashMap::is_empty)
     }
 }

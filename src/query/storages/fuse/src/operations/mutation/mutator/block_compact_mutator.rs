@@ -1007,6 +1007,12 @@ impl UnitPlanner {
             let stats = segment_stats[seg].as_ref();
             RetainedBlockMeta {
                 block_meta: segments[seg].blocks[blk].clone(),
+                virtual_layout_v2: segments[seg]
+                    .info
+                    .summary
+                    .virtual_layout_for_block(&segments[seg].blocks[blk])
+                    .cloned()
+                    .map(Arc::new),
                 hll: stats.map(|s| s.hll(blk)),
                 top_n: stats.map(|s| s.top_n(blk)),
                 virtual_schema_index,

@@ -165,7 +165,9 @@ pub fn build_virtual_segment_schema(
 
     if virtual_inputs.iter().all(|input| match input {
         VirtualBlockInput::None => true,
-        VirtualBlockInput::Existing { schema } => schema.is_none(),
+        VirtualBlockInput::Existing { schema } | VirtualBlockInput::Retained { schema, .. } => {
+            schema.is_none()
+        }
         VirtualBlockInput::Draft(_) => false,
     }) {
         virtual_inputs.fill(VirtualBlockInput::None);
@@ -186,7 +188,7 @@ pub fn build_virtual_segment_schema(
                 input_schemas.push(None);
                 drafts.push(Some(draft));
             }
-            VirtualBlockInput::Existing { schema } => {
+            VirtualBlockInput::Existing { schema } | VirtualBlockInput::Retained { schema, .. } => {
                 input_schemas.push(schema);
                 drafts.push(None);
             }
@@ -708,6 +710,7 @@ mod tests {
     #[test]
     fn draft_block_materializes_direct_and_shared_paths() {
         let draft = DraftVirtualBlockMeta {
+            shredded: None,
             virtual_columns: Some(DraftVirtualColumnBlockMeta {
                 virtual_column_metas: vec![DraftVirtualColumnMeta {
                     source_column_id: 1,
@@ -883,6 +886,7 @@ mod tests {
         //    both `input_schema == None` (compacted from a pathless segment) and
         //    `input_schema == Some(...)`, and clears stale sidecars on empty drafts.
         let active_draft = DraftVirtualBlockMeta {
+            shredded: None,
             virtual_columns: Some(DraftVirtualColumnBlockMeta {
                 virtual_column_metas: vec![DraftVirtualColumnMeta {
                     source_column_id: 1,

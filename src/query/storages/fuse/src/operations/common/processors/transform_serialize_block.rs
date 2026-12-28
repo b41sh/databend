@@ -51,7 +51,7 @@ use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
-use crate::io::VirtualColumnBuilder;
+use crate::io::VirtualBlockBuilder;
 use crate::io::block_index::create_block_index_specs;
 use crate::io::block_index::create_column_group_index_specs;
 use crate::operations::common::BlockMetaIndex;
@@ -298,7 +298,7 @@ impl TransformSerializeBlock {
             create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
 
         let (virtual_column_builder, json_path_statistics_builder) =
-            VirtualColumnBuilder::for_block_write(table, source_schema.clone(), kind);
+            VirtualBlockBuilder::for_block_write(table, source_schema.clone(), kind);
         let virtual_column_builder =
             virtual_column_builder.map(|builder| match virtual_column_layout {
                 Some(layout) => builder.with_adaptive_layout(layout),
@@ -643,9 +643,8 @@ impl Processor for TransformSerializeBlock {
                 {
                     (extended_block_meta.block_meta.block_size
                         + draft_virtual_block_meta
-                            .virtual_columns
-                            .as_ref()
-                            .map(|meta| meta.virtual_column_size)
+                            .sidecar()
+                            .map(|(_, size)| size)
                             .unwrap_or_default()) as usize
                 } else {
                     extended_block_meta.block_meta.block_size as usize

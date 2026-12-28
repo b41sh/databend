@@ -175,7 +175,10 @@ impl PendingSegmentBlock {
             block_meta: block.block_meta,
             hll: block.hll,
             top_n: block.top_n,
-            virtual_input: VirtualBlockInput::Existing { schema },
+            virtual_input: VirtualBlockInput::Retained {
+                schema,
+                layout: block.virtual_layout_v2,
+            },
             merge_existing_hll: false,
         })
     }
@@ -695,10 +698,13 @@ impl TableMutationAggregator {
                     // SegmentStatistics encoding and Zstd compression are CPU-heavy. Perform them
                     // in the bounded worker pool rather than serially before the first write.
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    // New blocks have no shredded sidecar; a retained block's sidecar
-                    // cannot be resolved without its segment's layouts, so it is dropped.
-                    ctx.write_segment(new_blocks, stats, virtual_inputs, None)
-                        .await
+                    ctx.write_segment(
+                        new_blocks,
+                        stats,
+                        virtual_inputs,
+                        VirtualSegmentLayoutsBuilderV2::default(),
+                    )
+                    .await
                 });
             }
         }
@@ -1009,10 +1015,13 @@ impl TableMutationAggregator {
                         virtual_inputs.push(block.virtual_input);
                     }
                     let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    // TODO(virtual-column-v2): keep the shredded sidecars of the blocks
-                    // that compaction carries over unchanged; they are dropped for now.
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, virtual_inputs, None)
+                        .write_segment(
+                            new_blocks,
+                            stats,
+                            virtual_inputs,
+                            VirtualSegmentLayoutsBuilderV2::default(),
+                        )
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -1233,20 +1242,15 @@ impl WriteSegmentCtx {
         mut blocks: Vec<Arc<BlockMeta>>,
         stats: Option<Vec<u8>>,
         mut virtual_inputs: Vec<VirtualBlockInput>,
-        virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+        mut virtual_layouts_v2: VirtualSegmentLayoutsBuilderV2,
     ) -> Result<(Location, Statistics)> {
         let location = self
             .location_gen
             .gen_segment_info_location(self.table_meta_timestamps, false);
-        let virtual_schema = build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
-        // Every shredded sidecar must resolve in the layouts of its segment.
-        if virtual_layouts_v2.is_none() {
-            for block in &mut blocks {
-                if block.virtual_block_meta_v2.is_some() {
-                    Arc::make_mut(block).virtual_block_meta_v2 = None;
-                }
-            }
+        for (block, input) in blocks.iter_mut().zip(&mut virtual_inputs) {
+            input.register_layout(block, &mut virtual_layouts_v2)?;
         }
+        let virtual_schema = build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
         let mut new_summary =
             reduce_block_metas(&blocks, self.thresholds, self.cluster_key_info.as_ref())?;
         // A mutation carries blocks over unchanged, such as blocks written before ADD
@@ -1255,7 +1259,7 @@ impl WriteSegmentCtx {
             new_summary = summary;
         }
         new_summary.virtual_segment_schema = virtual_schema;
-        new_summary.virtual_layouts_v2 = virtual_layouts_v2;
+        new_summary.virtual_layouts_v2 = virtual_layouts_v2.build();
         if new_summary.cluster_stats.is_none()
             && let Some(cluster_key_info) = self.cluster_key_info.as_ref()
             && !self.cluster_key_exprs.is_empty()
@@ -1327,7 +1331,7 @@ fn remap_virtual_blocks_v2(
     planned_layout: Option<&VirtualLayoutV2>,
     origin_layouts: Option<&VirtualSegmentLayoutsV2>,
     schema: &TableSchemaRef,
-) -> Option<VirtualSegmentLayoutsV2> {
+) -> VirtualSegmentLayoutsBuilderV2 {
     // A limited leaf budget can exclude entire Variant sources.
     let complete = planned_layout.is_some_and(|layout| {
         let (sources, _) = virtual_column_source_fields(schema);
@@ -1338,6 +1342,10 @@ fn remap_virtual_blocks_v2(
     });
     let mut layouts = VirtualSegmentLayoutsBuilderV2::default();
     for (idx, block) in block_editor.iter_mut() {
+        // A retained block may come from a different source segment.
+        if matches!(block.virtual_input, VirtualBlockInput::Retained { .. }) {
+            continue;
+        }
         let Some(layout_index) = block
             .block_meta
             .virtual_block_meta_v2
@@ -1359,7 +1367,7 @@ fn remap_virtual_blocks_v2(
             Arc::make_mut(&mut block.block_meta).virtual_block_meta = None;
         }
     }
-    layouts.build()
+    layouts
 }
 
 fn generate_segment_stats(
@@ -1435,6 +1443,7 @@ mod tests {
             hll: None,
             top_n: None,
             virtual_input: VirtualBlockInput::Draft(DraftVirtualBlockMeta {
+                shredded: None,
                 virtual_columns: None,
                 path_statistics: None,
             }),

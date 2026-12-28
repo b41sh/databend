@@ -49,6 +49,8 @@ use crate::meta::MetaEncoding;
 use crate::meta::PartitionStatistics;
 use crate::meta::Statistics;
 use crate::meta::VirtualBlockMeta;
+use crate::meta::VirtualLayoutV2;
+use crate::meta::VirtualSegmentLayoutsBuilderV2;
 use crate::meta::VirtualSegmentSchema;
 use crate::meta::format::encode;
 use crate::meta::merge_column_statistics;
@@ -66,12 +68,45 @@ pub enum VirtualBlockInput {
     /// A newly written block whose canonical paths have not received
     /// segment-local indexes or direct column ids yet.
     Draft(DraftVirtualBlockMeta),
+    /// A compact/recluster survivor whose old layout index is segment-local.
+    Retained {
+        schema: Option<Arc<VirtualSegmentSchema>>,
+        layout: Option<Arc<VirtualLayoutV2>>,
+    },
     /// A surviving block from an existing segment. Its persisted path indexes
     /// and direct column ids must be interpreted through the original schema.
     Existing {
         /// `None` represents legacy or unavailable segment schema metadata.
         schema: Option<Arc<VirtualSegmentSchema>>,
     },
+}
+
+impl VirtualBlockInput {
+    /// Attach a newly encoded sidecar or rebase a survivor before reducing
+    /// statistics. Existing blocks and explicit REFRESH use their source segment.
+    pub fn register_layout(
+        &mut self,
+        block: &mut Arc<BlockMeta>,
+        layouts: &mut VirtualSegmentLayoutsBuilderV2,
+    ) -> Result<()> {
+        match self {
+            Self::Draft(draft) => {
+                if let Some(shredded) = draft.shredded.take() {
+                    let (meta, layout) = *shredded;
+                    Arc::make_mut(block).virtual_block_meta_v2 = Some(meta);
+                    layouts.remap_block(block, Some(&layout));
+                    if block.virtual_block_meta_v2.is_none() {
+                        return Err(ErrorCode::Internal(
+                            "Cannot register new shredded block layout",
+                        ));
+                    }
+                }
+            }
+            Self::Retained { layout, .. } => layouts.remap_block(block, layout.as_deref()),
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 pub trait SegmentBuilder: Send + Sync + 'static {

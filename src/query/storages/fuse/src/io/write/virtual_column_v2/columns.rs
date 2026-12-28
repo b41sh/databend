@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use arrow_array::Array;
 use arrow_array::ArrayRef;
 use arrow_array::BooleanArray;
 use arrow_array::LargeBinaryArray;
@@ -36,7 +37,6 @@ use arrow_buffer::OffsetBuffer;
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::DataType;
 use arrow_schema::FieldRef;
-use arrow_schema::Fields;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
@@ -442,98 +442,84 @@ impl NodeColumns {
     }
 }
 
-/// Takes the buffers of a node and its descendants into the group array of
-/// `group_type`, the struct of its `value` and `typed_value`.
-pub(super) fn finish_node(
+/// Emit one root-to-leaf projection at a time in physical schema order.
+/// Removing siblings preserves all definition and repetition levels. Ancestor
+/// nulls and list offsets are shared until the last descendant is written.
+pub(super) fn drain_leaves(
     columns: &mut [NodeColumns],
     children: &[Vec<u32>],
     node: u32,
-    group_type: &DataType,
+    field: &FieldRef,
     nulls: Option<NullBuffer>,
-) -> Result<ArrayRef> {
-    let DataType::Struct(group_fields) = group_type else {
+    emit: &mut dyn FnMut(FieldRef, ArrayRef) -> Result<()>,
+) -> Result<()> {
+    let DataType::Struct(fields) = field.data_type() else {
         return Err(invalid_schema("a node is not a struct"));
     };
-    if group_fields.len() != 2 {
+    let [value, typed] = fields.as_ref() else {
         return Err(invalid_schema("a node must have value and typed_value"));
-    }
-    let typed_field = &group_fields[1];
-    let value = columns[node as usize].value.finish_binary()?;
-    // The buffers of this node are taken first, so that its children can be
-    // finished with `columns`.
-    let typed = match &mut columns[node as usize].typed {
-        TypedColumns::Scalar(column) => Typed::Done(column.finish(typed_field.data_type())?),
-        TypedColumns::Object { validity } => Typed::Object(finish_nulls(validity)),
-        TypedColumns::List { validity, offsets } => Typed::List(
-            finish_nulls(validity),
-            OffsetBuffer::new(ScalarBuffer::from(std::mem::replace(offsets, vec![0]))),
-        ),
     };
-    let typed = match (typed, typed_field.data_type()) {
-        (Typed::Done(array), _) => array,
-        (Typed::Object(typed_nulls), DataType::Struct(fields)) => {
-            finish_object(columns, children, node, fields, typed_nulls)?
+    let mut group = |child: FieldRef, array: ArrayRef| {
+        let array = StructArray::try_new(vec![child].into(), vec![array], nulls.clone())?;
+        let projected = field
+            .as_ref()
+            .clone()
+            .with_data_type(array.data_type().clone());
+        emit(Arc::new(projected), Arc::new(array))
+    };
+    let index = node as usize;
+    group(value.clone(), columns[index].value.finish_binary()?)?;
+    match (&mut columns[index].typed, typed.data_type()) {
+        (TypedColumns::Scalar(column), ty) => group(typed.clone(), column.finish(ty)?),
+        (TypedColumns::Object { validity }, DataType::Struct(fields)) => {
+            if fields.len() != children[index].len() {
+                return Err(invalid_schema("object fields differ from the layout"));
+            }
+            let nulls = finish_nulls(validity);
+            for (&child, field) in children[index].iter().zip(fields) {
+                drain_leaves(
+                    columns,
+                    children,
+                    child,
+                    field,
+                    None,
+                    &mut |field, array| {
+                        let object =
+                            StructArray::try_new(vec![field].into(), vec![array], nulls.clone())?;
+                        let projected = typed
+                            .as_ref()
+                            .clone()
+                            .with_data_type(object.data_type().clone());
+                        group(Arc::new(projected), Arc::new(object))
+                    },
+                )?;
+            }
+            Ok(())
         }
-        (Typed::List(typed_nulls, offsets), DataType::List(element_field)) => {
-            finish_list(columns, children, node, element_field, offsets, typed_nulls)?
+        (TypedColumns::List { validity, offsets }, DataType::List(element_field)) => {
+            let &[element] = children[index].as_slice() else {
+                return Err(invalid_schema("a list must have one element node"));
+            };
+            let nulls = finish_nulls(validity);
+            let offsets = OffsetBuffer::new(ScalarBuffer::from(std::mem::take(offsets)));
+            drain_leaves(
+                columns,
+                children,
+                element,
+                element_field,
+                None,
+                &mut |field, array| {
+                    let list = ListArray::try_new(field, offsets.clone(), array, nulls.clone())?;
+                    let projected = typed
+                        .as_ref()
+                        .clone()
+                        .with_data_type(list.data_type().clone());
+                    group(Arc::new(projected), Arc::new(list))
+                },
+            )
         }
-        _ => return Err(invalid_schema("a typed value differs from the layout")),
-    };
-    Ok(Arc::new(StructArray::try_new(
-        group_fields.clone(),
-        vec![value, typed],
-        nulls,
-    )?))
-}
-
-/// The typed array of a node, or the buffers of a container whose children
-/// are still to be finished.
-enum Typed {
-    Done(ArrayRef),
-    Object(Option<NullBuffer>),
-    List(Option<NullBuffer>, OffsetBuffer<i32>),
-}
-
-fn finish_object(
-    columns: &mut [NodeColumns],
-    children: &[Vec<u32>],
-    node: u32,
-    fields: &Fields,
-    nulls: Option<NullBuffer>,
-) -> Result<ArrayRef> {
-    if fields.len() != children[node as usize].len() {
-        return Err(invalid_schema("object fields differ from the layout"));
+        _ => Err(invalid_schema("a typed value differs from the layout")),
     }
-    let arrays = children[node as usize]
-        .iter()
-        .zip(fields.iter())
-        .map(|(child, field)| finish_node(columns, children, *child, field.data_type(), None))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(StructArray::try_new(
-        fields.clone(),
-        arrays,
-        nulls,
-    )?))
-}
-
-fn finish_list(
-    columns: &mut [NodeColumns],
-    children: &[Vec<u32>],
-    node: u32,
-    element_field: &FieldRef,
-    offsets: OffsetBuffer<i32>,
-    nulls: Option<NullBuffer>,
-) -> Result<ArrayRef> {
-    let &[element] = children[node as usize].as_slice() else {
-        return Err(invalid_schema("a list must have one element node"));
-    };
-    let values = finish_node(columns, children, element, element_field.data_type(), None)?;
-    Ok(Arc::new(ListArray::try_new(
-        element_field.clone(),
-        offsets,
-        values,
-        nulls,
-    )?))
 }
 
 /// `None` if every slot is valid.
