@@ -277,9 +277,9 @@ pub async fn do_vacuum2(
         .meta_location_generator()
         .block_spatial_index_prefix();
     let mut protected_spatial_locations = HashSet::new();
-    let target_virtual_block_prefix = fuse_table
+    let virtual_prefixes = fuse_table
         .meta_location_generator()
-        .virtual_block_location_prefix();
+        .virtual_column_prefixes();
     let mut protected_virtual_locations = HashSet::new();
     for (chunk_idx, segment_chunk) in protected_segments
         .chunks(VACUUM2_SEGMENT_READ_CHUNK_SIZE)
@@ -339,12 +339,11 @@ pub async fn do_vacuum2(
                 {
                     protected_spatial_locations.insert(path.clone());
                 }
-                if let Some(virtual_block_meta) = block.virtual_block_meta.as_ref() {
-                    let path = virtual_block_meta
-                        .virtual_location
-                        .0
-                        .trim_start_matches('/');
-                    if path.starts_with(target_virtual_block_prefix) {
+                for path in block.virtual_column_locations() {
+                    if virtual_prefixes
+                        .iter()
+                        .any(|prefix| path.starts_with(*prefix))
+                    {
                         protected_virtual_locations.insert(path.to_owned());
                     }
                 }
@@ -450,19 +449,21 @@ pub async fn do_vacuum2(
             }
         },
         async {
-            if is_column_oriented {
-                Ok(0)
-            } else {
-                purge_virtual_column_objects(
-                    operator,
-                    &ctx,
-                    target_virtual_block_prefix,
-                    &protected_virtual_locations,
-                    gc_root_timestamp,
-                    gc_root_meta_ts,
-                )
-                .await
+            let mut removed = 0;
+            if !is_column_oriented {
+                for prefix in virtual_prefixes {
+                    removed += purge_virtual_column_objects(
+                        operator,
+                        &ctx,
+                        prefix,
+                        &protected_virtual_locations,
+                        gc_root_timestamp,
+                        gc_root_meta_ts,
+                    )
+                    .await?;
+                }
             }
+            Ok::<_, ErrorCode>(removed)
         },
         purge_inverted_index_dict_objects(
             operator,
@@ -797,7 +798,7 @@ async fn purge_spatial_index_objects(
     Ok(removed)
 }
 
-/// Removes virtual-column sidecar files under `_vb_v2/` not referenced by protected blocks.
+/// Removes managed virtual sidecars not referenced by protected blocks.
 ///
 /// New sidecars (`h{uuid_v7}.parquet`) carry the writer's `segment_block_timestamp` lease and
 /// are candidates once their UUID v7 timestamp precedes the GC root. Legacy non-`h` sidecars

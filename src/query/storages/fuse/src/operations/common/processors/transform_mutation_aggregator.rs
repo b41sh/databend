@@ -88,6 +88,7 @@ use crate::operations::common::SnapshotChanges;
 use crate::operations::common::SnapshotMerged;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
+use crate::operations::virtual_column_source_fields;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::cluster_stats_from_col_stats;
 use crate::statistics::prepare_cluster_key_exprs;
@@ -942,6 +943,7 @@ impl TableMutationAggregator {
                         &attached,
                         planned_layout_v2.as_deref(),
                         segment_info.summary.virtual_layouts_v2.as_ref(),
+                        &write_segment_ctx.schema,
                     );
 
                     if block_editor.is_empty() {
@@ -1324,7 +1326,16 @@ fn remap_virtual_blocks_v2(
     attached: &HashSet<BlockIndex>,
     planned_layout: Option<&VirtualLayoutV2>,
     origin_layouts: Option<&VirtualSegmentLayoutsV2>,
+    schema: &TableSchemaRef,
 ) -> Option<VirtualSegmentLayoutsV2> {
+    // A limited leaf budget can exclude entire Variant sources.
+    let complete = planned_layout.is_some_and(|layout| {
+        let (sources, _) = virtual_column_source_fields(schema);
+        sources
+            .fields()
+            .iter()
+            .all(|f| layout.source(f.column_id()).is_some())
+    });
     let mut layouts = VirtualSegmentLayoutsBuilderV2::default();
     for (idx, block) in block_editor.iter_mut() {
         let Some(layout_index) = block
@@ -1335,12 +1346,18 @@ fn remap_virtual_blocks_v2(
         else {
             continue;
         };
-        let layout = if attached.contains(idx) {
+        let refreshed = attached.contains(idx);
+        let layout = if refreshed {
             planned_layout
         } else {
             origin_layouts.and_then(|origin| origin.layout(layout_index))
         };
         layouts.remap_block(&mut block.block_meta, layout);
+        // Remapping can reject an invalid sidecar. Retire V1 only after success,
+        // keeping the old schema input for remapping path statistics.
+        if refreshed && complete && block.block_meta.virtual_block_meta_v2.is_some() {
+            Arc::make_mut(&mut block.block_meta).virtual_block_meta = None;
+        }
     }
     layouts.build()
 }

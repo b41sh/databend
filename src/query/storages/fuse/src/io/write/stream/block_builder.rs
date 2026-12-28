@@ -590,32 +590,8 @@ impl StreamBlockProperties {
 
         let inverted_index_builders = create_inverted_index_builders(table)?;
 
-        // Recluster/compact/refresh materialize virtual columns and reuse the
-        // path frequencies collected by VirtualColumnBuilder. Other mutations
-        // only collect JSON path statistics.
         let (virtual_column_builder, json_path_statistics_builder) =
-            if table.enable_virtual_column() {
-                match kind {
-                    MutationKind::Recluster | MutationKind::Compact | MutationKind::Refresh => (
-                        VirtualColumnBuilder::try_create(
-                            source_schema.clone(),
-                            table.virtual_column_layout_policy(),
-                        )
-                        .ok(),
-                        None,
-                    ),
-                    _ => (
-                        None,
-                        JsonPathStatisticsBuilder::try_create(
-                            source_schema.clone(),
-                            table.virtual_column_layout_policy(),
-                        )
-                        .ok(),
-                    ),
-                }
-            } else {
-                (None, None)
-            };
+            VirtualColumnBuilder::for_block_write(table, source_schema.clone(), kind);
 
         let mut stats_columns = vec![];
         let mut distinct_columns = vec![];

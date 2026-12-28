@@ -78,7 +78,15 @@ impl TableMetaFunc for FuseBlock {
             ),
             TableField::new(
                 "virtual_column_size",
-                TableDataType::Nullable(Box::new(TableDataType::Number(NumberDataType::UInt64))),
+                TableDataType::Number(NumberDataType::UInt64).wrap_nullable(),
+            ),
+            TableField::new(
+                "virtual_column_v1_size",
+                TableDataType::Number(NumberDataType::UInt64).wrap_nullable(),
+            ),
+            TableField::new(
+                "virtual_column_v2_size",
+                TableDataType::Number(NumberDataType::UInt64).wrap_nullable(),
             ),
         ])
     }
@@ -105,6 +113,8 @@ impl TableMetaFunc for FuseBlock {
         let mut vector_index_size = Vec::with_capacity(len);
         let mut spatial_index_size = Vec::with_capacity(len);
         let mut virtual_column_size = Vec::with_capacity(len);
+        let mut virtual_column_v1_size = Vec::with_capacity(len);
+        let mut virtual_column_v2_size = Vec::with_capacity(len);
 
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
 
@@ -135,7 +145,10 @@ impl TableMetaFunc for FuseBlock {
                     ngram_index_size.push(block.ngram_filter_index_size);
                     vector_index_size.push(block.vector_index_size);
                     spatial_index_size.push(block.spatial_index_size);
-                    virtual_column_size.push(
+                    virtual_column_size.push(block.virtual_column_size());
+                    virtual_column_v2_size
+                        .push(block.virtual_block_meta_v2.as_ref().map(|m| m.file_size));
+                    virtual_column_v1_size.push(
                         block
                             .virtual_block_meta
                             .as_ref()
@@ -165,6 +178,8 @@ impl TableMetaFunc for FuseBlock {
                 UInt64Type::from_opt_data(vector_index_size).into(),
                 UInt64Type::from_opt_data(spatial_index_size).into(),
                 UInt64Type::from_opt_data(virtual_column_size).into(),
+                UInt64Type::from_opt_data(virtual_column_v1_size).into(),
+                UInt64Type::from_opt_data(virtual_column_v2_size).into(),
             ],
             num_rows,
         ))

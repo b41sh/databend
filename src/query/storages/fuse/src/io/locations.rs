@@ -188,6 +188,14 @@ impl TableMetaLocationGenerator {
         &self.virtual_variant_block_location_prefix
     }
 
+    /// Both immutable sidecar formats follow the same writer lease and GC rules.
+    pub fn virtual_column_prefixes(&self) -> [&str; 2] {
+        [
+            self.virtual_block_location_prefix(),
+            self.virtual_variant_block_location_prefix(),
+        ]
+    }
+
     pub fn segment_location_prefix(&self) -> &str {
         &self.segment_info_location_prefix
     }
@@ -399,7 +407,6 @@ impl TableMetaLocationGenerator {
 
     /// Generates an immutable shredded Variant sidecar location under this table's own
     /// storage prefix, as [`Self::gen_table_virtual_block_location`] does for `_vb_v2`.
-    // TODO(virtual-column-v2): vacuum the `_vb_variant/` sidecars.
     pub fn gen_table_virtual_variant_block_location(
         &self,
         table_meta_timestamps: Option<TableMetaTimestamps>,

@@ -464,11 +464,13 @@ pub fn reduce_block_metas<T: Borrow<BlockMeta>>(
             index_size += size;
             spatial_index_size += size;
         }
-        if let Some(virtual_block_meta) = &b.virtual_block_meta {
-            index_size += virtual_block_meta.virtual_column_size;
-            virtual_column_size += virtual_block_meta.virtual_column_size;
+        if let Some(size) = b.virtual_column_size() {
+            index_size += size;
+            virtual_column_size += size;
             virtual_block_count += 1;
-            virtual_col_stats.push(&virtual_block_meta.virtual_column_metas);
+        }
+        if let Some(meta) = &b.virtual_block_meta {
+            virtual_col_stats.push(&meta.virtual_column_metas);
         }
         if thresholds.is_full(b.size())
             || effective_cluster_level(
@@ -490,12 +492,14 @@ pub fn reduce_block_metas<T: Borrow<BlockMeta>>(
     let merged_partition_stats = validate_segment_partition_statistics(
         partition_stats.into_iter().map(|stats| stats.as_ref()),
     )?;
-    let merged_virtual_col_stats = if block_count > 0 && virtual_block_count == block_count {
-        let virtual_col_stats = generate_virtual_column_statistics(&virtual_col_stats);
-        Some(virtual_col_stats)
-    } else {
-        None
-    };
+    // Legacy min/max statistics are valid only with legacy coverage of every block.
+    let merged_virtual_col_stats =
+        if block_count > 0 && virtual_col_stats.len() as u64 == block_count {
+            let virtual_col_stats = generate_virtual_column_statistics(&virtual_col_stats);
+            Some(virtual_col_stats)
+        } else {
+            None
+        };
     let merged_virtual_block_count = Option::from(virtual_block_count).filter(|&x| x > 0);
 
     let bloom_index_size = Option::from(bloom_index_size).filter(|&x| x > 0);

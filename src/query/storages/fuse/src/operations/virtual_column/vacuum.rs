@@ -260,15 +260,17 @@ pub async fn cleanup_vacuum_virtual_column_files(
     };
     operator.remove_all(&v1_prefix).await?;
 
-    // List candidate `_vb_v2` objects BEFORE reloading the latest table snapshot
+    // List both managed sidecar prefixes BEFORE reloading the latest table snapshot
     // graph (`T_list <= T_snapshot`) and apply the same writer-lease filter used by
     // lock-free vacuum so concurrent uncommitted INSERT statements (`acquire_commit_lock = false`)
     // never lose their freshly uploaded sidecars.
     let mut all_virtual_locations = Vec::new();
-    let v2_prefix = fuse_table
+    for prefix in fuse_table
         .meta_location_generator()
-        .virtual_block_location_prefix();
-    collect_virtual_locations(&operator, v2_prefix, &mut all_virtual_locations).await?;
+        .virtual_column_prefixes()
+    {
+        collect_virtual_locations(&operator, prefix, &mut all_virtual_locations).await?;
+    }
     cleanup_unreferenced_virtual_column_v2_files(ctx, fuse_table, all_virtual_locations).await
 }
 
@@ -296,15 +298,8 @@ async fn collect_referenced_virtual_locations(
             .await?;
         for segment in segments {
             for block_meta in segment?.block_metas()?.into_iter() {
-                if let Some(virtual_block_meta) = &block_meta.virtual_block_meta {
-                    let virtual_location = virtual_block_meta
-                        .virtual_location
-                        .0
-                        .trim_start_matches('/');
-                    if !virtual_location.is_empty() {
-                        referenced_virtual_locations.insert(virtual_location.to_string());
-                    }
-                }
+                referenced_virtual_locations
+                    .extend(block_meta.virtual_column_locations().map(str::to_owned));
             }
         }
     }
@@ -343,7 +338,7 @@ async fn prepare_vacuum_virtual_column_mutations(
     fuse_table: &FuseTable,
     latest_snapshot: Arc<TableSnapshot>,
 ) -> Result<(Vec<MutationLogEntry>, u64)> {
-    let detach_disabled_v2 = !fuse_table.enable_virtual_column();
+    let disabled = !fuse_table.enable_virtual_column();
     let segments_io =
         SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), fuse_table.schema());
     let policy = CachePolicy::READ_ONLY.at_most(ctx.cache_policy());
@@ -375,8 +370,14 @@ async fn prepare_vacuum_virtual_column_mutations(
                             &vbm.virtual_location.0,
                         )
                 });
-                let clear_disabled = detach_disabled_v2
+                let detach_variant = disabled
+                    && block_meta
+                        .virtual_block_meta_v2
+                        .as_ref()
+                        .is_some_and(|meta| meta.authoritative_sources.is_empty());
+                let clear_disabled = disabled
                     && (block_meta.virtual_block_meta.is_some()
+                        || detach_variant
                         || block_meta.virtual_path_statistics.is_some());
                 if !is_legacy && !clear_disabled {
                     continue;
@@ -387,8 +388,11 @@ async fn prepare_vacuum_virtual_column_mutations(
 
                 let mut new_block_meta = Arc::unwrap_or_clone(block_meta);
                 new_block_meta.virtual_block_meta = None;
-                if detach_disabled_v2 {
+                if disabled {
                     new_block_meta.virtual_path_statistics = None;
+                }
+                if detach_variant {
+                    new_block_meta.virtual_block_meta_v2 = None;
                 }
 
                 // `TableMutationAggregator::inherit_existing_on_refresh` preserves existing

@@ -33,6 +33,7 @@ use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
+use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnBlockMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
@@ -42,6 +43,7 @@ use jsonb::LeafSpan;
 use log::debug;
 use log::info;
 
+use super::JsonPathStatisticsBuilder;
 use super::columnar_tape::PathTape;
 use super::parquet_sink::write_streaming_virtual_sidecar;
 use super::path_trie::JsonbPathTrie;
@@ -50,9 +52,11 @@ use super::path_trie::visit_raw_jsonb_object_leaves;
 use super::variant_column::clamp_policy_limit;
 use super::variant_column::extract_variant_fields;
 use super::variant_column::fast_variant_column;
+use crate::FuseTable;
 use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
 use crate::io::TableMetaLocationGenerator;
+use crate::io::VirtualColumnFormat;
 use crate::io::VirtualColumnLayoutPolicy;
 use crate::io::write::WriteSettings;
 
@@ -100,6 +104,32 @@ pub struct VirtualColumnBuilder {
 }
 
 impl VirtualColumnBuilder {
+    /// Shredded sidecars require a segment layout, planned by REFRESH. Block
+    /// writers only collect path statistics for those tables, even on compaction.
+    pub(crate) fn for_block_write(
+        table: &FuseTable,
+        schema: TableSchemaRef,
+        kind: MutationKind,
+    ) -> (Option<Self>, Option<JsonPathStatisticsBuilder>) {
+        if !table.enable_virtual_column() {
+            return (None, None);
+        }
+        let policy = table.virtual_column_layout_policy();
+        if table.virtual_column_format() == VirtualColumnFormat::Legacy
+            && matches!(
+                kind,
+                MutationKind::Recluster | MutationKind::Compact | MutationKind::Refresh
+            )
+        {
+            (Self::try_create(schema, policy).ok(), None)
+        } else {
+            (
+                None,
+                JsonPathStatisticsBuilder::try_create(schema, policy).ok(),
+            )
+        }
+    }
+
     pub fn try_create(
         schema: TableSchemaRef,
         policy: VirtualColumnLayoutPolicy,

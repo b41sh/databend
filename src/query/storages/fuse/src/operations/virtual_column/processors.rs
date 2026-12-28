@@ -359,10 +359,16 @@ impl AsyncTransform for WriteVirtualColumnTransform {
         if !(draft_virtual_block_meta.is_authoritative_empty()
             && built.block_meta.has_authoritative_empty_virtual_paths())
         {
+            let mut block_meta = Arc::unwrap_or_clone(built.block_meta);
+            // A successful legacy rebuild supersedes the shredded sidecar.
+            // Otherwise the reader would still prefer the old layout.
+            if draft_virtual_block_meta.virtual_columns.is_some() {
+                block_meta.virtual_block_meta_v2 = None;
+            }
             entries.push(MutationLogEntry::ReplacedBlock {
                 index: built.index,
                 block_meta: Arc::new(ExtendedBlockMeta {
-                    block_meta: Arc::unwrap_or_clone(built.block_meta),
+                    block_meta,
                     draft_virtual_block_meta: Some(draft_virtual_block_meta),
                     column_hlls: None,
                     column_top_n: None,

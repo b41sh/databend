@@ -501,6 +501,27 @@ pub struct BlockMeta {
 }
 
 impl BlockMeta {
+    /// Count both files on blocks written before a format migration completed.
+    pub fn virtual_column_size(&self) -> Option<u64> {
+        match (&self.virtual_block_meta, &self.virtual_block_meta_v2) {
+            (None, None) => None,
+            (legacy, variant) => Some(
+                legacy.as_ref().map_or(0, |m| m.virtual_column_size)
+                    + variant.as_ref().map_or(0, |m| m.file_size),
+            ),
+        }
+    }
+
+    /// All referenced sidecars, including the format not selected by the reader.
+    pub fn virtual_column_locations(&self) -> impl Iterator<Item = &str> {
+        self.virtual_block_meta
+            .iter()
+            .map(|m| &m.virtual_location.0)
+            .chain(self.virtual_block_meta_v2.iter().map(|m| &m.location.0))
+            .map(|path| path.trim_start_matches('/'))
+            .filter(|path| !path.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         row_count: u64,

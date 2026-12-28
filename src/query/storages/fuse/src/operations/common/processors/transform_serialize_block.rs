@@ -51,7 +51,6 @@ use crate::FuseTable;
 use crate::io::BlockBuilder;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
-use crate::io::JsonPathStatisticsBuilder;
 use crate::io::VirtualColumnBuilder;
 use crate::io::block_index::create_block_index_specs;
 use crate::io::block_index::create_column_group_index_specs;
@@ -298,36 +297,13 @@ impl TransformSerializeBlock {
         let block_index_specs =
             create_block_index_specs(table, source_schema.clone(), vector_build_threshold)?;
 
-        // Recluster/compact/refresh materialize virtual columns and reuse the
-        // path frequencies collected by VirtualColumnBuilder. Other mutations
-        // only collect JSON path statistics.
         let (virtual_column_builder, json_path_statistics_builder) =
-            if table.enable_virtual_column() {
-                match kind {
-                    MutationKind::Recluster | MutationKind::Compact | MutationKind::Refresh => (
-                        VirtualColumnBuilder::try_create(
-                            source_schema.clone(),
-                            table.virtual_column_layout_policy(),
-                        )
-                        .map(|builder| match &virtual_column_layout {
-                            Some(layout) => builder.with_adaptive_layout(layout.clone()),
-                            None => builder,
-                        })
-                        .ok(),
-                        None,
-                    ),
-                    _ => (
-                        None,
-                        JsonPathStatisticsBuilder::try_create(
-                            source_schema.clone(),
-                            table.virtual_column_layout_policy(),
-                        )
-                        .ok(),
-                    ),
-                }
-            } else {
-                (None, None)
-            };
+            VirtualColumnBuilder::for_block_write(table, source_schema.clone(), kind);
+        let virtual_column_builder =
+            virtual_column_builder.map(|builder| match virtual_column_layout {
+                Some(layout) => builder.with_adaptive_layout(layout),
+                None => builder,
+            });
         let serialize_hll = if matches!(
             kind,
             MutationKind::Insert
