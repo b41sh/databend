@@ -16,6 +16,7 @@ mod null_only;
 mod parquet_reader;
 mod plan_eval;
 mod shared_map;
+mod typed_scalar_v2;
 mod virtual_column_reader;
 mod virtual_column_reader_v2;
 

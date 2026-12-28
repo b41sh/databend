@@ -85,6 +85,7 @@ use parquet::arrow::parquet_to_arrow_field_levels;
 use parquet::basic::Compression as ParquetCompression;
 
 use super::VirtualColumnReader;
+use super::typed_scalar_v2::read_typed_scalar;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::RowGroupImplBuilder;
 use crate::io::write::VIRTUAL_V2_ELEMENT;
@@ -290,7 +291,14 @@ fn group_type(
     }
     let node_children = &children[index as usize];
     let typed = match &node.shape {
-        VirtualNodeShapeV2::Scalar(kind) if node.read_typed => Some(virtual_v2_typed_data_type(kind)),
+        // Keep the on-disk STRING annotation, but decode directly into the
+        // view representation used by Databend's StringColumn.
+        VirtualNodeShapeV2::Scalar(VirtualTypedKindV2::String) if node.read_typed => {
+            Some(ArrowDataType::Utf8View)
+        }
+        VirtualNodeShapeV2::Scalar(kind) if node.read_typed => {
+            Some(virtual_v2_typed_data_type(kind))
+        }
         VirtualNodeShapeV2::Object if !node_children.is_empty() => {
             let fields = node_children
                 .iter()
@@ -394,8 +402,8 @@ impl DecodedSidecarV2 {
         self.num_rows
     }
 
-    /// Return a nullable String directly when possible, otherwise a nullable
-    /// Variant for the caller's usual cast. Missing paths are SQL NULL.
+    /// Return a nullable typed column when its cast is equivalent to casting
+    /// the original Variant. Missing paths are SQL NULL.
     pub(super) fn eval_path(
         &self,
         root: u32,
@@ -408,15 +416,13 @@ impl DecodedSidecarV2 {
             .ok_or_else(|| invalid_plan("a source root was not decoded"))?;
         let steps = key_paths.as_key_paths().paths;
         let path = ResolvedPath::new(&root.node, &steps);
-        if target_type.remove_nullable().is_string()
-            && path.lookups.is_empty()
+        if path.lookups.is_empty()
             && let Some(node) = path.target
-            && let DecodedTyped::Scalar(VirtualTypedKindV2::String, array) = &node.typed
+            && let DecodedTyped::Scalar(kind, array) = &node.typed
             && node.residual().is_none()
+            && let Some(column) = read_typed_scalar(kind, array, target_type.remove_nullable_ref())?
         {
-            // Parquet definition levels make missing object fields null in the
-            // leaf. Keep the source SQL NULL mask as in the Variant path.
-            let column = Column::from_arrow_rs(array.clone(), &DataType::String.wrap_nullable())?;
+            // Definition levels cover missing object fields; also preserve SQL NULL roots.
             return Ok(column.wrap_nullable(root.nulls.clone().map(Bitmap::from_null_buffer)));
         }
         let mut builder = BinaryColumnBuilder::with_capacity(self.num_rows, 0);
@@ -664,7 +670,7 @@ fn write_scalar(
             jsonb::write_jsonb_to(out, |writer| writer.boolean(value))
         }
         VirtualTypedKindV2::String => {
-            let value = array.as_string_opt::<i64>().ok_or_else(mismatch)?.value(row);
+            let value = array.as_string_view_opt().ok_or_else(mismatch)?.value(row);
             jsonb::write_jsonb_to(out, |writer| writer.string(value))
         }
         VirtualTypedKindV2::Binary => {
