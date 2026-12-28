@@ -23,18 +23,21 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableSchemaRef;
+use databend_storages_common_blocks::parquet_string_encoding;
+use databend_storages_common_blocks::parquet_writer_defaults;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
 use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualLeafMetasV2;
+use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
+use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
 use log::info;
+use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
-use parquet::file::metadata::ParquetMetaData;
-use parquet::file::properties::EnabledStatistics;
-use parquet::file::properties::WriterProperties;
+use parquet::basic::Encoding;
 
 use super::columns::NodeColumns;
+use super::columns::TypedColumns;
 use super::columns::finish_node;
 use super::columns::finish_nulls;
 use super::layout::layout_fingerprint;
@@ -207,6 +210,7 @@ impl VirtualColumnBuilderV2 {
 
         // Counted before the arrays take the buffers.
         let counts = leaf_counts(&layout, &columns);
+        let options = writer_options(&schema, &layout, &columns, &counts, write_settings)?;
         let arrays = sources
             .into_iter()
             .zip(schema.fields().iter())
@@ -223,22 +227,16 @@ impl VirtualColumnBuilderV2 {
             .collect::<Result<Vec<_>>>()?;
         drop(columns);
         let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-        let (payload, file_meta) = write_parquet(schema, &batch, write_settings)?;
+        let mut payload = Vec::new();
+        let mut writer = ArrowWriter::try_new_with_options(&mut payload, schema, options)?;
+        writer.write(&batch)?;
+        let file_meta = writer.close()?;
         drop(batch);
 
         let leaves = leaf_metas(&file_meta, counts)?;
         let location =
             location_generator.gen_table_virtual_variant_block_location(table_meta_timestamps);
         let file_size = payload.len() as u64;
-        print_sidecar_schema(
-            &location,
-            rows,
-            fallback_rows,
-            file_size,
-            &layout,
-            &file_meta,
-            &leaves,
-        );
         info!(
             "Generated shredded virtual column sidecar {}: rows={}, unshredded_rows={}, leaves={}, bytes={}",
             location, rows, fallback_rows, layout.leaf_count, file_size
@@ -322,99 +320,50 @@ fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts 
     }
 }
 
-/// Writes `batch` as a Parquet file of one row group, without statistics or
-/// the Arrow schema, which the layout determines.
-fn write_parquet(
-    schema: SchemaRef,
-    batch: &RecordBatch,
-    write_settings: &WriteSettings,
-) -> Result<(Vec<u8>, ParquetMetaData)> {
-    let mut properties = WriterProperties::builder()
-        .set_compression(write_settings.table_compression.into())
-        .set_max_row_group_row_count(Some(usize::MAX))
-        .set_statistics_enabled(EnabledStatistics::None)
-        .set_bloom_filter_enabled(false)
-        .set_dictionary_enabled(write_settings.enable_parquet_dictionary);
-    if let Some(rows) = write_settings.data_page_rows {
-        properties = properties.set_data_page_row_count_limit(rows);
-    }
-    if let Some(bytes) = write_settings.data_page_bytes {
-        properties = properties.set_data_page_size_limit(bytes);
-    }
-    let options = ArrowWriterOptions::new()
-        .with_properties(properties.build())
-        .with_skip_arrow_metadata(true);
-    let mut payload = Vec::new();
-    let mut writer = ArrowWriter::try_new_with_options(&mut payload, schema, options)?;
-    writer.write(batch)?;
-    let file_meta = writer.close()?;
-    Ok((payload, file_meta))
-}
-
-// Temporary VC_DIAG: prints the physical Parquet schema of a sidecar and the
-// type and size of every leaf column chunk.
-fn print_sidecar_schema(
-    location: &str,
-    rows: u64,
-    fallback_rows: u64,
-    file_size: u64,
+/// Use the physical descriptor rather than parsing JSON keys as dotted paths.
+/// Pass the descriptor on to ArrowWriter so it is only constructed once.
+fn writer_options(
+    schema: &SchemaRef,
     layout: &VirtualLayoutV2,
-    file_meta: &ParquetMetaData,
-    leaves: &VirtualLeafMetasV2,
-) {
-    use std::fmt::Write as _;
-
-    let mut schema = Vec::new();
-    parquet::schema::printer::print_schema(&mut schema, file_meta.file_metadata().schema());
-    // The layout node, leaf kind and node shape of every leaf ordinal.
-    let mut owners = vec![None; layout.leaf_count as usize];
-    for (id, node) in layout.nodes.iter().enumerate() {
-        owners[node.value_leaf as usize] = Some((id, "value", &node.shape));
-        if let Some(leaf) = node.typed_value_leaf {
-            owners[leaf as usize] = Some((id, "typed_value", &node.shape));
+    columns: &[NodeColumns],
+    counts: &LeafCounts,
+    settings: &WriteSettings,
+) -> Result<ArrowWriterOptions> {
+    let descriptor = ArrowSchemaConverter::new().convert(schema)?;
+    let mut props = parquet_writer_defaults(
+        settings.table_compression,
+        settings.enable_parquet_dictionary,
+        settings.data_page_rows,
+        settings.data_page_bytes,
+    );
+    for (node, column) in layout.nodes.iter().zip(columns) {
+        if settings.enable_parquet_dictionary && column.value.high_cardinality() {
+            let path = descriptor.column(node.value_leaf as usize).path().clone();
+            props = props.set_column_dictionary_enabled(path, false);
         }
-    }
-    let mut lines = String::new();
-    let (mut value_bytes, mut typed_value_bytes) = (0, 0);
-    let (mut compressed_total, mut uncompressed_total) = (0, 0);
-    for (ordinal, column) in file_meta.row_group(0).columns().iter().enumerate() {
-        let descr = column.column_descr();
-        let (node, kind, shape) = match owners.get(ordinal).copied().flatten() {
-            Some((node, kind, shape)) => (Some(node), kind, Some(shape)),
-            None => (None, "unknown", None),
+        let (Some(leaf), VirtualNodeShapeV2::Scalar(kind), TypedColumns::Scalar(values)) =
+            (node.typed_value_leaf, &node.shape, &column.typed)
+        else {
+            continue;
         };
-        let compressed = column.compressed_size();
-        let uncompressed = column.uncompressed_size();
-        compressed_total += compressed;
-        uncompressed_total += uncompressed;
-        match kind {
-            "value" => value_bytes += compressed,
-            _ => typed_value_bytes += compressed,
+        let path = descriptor.column(leaf as usize).path().clone();
+        if matches!(kind, VirtualTypedKindV2::String) {
+            props =
+                parquet_string_encoding(props, path.clone(), settings.string_dictionary_page_size);
         }
-        let _ = writeln!(
-            lines,
-            "  leaf={ordinal} path={} node={node:?} kind={kind} shape={shape:?} physical={:?} logical={:?} max_def={} max_rep={} num_values={} non_null={} compressed={compressed} uncompressed={uncompressed} encodings={:?}",
-            column.column_path().string(),
-            column.column_type(),
-            descr.logical_type_ref(),
-            descr.max_def_level(),
-            descr.max_rep_level(),
-            column.num_values(),
-            leaves
-                .non_null_counts
-                .get(ordinal)
-                .copied()
-                .unwrap_or_default(),
-            column.encodings().collect::<Vec<_>>(),
-        );
+        if settings.enable_parquet_dictionary && values.high_cardinality() {
+            props = props.set_column_dictionary_enabled(path.clone(), false);
+            // A span of at most 31 bits bounds the packed delta width to
+            // 32 bits even for unsorted rows. Leave wide random IDs plain.
+            if counts.has_narrow_integer_range(leaf) {
+                props = props.set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
+            }
+        }
     }
-    // println!(
-    //    "[VC_DIAG] v2_sidecar_schema location={location} rows={rows} unshredded_rows={fallback_rows} nodes={} leaves={} file_size={file_size} compressed_total={compressed_total} uncompressed_total={uncompressed_total} value_compressed={value_bytes} typed_value_compressed={typed_value_bytes} footer_and_other={}\n{}{lines}",
-    //    layout.nodes.len(),
-    //    layout.leaf_count,
-    //    file_size as i64 - compressed_total,
-    //    String::from_utf8_lossy(&schema),
-    //);
+    Ok(ArrowWriterOptions::new()
+        .with_parquet_schema(descriptor)
+        .with_properties(props.build())
+        .with_skip_arrow_metadata(true))
 }
 
 fn not_variant() -> ErrorCode {

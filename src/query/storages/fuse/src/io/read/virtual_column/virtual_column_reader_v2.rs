@@ -122,7 +122,6 @@ impl VirtualColumnReader {
             .await;
         match units {
             Ok(units) => {
-                self.print_sidecar_io("v2", &plan.location, &ranges, &units);
                 for (id, range) in &ranges {
                     if !units.cached.contains_key(id) {
                         Profile::record_usize_profile(

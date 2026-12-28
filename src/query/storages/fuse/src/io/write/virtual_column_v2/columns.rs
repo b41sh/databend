@@ -44,6 +44,8 @@ use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::number::F64;
+use databend_common_storage::MetaHLL;
+use databend_storages_common_blocks::high_cardinality;
 use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
 use jsonb::LeafSpan;
@@ -105,6 +107,19 @@ impl BytesColumn {
 
     pub(super) fn non_null(&self) -> u64 {
         self.non_null
+    }
+
+    pub(super) fn high_cardinality(&self) -> bool {
+        if self.non_null == 0 {
+            return false;
+        }
+        let mut ndv = MetaHLL::new();
+        for (row, offsets) in self.offsets.windows(2).enumerate() {
+            if self.validity.get_bit(row) {
+                ndv.add_object(&self.data[offsets[0] as usize..offsets[1] as usize]);
+            }
+        }
+        high_cardinality(ndv.count() as u64, self.non_null as usize)
     }
 
     fn finish_binary(&mut self) -> Result<ArrayRef> {
@@ -219,6 +234,33 @@ impl ScalarColumn {
         self.non_null
     }
 
+    /// Use the leaf's own population, not the root row count: lists can
+    /// expand the row count and optional fields can be very sparse.
+    pub(super) fn high_cardinality(&self) -> bool {
+        if self.non_null == 0 {
+            return false;
+        }
+        fn estimate(values: impl Iterator<Item = impl std::hash::Hash>) -> u64 {
+            let mut ndv = MetaHLL::new();
+            for value in values {
+                ndv.add_object(&value);
+            }
+            ndv.count() as u64
+        }
+        let valid = |i| self.validity.get_bit(i);
+        let ndv = match &self.values {
+            ScalarValues::Bytes(values) => return values.high_cardinality(),
+            ScalarValues::Boolean(_) => return false,
+            ScalarValues::Int32(values) => estimate(valid_values(values, valid)),
+            ScalarValues::Int64(values) => estimate(valid_values(values, valid)),
+            ScalarValues::Int128(values) => estimate(valid_values(values, valid)),
+            ScalarValues::Float64(values) => {
+                estimate(valid_values(values, valid).map(f64::to_bits))
+            }
+        };
+        high_cardinality(ndv, self.non_null as usize)
+    }
+
     fn finish(&mut self, data_type: &DataType) -> Result<ArrayRef> {
         let nulls = finish_nulls(&mut self.validity);
         Ok(match &mut self.values {
@@ -228,8 +270,11 @@ impl ScalarColumn {
                 _ => values.finish_binary()?,
             },
             ScalarValues::Int32(values) => Arc::new(
-                PrimitiveArray::<Date32Type>::new(ScalarBuffer::from(std::mem::take(values)), nulls)
-                    .with_data_type(data_type.clone()),
+                PrimitiveArray::<Date32Type>::new(
+                    ScalarBuffer::from(std::mem::take(values)),
+                    nulls,
+                )
+                .with_data_type(data_type.clone()),
             ),
             ScalarValues::Int64(values) => {
                 let values = ScalarBuffer::from(std::mem::take(values));
@@ -269,7 +314,11 @@ impl ScalarColumn {
         let valid = |index: usize| self.validity.get_bit(index);
         match (&self.kind, &self.values) {
             (VirtualTypedKindV2::Boolean, ScalarValues::Boolean(values)) => {
-                let (min, max) = bounds((0..values.len()).filter(|i| valid(*i)).map(|i| values.get_bit(i)))?;
+                let (min, max) = bounds(
+                    (0..values.len())
+                        .filter(|i| valid(*i))
+                        .map(|i| values.get_bit(i)),
+                )?;
                 Some((Scalar::Boolean(min), Scalar::Boolean(max)))
             }
             (VirtualTypedKindV2::Date, ScalarValues::Int32(values)) => {
@@ -337,7 +386,9 @@ pub(super) enum TypedColumns {
     Scalar(ScalarColumn),
     /// Whether the value at each slot is an object, whose fields are the
     /// children of the node.
-    Object { validity: BooleanBufferBuilder },
+    Object {
+        validity: BooleanBufferBuilder,
+    },
     /// Whether the value at each slot is an array, and the end of its
     /// elements in the element node.
     List {
@@ -358,7 +409,9 @@ pub(super) struct NodeColumns {
 impl NodeColumns {
     pub(super) fn new(shape: &VirtualNodeShapeV2) -> Self {
         let typed = match shape {
-            VirtualNodeShapeV2::Scalar(kind) => TypedColumns::Scalar(ScalarColumn::new(kind.clone())),
+            VirtualNodeShapeV2::Scalar(kind) => {
+                TypedColumns::Scalar(ScalarColumn::new(kind.clone()))
+            }
             VirtualNodeShapeV2::Object => TypedColumns::Object {
                 validity: BooleanBufferBuilder::new(0),
             },
@@ -456,7 +509,11 @@ fn finish_object(
         .zip(fields.iter())
         .map(|(child, field)| finish_node(columns, children, *child, field.data_type(), None))
         .collect::<Result<Vec<_>>>()?;
-    Ok(Arc::new(StructArray::try_new(fields.clone(), arrays, nulls)?))
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        arrays,
+        nulls,
+    )?))
 }
 
 fn finish_list(
@@ -483,6 +540,30 @@ fn finish_list(
 pub(super) fn finish_nulls(validity: &mut BooleanBufferBuilder) -> Option<NullBuffer> {
     let nulls = NullBuffer::new(validity.finish());
     (nulls.null_count() > 0).then_some(nulls)
+}
+
+#[test]
+fn dictionary_cardinality_ignores_missing_rows() {
+    let mut strings = BytesColumn::new();
+    let mut integers = ScalarColumn::new(VirtualTypedKindV2::Int64);
+    for _ in 0..4096 {
+        strings.push_null();
+        integers.push_null();
+    }
+    assert!(!strings.high_cardinality());
+    assert!(!integers.high_cardinality());
+    for i in 0..1024_i64 {
+        strings.push(&i.to_le_bytes());
+        integers.push(TypedValue::Int64(i), &[]).unwrap();
+    }
+    assert!(strings.high_cardinality());
+    assert!(integers.high_cardinality());
+    for _ in 0..4096 {
+        strings.push(b"");
+        integers.push(TypedValue::Int64(0), &[]).unwrap();
+    }
+    assert!(!strings.high_cardinality());
+    assert!(!integers.high_cardinality());
 }
 
 fn invalid_schema(message: &str) -> ErrorCode {

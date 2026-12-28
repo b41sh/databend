@@ -28,6 +28,7 @@ use parquet::basic::Encoding;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
+use parquet::file::properties::WriterPropertiesBuilder;
 use parquet::file::properties::WriterVersion;
 use parquet::schema::types::ColumnPath;
 
@@ -145,7 +146,54 @@ pub fn blocks_to_parquet_with_stats(
     writer.finish()
 }
 
-/// Create writer properties, optionally disabling dictionaries for high-cardinality columns.
+/// Common Fuse page, compression and dictionary defaults for a single row group.
+pub fn parquet_writer_defaults(
+    compression: TableCompression,
+    enable_dictionary: bool,
+    data_page_rows: Option<usize>,
+    data_page_bytes: Option<usize>,
+) -> WriterPropertiesBuilder {
+    let mut builder = WriterProperties::builder()
+        .set_compression(compression.into())
+        // use `usize::MAX` to effectively limit the number of row groups to 1
+        .set_max_row_group_row_count(Some(usize::MAX))
+        .set_encoding(Encoding::PLAIN)
+        .set_statistics_enabled(EnabledStatistics::None)
+        .set_bloom_filter_enabled(false)
+        .set_dictionary_enabled(enable_dictionary);
+    if enable_dictionary {
+        builder = builder
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
+    }
+
+    if let Some(rows) = data_page_rows {
+        builder = builder.set_data_page_row_count_limit(rows);
+    }
+    if let Some(bytes) = data_page_bytes {
+        builder = builder.set_data_page_size_limit(bytes);
+    }
+
+    builder
+}
+
+pub fn high_cardinality(ndv: u64, values: usize) -> bool {
+    values > 0 && ndv as f64 / values as f64 > HIGH_CARDINALITY_RATIO_THRESHOLD
+}
+
+/// Keep the same length-first fallback and dictionary limit for nested strings.
+pub fn parquet_string_encoding(
+    builder: WriterPropertiesBuilder,
+    path: ColumnPath,
+    dictionary_page_size: Option<usize>,
+) -> WriterPropertiesBuilder {
+    let builder = builder.set_column_encoding(path.clone(), STRING_ENCODING);
+    match dictionary_page_size {
+        Some(limit) => builder.set_column_dictionary_page_size_limit(path, limit),
+        None => builder,
+    }
+}
+
 pub fn build_parquet_writer_properties(
     compression: TableCompression,
     enable_dictionary: bool,
@@ -157,42 +205,26 @@ pub fn build_parquet_writer_properties(
     data_page_bytes: Option<usize>,
     string_dictionary_page_size: Option<usize>,
 ) -> WriterProperties {
-    let mut builder = WriterProperties::builder()
-        .set_compression(compression.into())
-        // use `usize::MAX` to effectively limit the number of row groups to 1
-        .set_max_row_group_row_count(Some(usize::MAX))
-        .set_encoding(Encoding::PLAIN)
-        .set_statistics_enabled(EnabledStatistics::None)
-        .set_bloom_filter_enabled(false)
-        .set_key_value_metadata(metadata);
-
-    if let Some(rows) = data_page_rows {
-        builder = builder.set_data_page_row_count_limit(rows);
-    }
-    if let Some(bytes) = data_page_bytes {
-        builder = builder.set_data_page_size_limit(bytes);
-    }
-
-    // The pages a string column falls back to once its dictionary is full are string encoded,
-    // which a read of only the lengths of its values decompresses from the page start.
+    let mut builder = parquet_writer_defaults(
+        compression,
+        enable_dictionary,
+        data_page_rows,
+        data_page_bytes,
+    )
+    .set_key_value_metadata(metadata);
     let string_columns = string_columns(table_schema);
     for (column_id, components) in table_schema_arrow_leaf_paths(table_schema) {
         if !string_columns.contains(&column_id) {
             continue;
         }
-        let path = ColumnPath::from(components);
-        builder = builder.set_column_encoding(path.clone(), STRING_ENCODING);
-        if let Some(limit) = string_dictionary_page_size {
-            builder = builder.set_column_dictionary_page_size_limit(path, limit);
-        }
+        builder = parquet_string_encoding(
+            builder,
+            ColumnPath::from(components),
+            string_dictionary_page_size,
+        );
     }
 
     if enable_dictionary {
-        // Enable dictionary for all columns
-        builder = builder
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_dictionary_enabled(true)
-            .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
         let leaf_fields = table_schema.leaf_fields();
         if leaf_fields
             .iter()
@@ -222,20 +254,16 @@ pub fn build_parquet_writer_properties(
         if let Some(cols_stats) = cols_stats {
             // Disable dictionary of columns that have high cardinality
             for (column_id, components) in table_schema_arrow_leaf_paths(table_schema) {
-                if let Some(ndv) = cols_stats.column_ndv(&column_id) {
-                    if num_rows > 0
-                        && (ndv as f64 / num_rows as f64) > HIGH_CARDINALITY_RATIO_THRESHOLD
-                    {
-                        builder = builder
-                            .set_column_dictionary_enabled(ColumnPath::from(components), false);
-                    }
+                if let Some(ndv) = cols_stats.column_ndv(&column_id)
+                    && high_cardinality(ndv, num_rows)
+                {
+                    builder =
+                        builder.set_column_dictionary_enabled(ColumnPath::from(components), false);
                 }
             }
         }
-        builder.build()
-    } else {
-        builder.set_dictionary_enabled(false).build()
     }
+    builder.build()
 }
 
 /// Provides per column NDV statistics

@@ -17,6 +17,7 @@
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
+use databend_common_expression::types::NumberScalar;
 use databend_storages_common_table_meta::meta::VirtualLeafMetasV2;
 use databend_storages_common_table_meta::meta::VirtualTypedLeafStatsV2;
 use parquet::file::metadata::ParquetMetaData;
@@ -31,6 +32,19 @@ pub(super) struct LeafCounts {
     /// holds JSON nulls.
     pub(super) typed_stats: Vec<(u32, Scalar, Scalar, bool)>,
     pub(super) json_null_only: Vec<u32>,
+}
+
+impl LeafCounts {
+    pub(super) fn has_narrow_integer_range(&self, leaf: u32) -> bool {
+        let Ok(index) = self.typed_stats.binary_search_by_key(&leaf, |s| s.0) else {
+            return false;
+        };
+        let (_, min, max, _) = &self.typed_stats[index];
+        matches!((min, max), (
+            Scalar::Number(NumberScalar::Int64(lo)),
+            Scalar::Number(NumberScalar::Int64(hi)),
+        ) if lo.abs_diff(*hi) <= i32::MAX as u64)
+    }
 }
 
 /// The leaf metadata of a sidecar of a single row group, whose columns are
