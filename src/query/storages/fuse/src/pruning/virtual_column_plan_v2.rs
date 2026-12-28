@@ -29,6 +29,7 @@ use std::collections::HashSet;
 
 use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_expression::ColumnId;
+use databend_common_expression::TableDataType;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_pruner::VirtualBlockReadPlanV2;
 use databend_storages_common_pruner::VirtualReadNodeV2;
@@ -57,21 +58,23 @@ pub(super) fn plan_virtual_block_v2<'a>(
 ) -> Option<VirtualBlockMetaIndex> {
     let meta = block_meta.virtual_block_meta_v2.as_ref()?;
     let layout = layouts.layout(meta.layout_index)?;
-    if let Err(err) = meta.validate(layouts, block_meta.row_count) {
-        warn!(
-            "Ignore the shredded virtual column sidecar {} of block {}: {}",
-            meta.location.0, block_meta.location.0, err
-        );
-        return None;
-    }
-    let ranges = meta.leaves.ranges().ok()?;
-    //print_block_meta_v2(block_meta, meta);
+    let ranges = meta
+        .validated_ranges(layout, block_meta.row_count)
+        .inspect_err(|err| {
+            warn!(
+                "Ignore the shredded virtual column sidecar {} of block {}: {}",
+                meta.location.0, block_meta.location.0, err
+            );
+        })
+        .ok()?;
+    // print_block_meta_v2(block_meta, meta);
     let children = node_children(layout);
     // Values of a source that could not be shredded are stored whole at its root.
     let unshredded = meta.unshredded_rows.is_none_or(|rows| rows > 0);
 
     let mut read_value = vec![false; layout.nodes.len()];
     let mut read_subtree = vec![false; layout.nodes.len()];
+    let mut typed_only = vec![false; layout.nodes.len()];
     // The root node of the source of each field, or `None` if no leaf can
     // hold its path, which is then NULL in every row.
     let mut answered = BTreeMap::new();
@@ -101,8 +104,23 @@ pub(super) fn plan_virtual_block_v2<'a>(
         }
         match rest.first() {
             None => {
-                read_subtree[node as usize] = true;
-                reads = true;
+                // Keep casts separate from raw Variant and parent projections:
+                // the latter still need the residual, in either field order.
+                let id = node as usize;
+                if let Some(leaf) = layout.nodes[id].typed_value_leaf
+                    && cast_maps_json_null_to_sql_null(&field.data_type)
+                    && meta.leaves.residual_is_json_null(leaf)
+                {
+                    // The typed leaf is already NULL on every JSON-null row.
+                    // If empty, only ancestor fallbacks can produce a value.
+                    if meta.leaves.non_null_counts[leaf as usize] > 0 {
+                        typed_only[id] = true;
+                        reads = true;
+                    }
+                } else {
+                    read_subtree[id] = true;
+                    reads = true;
+                }
             }
             Some(step) if value_may_hold(layout, meta, unshredded, node, step, false) => {
                 read_value[node as usize] = true;
@@ -125,7 +143,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
         }
     }
     let mut included: Vec<bool> = (0..layout.nodes.len())
-        .map(|id| read_value[id] || read_subtree[id])
+        .map(|id| read_value[id] || read_subtree[id] || typed_only[id])
         .collect();
     for id in (0..layout.nodes.len()).rev() {
         if included[id]
@@ -137,10 +155,6 @@ pub(super) fn plan_virtual_block_v2<'a>(
     let mut plan_index = vec![None; layout.nodes.len()];
     let mut nodes = Vec::new();
     let mut leaves = Vec::new();
-    // Temporary VC_DIAG: map the projected ranges back to physical Parquet leaves.
-    let mut leaf_details = Vec::new();
-    let mut value_bytes = 0;
-    let mut typed_value_bytes = 0;
     for (id, node) in layout.nodes.iter().enumerate() {
         if !included[id] {
             continue;
@@ -162,13 +176,11 @@ pub(super) fn plan_virtual_block_v2<'a>(
             }
             VirtualPathStepV2::ListElement => VirtualReadStepV2::ListElement,
         };
-        let read_typed = read_subtree[id] && matches!(node.shape, VirtualNodeShapeV2::Scalar(_));
+        let read_typed = typed_only[id]
+            || (read_subtree[id] && matches!(node.shape, VirtualNodeShapeV2::Scalar(_)));
         // A `value` leaf without a value in the block is not read, unless the
         // node would then read no leaf.
-        let reads_below = read_typed
-            || children[id]
-                .iter()
-                .any(|child| included[*child as usize]);
+        let reads_below = read_typed || children[id].iter().any(|child| included[*child as usize]);
         let node_read_value = (read_value[id] || read_subtree[id])
             && (meta.leaves.non_null_counts[node.value_leaf as usize] > 0 || !reads_below);
         if node_read_value {
@@ -176,22 +188,6 @@ pub(super) fn plan_virtual_block_v2<'a>(
         }
         if read_typed {
             leaves.push(ranges.get(node.typed_value_leaf? as usize)?.clone());
-        }
-        for (kind, leaf) in [
-            ("value", Some(node.value_leaf).filter(|_| node_read_value)),
-            ("typed_value", node.typed_value_leaf.filter(|_| read_typed)),
-        ] {
-            let Some(leaf) = leaf else { continue };
-            let ordinal = leaf as usize;
-            let range = &ranges[ordinal];
-            let bytes = range.end - range.start;
-            let non_null = meta.leaves.non_null_counts[ordinal];
-            leaf_details.push((nodes.len(), parent, kind, leaf, range.start, bytes, non_null));
-            if kind == "value" {
-                value_bytes += bytes;
-            } else {
-                typed_value_bytes += bytes;
-            }
         }
         plan_index[id] = Some(nodes.len() as u32);
         nodes.push(VirtualReadNodeV2 {
@@ -209,19 +205,6 @@ pub(super) fn plan_virtual_block_v2<'a>(
             None => Some((query_column_id, None)),
         })
         .collect::<Option<BTreeMap<_, _>>>()?;
-    let node_steps = nodes
-        .iter()
-        .map(|node| (&node.step, &node.shape, node.read_value))
-        .collect::<Vec<_>>();
-    //println!(
-    //    "[VC_DIAG] v2_plan block={} sidecar={} compression={:?} unshredded_rows={:?} residual_key_hashes={:?} any_key_nodes={:?} fields(query_column_id,root)={fields:?} value_bytes={value_bytes} typed_value_bytes={typed_value_bytes} nodes(step,shape,read_value)={node_steps:?} leaves(node,parent,kind,ordinal,offset,bytes,non_null)={leaf_details:?}",
-    //    block_meta.location.0,
-    //    meta.location.0,
-    //    meta.compression,
-    //    meta.unshredded_rows,
-    //    meta.residual_key_hashes.as_ref().map(|keys| keys.key_hash_count()),
-    //    meta.residual_key_hashes.as_ref().map(|keys| &keys.any_key_nodes),
-    //);
 
     Some(VirtualBlockMetaIndex {
         ignored_source_column_ids: ignorable_source_column_ids
@@ -332,6 +315,21 @@ pub(super) fn print_segment_layouts_v2(summary: &Statistics, layouts: &VirtualSe
 /// block metadata before compressing it.
 fn vc_diag_encoded_len<T: serde::Serialize>(value: &T) -> usize {
     encode(&MetaEncoding::MessagePack, value).map_or(0, |bytes| bytes.len())
+}
+
+fn cast_maps_json_null_to_sql_null(target: &TableDataType) -> bool {
+    matches!(
+        target.remove_nullable(),
+        TableDataType::Boolean
+            | TableDataType::String
+            | TableDataType::Binary
+            | TableDataType::Number(_)
+            | TableDataType::Decimal(_)
+            | TableDataType::Date
+            | TableDataType::Timestamp
+            | TableDataType::TimestampTz
+            | TableDataType::Interval
+    )
 }
 
 fn node_children(layout: &VirtualLayoutV2) -> Vec<Vec<u32>> {

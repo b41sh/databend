@@ -60,6 +60,7 @@ use super::plan_eval::collect_shared_slots;
 use super::plan_eval::eval_read_plan;
 use super::plan_eval::read_direct_slot;
 use super::plan_eval::validate_read_plan;
+use super::virtual_column_reader_v2::ProjectedSchemaV2;
 use super::virtual_column_reader_v2::decode_sidecar_v2;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::FieldLevelsCache;
@@ -76,6 +77,7 @@ type VirtualSchemaCacheKey = (Vec<(ColumnId, String, TableDataType)>, Vec<Column
 /// files, avoiding rebuilding wide Arrow/Parquet schemas and field levels on every block.
 #[derive(Default)]
 pub struct VirtualParquetSchemaCache {
+    shredded: Vec<Arc<ProjectedSchemaV2>>,
     entries: Vec<(
         VirtualSchemaCacheKey,
         Arc<ParquetReadSchema>,
@@ -84,6 +86,20 @@ pub struct VirtualParquetSchemaCache {
 }
 
 impl VirtualParquetSchemaCache {
+    pub(super) fn projected_v2(
+        &mut self,
+        plan: &VirtualBlockReadPlanV2,
+    ) -> Result<Arc<ProjectedSchemaV2>> {
+        if let Some(schema) = self.shredded.iter().find(|s| s.nodes == plan.nodes) {
+            return Ok(schema.clone());
+        }
+        let schema = Arc::new(ProjectedSchemaV2::try_new(plan)?);
+        if self.shredded.len() < MAX_VIRTUAL_SCHEMA_CACHE_ENTRIES {
+            self.shredded.push(schema.clone());
+        }
+        Ok(schema)
+    }
+
     fn get_or_try_init(
         &mut self,
         schema: &TableSchema,
@@ -273,7 +289,7 @@ impl VirtualColumnReader {
                     .enumerate()
                     .map(|(id, slot)| (id, slot.offset, slot.len, &slot.data_type, slot.num_values))
                     .collect::<Vec<_>>();
-                //println!(
+                // println!(
                 //    "[VC_DIAG] v1_plan query_id={} sidecar={virtual_loc} compression={:?} fields={:?} slots(id,offset,bytes,type,num_values)={slots:?}",
                 //    self.ctx.get_id(),
                 //    self.compression,
@@ -341,7 +357,7 @@ impl VirtualColumnReader {
             .values()
             .map(|chunk| chunk.len())
             .sum();
-        //println!(
+        // println!(
         //    "[VC_DIAG] sidecar_io query_id={} format={format} sidecar={location} ranges={} selected_bytes={} cache_hit_bytes={cache_hit_bytes} cache_miss_bytes={cache_miss_bytes} merged_buffer_bytes={merged_buffer_bytes}",
         //    self.ctx.get_id(),
         //    ranges.len(),
@@ -371,7 +387,7 @@ impl VirtualColumnReader {
         source_schema: &DataSchema,
         virtual_data: Option<VirtualBlockReadResult>,
         row_selection: Option<RowSelection>,
-        schema_cache: Option<&mut VirtualParquetSchemaCache>,
+        mut schema_cache: Option<&mut VirtualParquetSchemaCache>,
     ) -> Result<DataBlock> {
         GlobalIORuntime::debug_assert_not_on_io_runtime("virtual column deserialize");
         let has_row_selection = row_selection.is_some();
@@ -399,6 +415,7 @@ impl VirtualColumnReader {
                     &virtual_data.data,
                     virtual_data.num_rows,
                     row_selection.clone(),
+                    schema_cache.as_deref_mut(),
                 )?;
                 if decoded.num_rows() != data_block.num_rows() {
                     return Err(ErrorCode::Internal(format!(

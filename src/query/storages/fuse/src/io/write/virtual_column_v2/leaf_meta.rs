@@ -30,11 +30,15 @@ pub(super) struct LeafCounts {
     /// nothing but JSON nulls, if anything, sorted by leaf, with whether it
     /// holds JSON nulls.
     pub(super) typed_stats: Vec<(u32, Scalar, Scalar, bool)>,
+    pub(super) json_null_only: Vec<u32>,
 }
 
 /// The leaf metadata of a sidecar of a single row group, whose columns are
 /// the leaves of its layout in order.
-pub(super) fn leaf_metas(file_meta: &ParquetMetaData, counts: LeafCounts) -> Result<VirtualLeafMetasV2> {
+pub(super) fn leaf_metas(
+    file_meta: &ParquetMetaData,
+    counts: LeafCounts,
+) -> Result<VirtualLeafMetasV2> {
     let [row_group] = file_meta.row_groups() else {
         return Err(ErrorCode::ParquetFileInvalid(format!(
             "A virtual column sidecar must have one row group, but has {}",
@@ -76,15 +80,18 @@ pub(super) fn leaf_metas(file_meta: &ParquetMetaData, counts: LeafCounts) -> Res
         offsets: (!contiguous).then_some(starts),
         lens,
         non_null_counts: counts.non_null,
+        json_null_only: counts.json_null_only,
         typed_stats: counts
             .typed_stats
             .into_iter()
-            .map(|(leaf, min, max, residual_json_nulls)| VirtualTypedLeafStatsV2 {
-                leaf,
-                min,
-                max,
-                residual_json_nulls,
-            })
+            .map(
+                |(leaf, min, max, residual_json_nulls)| VirtualTypedLeafStatsV2 {
+                    leaf,
+                    min,
+                    max,
+                    residual_json_nulls,
+                },
+            )
             .collect(),
     })
 }

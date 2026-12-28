@@ -155,7 +155,9 @@ impl VirtualColumnBuilderV2 {
             let entry = block.get_by_offset(source.offset);
             if let Some((column, validity)) = fast_variant_column(entry) {
                 for (row, doc) in column.iter().enumerate() {
-                    let doc = validity.is_none_or(|validity| validity.get_bit(row)).then_some(doc);
+                    let doc = validity
+                        .is_none_or(|validity| validity.get_bit(row))
+                        .then_some(doc);
                     rows.add(source, doc, 1)?;
                 }
             } else if let BlockEntry::Const(scalar, _, len) = entry {
@@ -225,9 +227,18 @@ impl VirtualColumnBuilderV2 {
         drop(batch);
 
         let leaves = leaf_metas(&file_meta, counts)?;
-        let location = location_generator.gen_table_virtual_variant_block_location(table_meta_timestamps);
+        let location =
+            location_generator.gen_table_virtual_variant_block_location(table_meta_timestamps);
         let file_size = payload.len() as u64;
-        print_sidecar_schema(&location, rows, fallback_rows, file_size, &layout, &file_meta, &leaves);
+        print_sidecar_schema(
+            &location,
+            rows,
+            fallback_rows,
+            file_size,
+            &layout,
+            &file_meta,
+            &leaves,
+        );
         info!(
             "Generated shredded virtual column sidecar {}: rows={}, unshredded_rows={}, leaves={}, bytes={}",
             location, rows, fallback_rows, layout.leaf_count, file_size
@@ -286,22 +297,28 @@ impl SourceRows<'_> {
 fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts {
     let mut non_null = vec![0; layout.leaf_count as usize];
     let mut typed_stats = Vec::new();
+    let mut json_null_only = Vec::new();
     for (node, columns) in layout.nodes.iter().zip(columns) {
         let residual = columns.value.non_null();
         non_null[node.value_leaf as usize] = residual;
         if let Some(leaf) = node.typed_value_leaf {
             non_null[leaf as usize] = columns.typed_non_null().unwrap_or(0);
-            if columns.residual_non_json_null == 0
-                && let Some((min, max)) = columns.typed_min_max()
-            {
-                typed_stats.push((leaf, min, max, residual > 0));
+            if columns.residual_non_json_null == 0 {
+                if let Some((min, max)) = columns.typed_min_max() {
+                    typed_stats.push((leaf, min, max, residual > 0));
+                } else if residual > 0 {
+                    // Strings and all-null batches may have no min/max.
+                    json_null_only.push(leaf);
+                }
             }
         }
     }
     typed_stats.sort_by_key(|(leaf, ..)| *leaf);
+    json_null_only.sort_unstable();
     LeafCounts {
         non_null,
         typed_stats,
+        json_null_only,
     }
 }
 
@@ -383,11 +400,15 @@ fn print_sidecar_schema(
             descr.max_def_level(),
             descr.max_rep_level(),
             column.num_values(),
-            leaves.non_null_counts.get(ordinal).copied().unwrap_or_default(),
+            leaves
+                .non_null_counts
+                .get(ordinal)
+                .copied()
+                .unwrap_or_default(),
             column.encodings().collect::<Vec<_>>(),
         );
     }
-    //println!(
+    // println!(
     //    "[VC_DIAG] v2_sidecar_schema location={location} rows={rows} unshredded_rows={fallback_rows} nodes={} leaves={} file_size={file_size} compressed_total={compressed_total} uncompressed_total={uncompressed_total} value_compressed={value_bytes} typed_value_compressed={typed_value_bytes} footer_and_other={}\n{}{lines}",
     //    layout.nodes.len(),
     //    layout.leaf_count,

@@ -78,13 +78,16 @@ use jsonb::keypath::KeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use log::warn;
 use parquet::arrow::ArrowSchemaConverter;
+use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReader;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::arrow::parquet_to_arrow_field_levels;
 use parquet::basic::Compression as ParquetCompression;
+use parquet::schema::types::SchemaDescPtr;
 
 use super::VirtualColumnReader;
+use super::VirtualParquetSchemaCache;
 use super::typed_scalar_v2::read_typed_scalar;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::RowGroupImplBuilder;
@@ -177,12 +180,55 @@ enum DecodedTyped {
     },
 }
 
+/// Only the ordered projection determines the schema. Ranges, compression,
+/// row selection and field IDs remain specific to each block.
+pub(super) struct ProjectedSchemaV2 {
+    pub(super) nodes: Vec<VirtualReadNodeV2>,
+    children: Vec<Vec<u32>>,
+    roots: Vec<u32>,
+    arrow: Arc<Schema>,
+    parquet: SchemaDescPtr,
+    levels: FieldLevels,
+}
+
+impl ProjectedSchemaV2 {
+    pub(super) fn try_new(plan: &VirtualBlockReadPlanV2) -> Result<Self> {
+        let children = plan_children(&plan.nodes);
+        let mut roots = Vec::new();
+        let mut fields = Vec::new();
+        for (index, node) in plan.nodes.iter().enumerate() {
+            if node.parent.is_some() {
+                continue;
+            }
+            let VirtualReadStepV2::Source(id) = node.step else {
+                return Err(invalid_plan("a root is not a source"));
+            };
+            roots.push(index as u32);
+            let ty = group_type(plan, &children, index as u32)?;
+            fields.push(Field::new(id.to_string(), ty, true));
+        }
+        let arrow = Arc::new(Schema::new(fields));
+        let parquet = Arc::new(ArrowSchemaConverter::new().convert(&arrow)?);
+        let levels =
+            parquet_to_arrow_field_levels(&parquet, ProjectionMask::all(), Some(arrow.fields()))?;
+        Ok(Self {
+            nodes: plan.nodes.clone(),
+            children,
+            roots,
+            arrow,
+            parquet,
+            levels,
+        })
+    }
+}
+
 /// Decodes the leaves of `plan` in `data`, keeping the rows of `selection`.
 pub(super) fn decode_sidecar_v2(
     plan: &VirtualBlockReadPlanV2,
     data: &BlockReadResult,
     num_rows: usize,
     selection: Option<RowSelection>,
+    cache: Option<&mut VirtualParquetSchemaCache>,
 ) -> Result<DecodedSidecarV2> {
     // No leaf is read when no queried path can have a value in the block.
     if plan.nodes.is_empty() {
@@ -191,33 +237,18 @@ pub(super) fn decode_sidecar_v2(
             num_rows: selection.as_ref().map_or(num_rows, RowSelection::row_count),
         });
     }
-    let children = plan_children(&plan.nodes);
-    let roots = plan
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| node.parent.is_none())
-        .map(|(index, node)| {
-            let name = match node.step {
-                VirtualReadStepV2::Source(column_id) => column_id.to_string(),
-                _ => return Err(invalid_plan("a root is not a source")),
-            };
-            Ok((
-                index as u32,
-                Field::new(name, group_type(plan, &children, index as u32)?, true),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let schema = Schema::new(roots.iter().map(|(_, field)| field.clone()).collect::<Vec<_>>());
-    let parquet_schema = Arc::new(ArrowSchemaConverter::new().convert(&schema)?);
-    if parquet_schema.num_columns() != plan.leaves.len() {
+    let schema = match cache {
+        Some(cache) => cache.projected_v2(plan)?,
+        None => Arc::new(ProjectedSchemaV2::try_new(plan)?),
+    };
+    if schema.parquet.num_columns() != plan.leaves.len() {
         return Err(invalid_plan("the leaves differ from the nodes"));
     }
 
     let column_chunks = data.columns_chunks()?;
     let mut row_group = RowGroupImplBuilder::new(
         num_rows,
-        &parquet_schema,
+        &schema.parquet,
         ParquetCompression::from(plan.compression),
     );
     for leaf in 0..plan.leaves.len() {
@@ -228,21 +259,16 @@ pub(super) fn decode_sidecar_v2(
         row_group.add_column_chunk(leaf, chunk.clone());
     }
     let row_group = row_group.build();
-    let field_levels = parquet_to_arrow_field_levels(
-        &parquet_schema,
-        ProjectionMask::all(),
-        Some(schema.fields()),
-    )?;
     let out_rows = selection.as_ref().map_or(num_rows, RowSelection::row_count);
     let mut reader = ParquetRecordBatchReader::try_new_with_row_groups(
-        &field_levels,
+        &schema.levels,
         &row_group,
         out_rows.max(1),
         selection,
     )?;
     let batch = match reader.next() {
         Some(batch) => batch?,
-        None => RecordBatch::new_empty(Arc::new(schema.clone())),
+        None => RecordBatch::new_empty(schema.arrow.clone()),
     };
     if reader.next().is_some() {
         return Err(ErrorCode::Internal(
@@ -250,14 +276,14 @@ pub(super) fn decode_sidecar_v2(
         ));
     }
 
-    let mut decoded = HashMap::with_capacity(roots.len());
-    for ((index, _), column) in roots.iter().zip(batch.columns()) {
+    let mut decoded = HashMap::with_capacity(schema.roots.len());
+    for (index, column) in schema.roots.iter().zip(batch.columns()) {
         let group = column
             .as_struct_opt()
             .ok_or_else(|| invalid_plan("a root is not a struct"))?;
         decoded.insert(*index, DecodedRoot {
             nulls: group.nulls().cloned(),
-            node: decode_node(plan, &children, *index, group)?,
+            node: decode_node(plan, &schema.children, *index, group)?,
         });
     }
     Ok(DecodedSidecarV2 {
@@ -287,7 +313,11 @@ fn group_type(
     let node = &plan.nodes[index as usize];
     let mut fields = Vec::with_capacity(2);
     if node.read_value {
-        fields.push(Field::new(VIRTUAL_V2_VALUE, ArrowDataType::LargeBinary, true));
+        fields.push(Field::new(
+            VIRTUAL_V2_VALUE,
+            ArrowDataType::LargeBinary,
+            true,
+        ));
     }
     let node_children = &children[index as usize];
     let typed = match &node.shape {
@@ -315,7 +345,11 @@ fn group_type(
             let &[element] = node_children.as_slice() else {
                 return Err(invalid_plan("a list must have one element node"));
             };
-            let element = Field::new(VIRTUAL_V2_ELEMENT, group_type(plan, children, element)?, false);
+            let element = Field::new(
+                VIRTUAL_V2_ELEMENT,
+                group_type(plan, children, element)?,
+                false,
+            );
             Some(ArrowDataType::List(Arc::new(element)))
         }
         _ => None,
@@ -520,7 +554,11 @@ impl<'a> ResolvedPath<'a> {
                 let offsets = array.value_offsets();
                 let (start, end) = (offsets[row] as i64, offsets[row + 1] as i64);
                 let index = i64::from(*index);
-                let position = if index < 0 { end + index } else { start + index };
+                let position = if index < 0 {
+                    end + index
+                } else {
+                    start + index
+                };
                 if !(start..end).contains(&position) {
                     return Ok(false);
                 }
@@ -587,10 +625,16 @@ fn write_object(
                 start = end;
             })
             .map_err(jsonb_error)?
-            .ok_or_else(|| ErrorCode::BadBytes("The residual of a shredded object is not an object"))?;
+            .ok_or_else(|| {
+                ErrorCode::BadBytes("The residual of a shredded object is not an object")
+            })?;
     }
-    let mut merged: Vec<(&str, Range<usize>)> = Vec::with_capacity(members.len() + residual_keys.len());
-    let (mut shredded, mut unshredded) = (members.into_iter().peekable(), residual_keys.iter().peekable());
+    let mut merged: Vec<(&str, Range<usize>)> =
+        Vec::with_capacity(members.len() + residual_keys.len());
+    let (mut shredded, mut unshredded) = (
+        members.into_iter().peekable(),
+        residual_keys.iter().peekable(),
+    );
     loop {
         let take_unshredded = match (shredded.peek(), unshredded.peek()) {
             (Some((left, _)), Some((right, _))) => left.as_bytes() > right.as_bytes(),
@@ -674,7 +718,10 @@ fn write_scalar(
             jsonb::write_jsonb_to(out, |writer| writer.string(value))
         }
         VirtualTypedKindV2::Binary => {
-            let value = array.as_binary_opt::<i64>().ok_or_else(mismatch)?.value(row);
+            let value = array
+                .as_binary_opt::<i64>()
+                .ok_or_else(mismatch)?
+                .value(row);
             jsonb::write_jsonb_to(out, |writer| writer.binary(value))
         }
         // A non-negative integer was a UInt64, as the Jsonb encoder writes zero.
@@ -743,9 +790,13 @@ fn is_valid(nulls: Option<&NullBuffer>, row: usize) -> bool {
 }
 
 fn jsonb_error(err: jsonb::Error) -> ErrorCode {
-    ErrorCode::BadBytes(format!("Invalid Jsonb in a shredded virtual sidecar: {err}"))
+    ErrorCode::BadBytes(format!(
+        "Invalid Jsonb in a shredded virtual sidecar: {err}"
+    ))
 }
 
 fn invalid_plan(message: &str) -> ErrorCode {
-    ErrorCode::Internal(format!("Invalid shredded virtual column read plan: {message}"))
+    ErrorCode::Internal(format!(
+        "Invalid shredded virtual column read plan: {message}"
+    ))
 }

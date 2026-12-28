@@ -259,17 +259,23 @@ impl VirtualResidualKeysV2 {
         if !(1..self.key_hash_count())
             .all(|index| self.key_hash_at(index - 1) < self.key_hash_at(index))
         {
-            return Err(invalid_block_meta("residual key hashes are not sorted and unique"));
+            return Err(invalid_block_meta(
+                "residual key hashes are not sorted and unique",
+            ));
         }
         if !self.any_key_nodes.windows(2).all(|pair| pair[0] < pair[1]) {
-            return Err(invalid_block_meta("residual key nodes are not sorted and unique"));
+            return Err(invalid_block_meta(
+                "residual key nodes are not sorted and unique",
+            ));
         }
         if !self
             .any_key_nodes
             .iter()
             .all(|node| layout.node(*node).map(|n| &n.shape) == Some(&VirtualNodeShapeV2::Object))
         {
-            return Err(invalid_block_meta("residual keys of a node that is not an object"));
+            return Err(invalid_block_meta(
+                "residual keys of a node that is not an object",
+            ));
         }
         Ok(())
     }
@@ -295,6 +301,10 @@ pub struct VirtualLeafMetasV2 {
     /// leaf holds nothing but JSON nulls, if anything: other residual values
     /// could match any predicate.
     pub typed_stats: Vec<VirtualTypedLeafStatsV2>,
+    /// Sorted typed leaf ordinals without min/max whose nonempty residual
+    /// contains only JSON null. Older blocks without proof must read `value`.
+    #[serde(default)]
+    pub json_null_only: Vec<u32>,
 }
 
 /// Min and max of a `typed_value` leaf. Below a list they are element-level.
@@ -454,6 +464,14 @@ impl VirtualBlockMetaV2 {
     /// Checks this block against the layout its sidecar was written with,
     /// whatever its index in a layout table.
     pub fn validate_layout(&self, layout: &VirtualLayoutV2, block_row_count: u64) -> Result<()> {
+        self.validated_ranges(layout, block_row_count).map(drop)
+    }
+
+    pub fn validated_ranges(
+        &self,
+        layout: &VirtualLayoutV2,
+        block_row_count: u64,
+    ) -> Result<Vec<Range<u64>>> {
         if self.row_count != block_row_count {
             return Err(invalid_block_meta("row count differs from the block"));
         }
@@ -461,42 +479,74 @@ impl VirtualBlockMetaV2 {
         let leaf_count = layout.leaf_count as usize;
         if leaves.lens.len() != leaf_count
             || leaves.non_null_counts.len() != leaf_count
-            || leaves.offsets.as_ref().is_some_and(|offsets| offsets.len() != leaf_count)
+            || leaves
+                .offsets
+                .as_ref()
+                .is_some_and(|offsets| offsets.len() != leaf_count)
         {
             return Err(invalid_block_meta("leaf count differs from the layout"));
         }
-        if leaves.ranges()?.iter().any(|range| range.end > self.file_size) {
+        let ranges = leaves.ranges()?;
+        if ranges.iter().any(|range| range.end > self.file_size) {
             return Err(invalid_block_meta("leaf range exceeds the file size"));
         }
 
-        if !leaves.typed_stats.windows(2).all(|pair| pair[0].leaf < pair[1].leaf) {
+        if !leaves
+            .typed_stats
+            .windows(2)
+            .all(|pair| pair[0].leaf < pair[1].leaf)
+        {
             return Err(invalid_block_meta("typed stats are not sorted and unique"));
         }
-        for stats in &leaves.typed_stats {
-            let node = layout
-                .nodes
-                .iter()
-                .find(|node| node.typed_value_leaf == Some(stats.leaf))
-                .ok_or_else(|| invalid_block_meta("stats of a leaf that is not typed"))?;
-            let residual = leaves.non_null_counts[node.value_leaf as usize];
-            if (residual > 0) != stats.residual_json_nulls {
-                return Err(invalid_block_meta(
-                    "typed stats disagree with their residual values",
-                ));
+        if !leaves
+            .json_null_only
+            .windows(2)
+            .all(|pair| pair[0] < pair[1])
+        {
+            return Err(invalid_block_meta(
+                "JSON null leaves are not sorted and unique",
+            ));
+        }
+        // Each typed leaf belongs to exactly one node. Match each proof once
+        // rather than searching the entire layout for every statistics entry.
+        let expected = leaves.typed_stats.len() + leaves.json_null_only.len();
+        if expected != 0 {
+            let mut matched = 0;
+            for node in &layout.nodes {
+                let Some(leaf) = node.typed_value_leaf else {
+                    continue;
+                };
+                let has_nulls = if let Some(stats) = leaves.typed_stats(leaf) {
+                    stats.residual_json_nulls
+                } else if leaves.json_null_only.binary_search(&leaf).is_ok() {
+                    true
+                } else {
+                    continue;
+                };
+                if (leaves.non_null_counts[node.value_leaf as usize] > 0) != has_nulls {
+                    return Err(invalid_block_meta(
+                        "typed stats disagree with their residual values",
+                    ));
+                }
+                matched += 1;
+            }
+            if matched != expected {
+                return Err(invalid_block_meta("unknown or duplicate typed leaf"));
             }
         }
-
         if !self
             .authoritative_sources
             .iter()
             .all(|id| layout.source(*id).is_some())
         {
-            return Err(invalid_block_meta("authoritative source is not in the layout"));
+            return Err(invalid_block_meta(
+                "authoritative source is not in the layout",
+            ));
         }
         if let Some(residual_keys) = &self.residual_key_hashes {
             residual_keys.validate(layout)?;
         }
-        Ok(())
+        Ok(ranges)
     }
 }
 
@@ -587,6 +637,13 @@ impl VirtualLeafMetasV2 {
         }
     }
 
+    pub fn residual_is_json_null(&self, typed_leaf: u32) -> bool {
+        self.json_null_only.binary_search(&typed_leaf).is_ok()
+            || self
+                .typed_stats(typed_leaf)
+                .is_some_and(|s| s.residual_json_nulls)
+    }
+
     pub fn typed_stats(&self, leaf: u32) -> Option<&VirtualTypedLeafStatsV2> {
         self.typed_stats
             .binary_search_by_key(&leaf, |stats| stats.leaf)
@@ -603,8 +660,5 @@ fn invalid_layout(message: impl AsRef<str>) -> ErrorCode {
 }
 
 fn invalid_block_meta(message: impl AsRef<str>) -> ErrorCode {
-    ErrorCode::StorageOther(format!(
-        "Invalid virtual block meta: {}",
-        message.as_ref()
-    ))
+    ErrorCode::StorageOther(format!("Invalid virtual block meta: {}", message.as_ref()))
 }
