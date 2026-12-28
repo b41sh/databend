@@ -105,8 +105,16 @@ fn build_virtual_col_stats(
     virtual_refs: Option<&[VirtualPredicateRef]>,
 ) -> Option<VirtualColumnStatsOfNames> {
     let virtual_refs = virtual_refs.filter(|refs| !refs.is_empty())?;
-    let virtual_meta = block_meta.virtual_block_meta.as_ref()?;
     let schema = projected_virtual_schema?;
+    let shredded = block_meta.virtual_block_meta_v2.as_ref().and_then(|meta| {
+        let projection = schema.layouts_v2.get(meta.layout_index as usize)?;
+        meta.validate_layout(&projection.layout, block_meta.row_count)
+            .ok()?;
+        Some((projection, meta))
+    });
+    if shredded.is_none() && block_meta.virtual_block_meta.is_none() {
+        return None;
+    }
 
     let mut stats = HashMap::with_capacity(virtual_refs.len());
     for virtual_ref in virtual_refs {
@@ -119,6 +127,19 @@ fn build_virtual_col_stats(
         {
             continue;
         }
+        if let Some((projection, meta)) = shredded {
+            if let Some(stat) = projection.statistics(
+                meta,
+                virtual_ref.source_column_id,
+                &virtual_ref.encoded_path,
+                virtual_ref.query_column_id,
+                &virtual_ref.data_type,
+            ) {
+                stats.insert(virtual_ref.name.clone(), stat);
+            }
+            continue;
+        }
+        let virtual_meta = block_meta.virtual_block_meta.as_ref()?;
         let Some(projected_field) =
             schema.get(virtual_ref.source_column_id, &virtual_ref.encoded_path)
         else {

@@ -860,9 +860,38 @@ impl SegmentPlanner {
         sample_workers: usize,
     ) -> Result<SampledSegment> {
         if self.format == VirtualColumnFormat::Variant {
-            let layout = self
-                .build_layout_v2(segment.segment_idx, &selected, sample_workers)
-                .await?;
+            let summary = &segment.info.summary;
+            // Incremental refresh can continue an unambiguous segment layout.
+            // A changed source set, mixed layouts or OVERWRITE requires planning.
+            let reusable = summary
+                .virtual_layouts_v2
+                .as_ref()
+                .filter(|_| !self.overwrite)
+                .and_then(|layouts| {
+                    let [layout] = layouts.layouts.as_slice() else {
+                        return None;
+                    };
+                    (layout.leaf_count as usize <= self.layout_policy_v2.max_leaves
+                        && layout.sources.len() == self.source_column_ids.len()
+                        && self
+                            .source_column_ids
+                            .iter()
+                            .all(|&id| layout.source(id).is_some())
+                        && layouts.validate().is_ok()
+                        && VirtualColumnLayoutPlannerV2::matches_fingerprint(layout))
+                    .then_some(layout)
+                });
+            let layout = if let Some(layout) = reusable {
+                Some(layout.clone())
+            } else {
+                self.build_layout_v2(
+                    segment.segment_idx,
+                    summary.virtual_segment_schema.as_ref(),
+                    &selected,
+                    sample_workers,
+                )
+                .await?
+            };
             return Ok(SampledSegment::Variant(PlannedSegmentV2 {
                 segment_idx: segment.segment_idx,
                 selected,
@@ -886,17 +915,19 @@ impl SegmentPlanner {
     }
 
     /// Plans the shredded layout of a segment from equidistant samples of the
-    /// blocks to refresh. Legacy path statistics have neither types nor array
-    /// elements, so every segment is sampled. The samples are kept for the
-    /// workers that build their sidecars.
+    /// blocks to refresh. Persisted path counts rank sampled object leaves;
+    /// the samples determine physical kinds and list element shapes.
     async fn build_layout_v2(
         &self,
         segment_idx: usize,
+        virtual_schema: Option<&VirtualSegmentSchema>,
         selected: &[(usize, Arc<BlockMeta>)],
         sample_workers: usize,
     ) -> Result<Option<VirtualLayoutV2>> {
-        let mut planner =
-            VirtualColumnLayoutPlannerV2::try_create(self.source_schema.clone(), self.layout_policy_v2)?;
+        let mut planner = VirtualColumnLayoutPlannerV2::try_create(
+            self.source_schema.clone(),
+            self.layout_policy_v2,
+        )?;
         let reader = self.block_reader()?;
         // The reader's defaults follow the projection, i.e. `source_column_ids`.
         let default_scalar_bytes: Vec<usize> = reader
@@ -951,6 +982,14 @@ impl SegmentPlanner {
             planner.statistics_complete(),
             segment_idx
         );
+        if virtual_schema.is_some() && inspected < selected.len() {
+            let mut paths = VirtualColumnLayoutPlanner::create(self.layout_policy);
+            paths.add_blocks(
+                virtual_schema,
+                selected.iter().map(|(_, block)| block.as_ref()),
+            );
+            planner.apply_path_counts(&paths);
+        }
         planner.build()
     }
 
@@ -1041,7 +1080,8 @@ pub async fn plan_refresh_virtual_column(
             let _ = VirtualColumnBuilder::try_create(source_schema.clone(), layout_policy)?;
         }
         VirtualColumnFormat::Variant => {
-            let _ = VirtualColumnLayoutPlannerV2::try_create(source_schema.clone(), layout_policy_v2)?;
+            let _ =
+                VirtualColumnLayoutPlannerV2::try_create(source_schema.clone(), layout_policy_v2)?;
         }
     }
 

@@ -190,6 +190,7 @@ impl WalkState {
         plan: &ShredPlan,
         columns: &mut [NodeColumns],
         doc: &[u8],
+        buffer: super::leaf_tape::RowBuffer<'_>,
     ) -> Result<()> {
         for op in &self.tape {
             match op {
@@ -217,7 +218,7 @@ impl WalkState {
                     let columns = &mut columns[*node as usize];
                     columns.value.push_null();
                     match &mut columns.typed {
-                        TypedColumns::Scalar(column) => column.push(*typed, doc)?,
+                        TypedColumns::Scalar(column) => column.push(*typed, doc, buffer)?,
                         _ => return Err(ErrorCode::Internal("A typed value of a container")),
                     }
                 }
@@ -244,7 +245,9 @@ impl WalkState {
                             })?;
                             offsets.push(end);
                         }
-                        _ => return Err(ErrorCode::Internal("An array at a node of another shape")),
+                        _ => {
+                            return Err(ErrorCode::Internal("An array at a node of another shape"));
+                        }
                     }
                 }
             }
@@ -390,7 +393,10 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
             Slot::Residual => {
                 match self.state.residual_members.last_mut() {
                     Some(member) if member.pos.is_none() => member.pos = Some(pos),
-                    _ => self.state.error = Some(ErrorCode::Internal("A residual leaf without a key")),
+                    _ => {
+                        self.state.error =
+                            Some(ErrorCode::Internal("A residual leaf without a key"))
+                    }
                 }
                 return;
             }
@@ -469,15 +475,9 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
     match (kind, leaf.kind()) {
         (VirtualTypedKindV2::Boolean, LeafKind::False) => Some(TypedValue::Boolean(false)),
         (VirtualTypedKindV2::Boolean, LeafKind::True) => Some(TypedValue::Boolean(true)),
-        (VirtualTypedKindV2::String, LeafKind::String) => Some(TypedValue::Bytes {
-            offset: pos.payload_offset(),
-            len,
-        }),
+        (VirtualTypedKindV2::String, LeafKind::String) => Some(TypedValue::Bytes(pos)),
         // The payload of a binary is its extension tag and its bytes.
-        (VirtualTypedKindV2::Binary, LeafKind::Binary) if len >= 1 => Some(TypedValue::Bytes {
-            offset: pos.payload_offset() + 1,
-            len: len - 1,
-        }),
+        (VirtualTypedKindV2::Binary, LeafKind::Binary) if len >= 1 => Some(TypedValue::Bytes(pos)),
         (
             VirtualTypedKindV2::Integer | VirtualTypedKindV2::Int64 | VirtualTypedKindV2::UInt64,
             LeafKind::Int64 | LeafKind::UInt64,
@@ -529,7 +529,9 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
             }
         }
         (VirtualTypedKindV2::Date, LeafKind::Date) if len == 5 => match leaf.value().ok()? {
-            LeafValue::Extension(ExtensionValue::Date(value)) => Some(TypedValue::Int32(value.value)),
+            LeafValue::Extension(ExtensionValue::Date(value)) => {
+                Some(TypedValue::Int32(value.value))
+            }
             _ => None,
         },
         (VirtualTypedKindV2::Timestamp, LeafKind::Timestamp) if len == 9 => {

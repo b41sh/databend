@@ -130,13 +130,16 @@ impl VirtualColumnPruner {
         // A shredded sidecar answers every path of its sources, so it is
         // preferred to a legacy sidecar of the same block.
         if let Some(block_meta) = block_meta
-            && let Some(layouts) = projected_virtual_schema.and_then(|s| s.layouts_v2.as_deref())
+            && let Some(schema) = projected_virtual_schema
             && let Some(index) = plan_virtual_block_v2(
-                self.virtual_column_fields.iter().map(|f| &f.field),
+                self.virtual_column_fields
+                    .iter()
+                    .map(|f| (&f.field, f.encoded_path.as_str())),
+                self.top_n_query_column_id,
                 |id| self.is_unmaterialized_stored_source(Some(block_meta), id),
                 &self.ignorable_source_column_ids,
                 block_meta,
-                layouts,
+                &schema.layouts_v2,
             )
         {
             return Ok(Some(index));

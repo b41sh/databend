@@ -32,6 +32,7 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_pruner::VirtualBlockReadPlanV2;
+use databend_storages_common_pruner::VirtualProjectionV2;
 use databend_storages_common_pruner::VirtualReadNodeV2;
 use databend_storages_common_pruner::VirtualReadStepV2;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -50,14 +51,16 @@ use log::warn;
 /// block has none, if its sidecar does not match the layouts of its segment,
 /// or if no requested path has a shredded source.
 pub(super) fn plan_virtual_block_v2<'a>(
-    fields: impl IntoIterator<Item = &'a VirtualColumnField>,
+    fields: impl IntoIterator<Item = (&'a VirtualColumnField, &'a str)>,
+    top_n_query_column_id: Option<ColumnId>,
     is_fallback_source: impl Fn(ColumnId) -> bool,
     ignorable_source_column_ids: &HashSet<ColumnId>,
     block_meta: &BlockMeta,
-    layouts: &VirtualSegmentLayoutsV2,
+    layouts: &[VirtualProjectionV2],
 ) -> Option<VirtualBlockMetaIndex> {
     let meta = block_meta.virtual_block_meta_v2.as_ref()?;
-    let layout = layouts.layout(meta.layout_index)?;
+    let projection = layouts.get(meta.layout_index as usize)?;
+    let layout = &projection.layout;
     let ranges = meta
         .validated_ranges(layout, block_meta.row_count)
         .inspect_err(|err| {
@@ -67,8 +70,8 @@ pub(super) fn plan_virtual_block_v2<'a>(
             );
         })
         .ok()?;
-    // print_block_meta_v2(block_meta, meta);
-    let children = node_children(layout);
+    let children = &projection.children;
+    let mut virtual_column_stats = std::collections::HashMap::new();
     // Values of a source that could not be shredded are stored whole at its root.
     let unshredded = meta.unshredded_rows.is_none_or(|rows| rows > 0);
 
@@ -79,22 +82,33 @@ pub(super) fn plan_virtual_block_v2<'a>(
     // hold its path, which is then NULL in every row.
     let mut answered = BTreeMap::new();
     let mut fallback_source_column_ids = HashSet::new();
-    for field in fields {
+    for (field, path) in fields {
         let source_column_id = field.source_column_id;
-        let source = (!is_fallback_source(source_column_id))
-            .then(|| layout.source(source_column_id))
-            .flatten();
-        let Some(source) = source else {
+        let Some((&root, matched)) = projection
+            .nodes(source_column_id, path)
+            .filter(|_| !is_fallback_source(source_column_id))
+            .and_then(|nodes| nodes.split_first())
+        else {
             fallback_source_column_ids.insert(source_column_id);
             continue;
         };
+        if top_n_query_column_id == Some(field.query_column_id)
+            && block_meta.column_meta(&source_column_id).is_some()
+            && let Some(stat) = projection.statistics(
+                meta,
+                source_column_id,
+                path,
+                field.query_column_id,
+                &field.data_type,
+            )
+        {
+            virtual_column_stats.insert(field.query_column_id, stat.to_column_statistics());
+        }
         let mut reads = false;
-        let mut node = source.root_node;
+        let mut node = root;
         let mut rest = field.key_paths.paths.as_slice();
-        while let Some((step, tail)) = rest.split_first() {
-            let Some(child) = child_at(layout, &children, node, step) else {
-                break;
-            };
+        for &child in matched {
+            let (step, tail) = rest.split_first()?;
             if value_may_hold(layout, meta, unshredded, node, step, true) {
                 read_value[node as usize] = true;
                 reads = true;
@@ -128,7 +142,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
             }
             Some(_) => {}
         }
-        answered.insert(field.query_column_id, reads.then_some(source.root_node));
+        answered.insert(field.query_column_id, reads.then_some(root));
     }
     if answered.is_empty() {
         return None;
@@ -207,6 +221,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
         .collect::<Option<BTreeMap<_, _>>>()?;
 
     Some(VirtualBlockMetaIndex {
+        virtual_column_stats,
         ignored_source_column_ids: ignorable_source_column_ids
             .difference(&fallback_source_column_ids)
             .copied()
@@ -330,40 +345,6 @@ fn cast_maps_json_null_to_sql_null(target: &TableDataType) -> bool {
             | TableDataType::TimestampTz
             | TableDataType::Interval
     )
-}
-
-fn node_children(layout: &VirtualLayoutV2) -> Vec<Vec<u32>> {
-    let mut children = vec![Vec::new(); layout.nodes.len()];
-    for (id, node) in layout.nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            children[parent as usize].push(id as u32);
-        }
-    }
-    children
-}
-
-/// The child of `node` that `step` leads to: the field of an object by name,
-/// an index looking up its decimal string as a name as Jsonb does, or the
-/// element of a list for any index.
-fn child_at(
-    layout: &VirtualLayoutV2,
-    children: &[Vec<u32>],
-    node: u32,
-    step: &OwnedKeyPath,
-) -> Option<u32> {
-    let children = &children[node as usize];
-    let field = |key: &str| {
-        children
-            .iter()
-            .copied()
-            .find(|child| layout.field_name(&layout.nodes[*child as usize].step) == Some(key))
-    };
-    match (&layout.nodes[node as usize].shape, step) {
-        (VirtualNodeShapeV2::Object, OwnedKeyPath::Name(key)) => field(key),
-        (VirtualNodeShapeV2::Object, OwnedKeyPath::Index(index)) => field(&index.to_string()),
-        (VirtualNodeShapeV2::List, OwnedKeyPath::Index(_)) => children.first().copied(),
-        _ => None,
-    }
 }
 
 /// Whether the `value` leaf of `node` may hold the value at `step` from the

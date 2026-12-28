@@ -20,7 +20,6 @@ use arrow_array::Array;
 use arrow_array::ArrayRef;
 use arrow_array::BooleanArray;
 use arrow_array::LargeBinaryArray;
-use arrow_array::LargeStringArray;
 use arrow_array::ListArray;
 use arrow_array::PrimitiveArray;
 use arrow_array::StructArray;
@@ -50,12 +49,15 @@ use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
 use jsonb::LeafSpan;
 
+use super::leaf_tape::LeafTape;
+use super::leaf_tape::RowBuffer;
+
 /// A value shredded into a `typed_value` leaf. String and binary contents
 /// are a range of the visited Jsonb bytes.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum TypedValue {
     Boolean(bool),
-    Bytes { offset: usize, len: usize },
+    Bytes(LeafSpan),
     Int32(i32),
     Int64(i64),
     Int128(i128),
@@ -127,11 +129,6 @@ impl BytesColumn {
         Ok(Arc::new(LargeBinaryArray::try_new(offsets, data, nulls)?))
     }
 
-    fn finish_string(&mut self) -> Result<ArrayRef> {
-        let (offsets, data, nulls) = self.take_parts();
-        Ok(Arc::new(LargeStringArray::try_new(offsets, data, nulls)?))
-    }
-
     fn take_parts(&mut self) -> (OffsetBuffer<i64>, Buffer, Option<NullBuffer>) {
         let offsets = std::mem::replace(&mut self.offsets, vec![0]);
         let data = std::mem::take(&mut self.data);
@@ -146,7 +143,7 @@ impl BytesColumn {
 #[derive(Debug)]
 enum ScalarValues {
     Boolean(BooleanBufferBuilder),
-    Bytes(BytesColumn),
+    Bytes(Box<LeafTape>),
     Int32(Vec<i32>),
     Int64(Vec<i64>),
     Int128(Vec<i128>),
@@ -168,7 +165,7 @@ impl ScalarColumn {
         let values = match kind {
             VirtualTypedKindV2::Boolean => ScalarValues::Boolean(BooleanBufferBuilder::new(0)),
             VirtualTypedKindV2::String | VirtualTypedKindV2::Binary => {
-                ScalarValues::Bytes(BytesColumn::new())
+                ScalarValues::Bytes(Box::default())
             }
             VirtualTypedKindV2::Date => ScalarValues::Int32(Vec::new()),
             VirtualTypedKindV2::Integer
@@ -203,15 +200,17 @@ impl ScalarColumn {
 
     /// Appends a value that the shredder matched with the kind of this
     /// column, so it has the variant of `values`.
-    pub(super) fn push(&mut self, value: TypedValue, doc: &[u8]) -> Result<()> {
+    pub(super) fn push(
+        &mut self,
+        value: TypedValue,
+        doc: &[u8],
+        source: RowBuffer<'_>,
+    ) -> Result<()> {
         match (&mut self.values, value) {
             (ScalarValues::Boolean(values), TypedValue::Boolean(value)) => values.append(value),
-            (ScalarValues::Bytes(values), TypedValue::Bytes { offset, len }) => {
-                let bytes = doc
-                    .get(offset..offset + len)
-                    .ok_or_else(|| ErrorCode::BadBytes("Invalid Jsonb leaf"))?;
+            (ScalarValues::Bytes(values), TypedValue::Bytes(span)) => {
+                values.push(span, doc, source)?;
                 self.non_null += 1;
-                values.push(bytes);
                 return Ok(());
             }
             (ScalarValues::Int32(values), TypedValue::Int32(value)) => values.push(value),
@@ -249,7 +248,7 @@ impl ScalarColumn {
         }
         let valid = |i| self.validity.get_bit(i);
         let ndv = match &self.values {
-            ScalarValues::Bytes(values) => return values.high_cardinality(),
+            ScalarValues::Bytes(values) => estimate(values.values()),
             ScalarValues::Boolean(_) => return false,
             ScalarValues::Int32(values) => estimate(valid_values(values, valid)),
             ScalarValues::Int64(values) => estimate(valid_values(values, valid)),
@@ -265,10 +264,9 @@ impl ScalarColumn {
         let nulls = finish_nulls(&mut self.validity);
         Ok(match &mut self.values {
             ScalarValues::Boolean(values) => Arc::new(BooleanArray::new(values.finish(), nulls)),
-            ScalarValues::Bytes(values) => match data_type {
-                DataType::LargeUtf8 => values.finish_string()?,
-                _ => values.finish_binary()?,
-            },
+            ScalarValues::Bytes(values) => {
+                values.finish(matches!(data_type, DataType::LargeUtf8))?
+            }
             ScalarValues::Int32(values) => Arc::new(
                 PrimitiveArray::<Date32Type>::new(
                     ScalarBuffer::from(std::mem::take(values)),
@@ -306,13 +304,14 @@ impl ScalarColumn {
 
     /// The min and max of the values, for the kinds that block pruning can
     /// compare. Computed before `finish`, which takes the values.
-    // TODO(virtual-column-v2): String with truncated bounds, and TimestampTz.
+    // TimestampTz needs bounds that preserve its offset.
     fn min_max(&self) -> Option<(Scalar, Scalar)> {
         if self.non_null == 0 {
             return None;
         }
         let valid = |index: usize| self.validity.get_bit(index);
         match (&self.kind, &self.values) {
+            (VirtualTypedKindV2::String, ScalarValues::Bytes(values)) => values.string_bounds(),
             (VirtualTypedKindV2::Boolean, ScalarValues::Boolean(values)) => {
                 let (min, max) = bounds(
                     (0..values.len())
@@ -470,7 +469,20 @@ pub(super) fn drain_leaves(
     let index = node as usize;
     group(value.clone(), columns[index].value.finish_binary()?)?;
     match (&mut columns[index].typed, typed.data_type()) {
-        (TypedColumns::Scalar(column), ty) => group(typed.clone(), column.finish(ty)?),
+        (TypedColumns::Scalar(column), ty) => {
+            let array = column.finish(ty)?;
+            let field = if array.data_type() == ty {
+                typed.clone()
+            } else {
+                Arc::new(
+                    typed
+                        .as_ref()
+                        .clone()
+                        .with_data_type(array.data_type().clone()),
+                )
+            };
+            group(field, array)
+        }
         (TypedColumns::Object { validity }, DataType::Struct(fields)) => {
             if fields.len() != children[index].len() {
                 return Err(invalid_schema("object fields differ from the layout"));
@@ -540,13 +552,13 @@ fn dictionary_cardinality_ignores_missing_rows() {
     assert!(!integers.high_cardinality());
     for i in 0..1024_i64 {
         strings.push(&i.to_le_bytes());
-        integers.push(TypedValue::Int64(i), &[]).unwrap();
+        integers.push(TypedValue::Int64(i), &[], None).unwrap();
     }
     assert!(strings.high_cardinality());
     assert!(integers.high_cardinality());
     for _ in 0..4096 {
         strings.push(b"");
-        integers.push(TypedValue::Int64(0), &[]).unwrap();
+        integers.push(TypedValue::Int64(0), &[], None).unwrap();
     }
     assert!(!strings.high_cardinality());
     assert!(!integers.high_cardinality());

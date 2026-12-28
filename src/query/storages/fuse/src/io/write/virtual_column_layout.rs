@@ -63,6 +63,15 @@ impl VirtualColumnLayoutPlanner {
         }
     }
 
+    /// V2 can rank sampled scalar kinds with segment-wide object path counts.
+    /// Missing and truncated summaries must not turn into zero-frequency paths.
+    pub(super) fn complete_counts(
+        &self,
+    ) -> Option<(&HashMap<ColumnId, HashMap<String, u64>>, u64)> {
+        (self.statistics_complete && self.total_rows != 0 && !self.counts.is_empty())
+            .then_some((&self.counts, self.total_rows))
+    }
+
     #[inline]
     pub fn has_observed_paths(&self) -> bool {
         !self.counts.is_empty()
@@ -182,6 +191,13 @@ impl VirtualColumnLayoutPlanner {
 
         for block in blocks {
             self.total_rows += block.row_count;
+            if matches!(block.virtual_state(), BlockVirtualState::Uninspected)
+                || block.virtual_block_meta.as_ref().is_some_and(|m| {
+                    !m.virtual_columns_complete && block.virtual_path_statistics.is_none()
+                })
+            {
+                self.statistics_complete = false;
+            }
 
             if let Some(virtual_meta) = &block.virtual_block_meta {
                 for (column_id, meta) in &virtual_meta.virtual_column_metas {

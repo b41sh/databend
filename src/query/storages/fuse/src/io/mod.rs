@@ -101,6 +101,7 @@ pub use write::VirtualColumnLayoutPolicy;
 pub use write::VirtualColumnState;
 pub use write::VirtualColumnStateV2;
 pub use write::VirtualLayoutPolicyV2;
+pub(crate) use write::VirtualWritePlanV2;
 pub use write::WriteSettings;
 pub(crate) use write::block_index;
 pub use write::build_column_hlls;

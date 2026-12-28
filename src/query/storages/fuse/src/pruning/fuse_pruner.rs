@@ -193,10 +193,15 @@ impl PruningContext {
         let mut projected = schema
             .map(|schema| ProjectedVirtualSegmentSchema::project(schema, requested_paths))
             .unwrap_or_default();
-        projected.layouts_v2 = layouts_v2.cloned().map(Arc::new);
-        //if let Some(layouts) = layouts_v2 {
-        //    super::virtual_column_plan_v2::print_segment_layouts_v2(summary, layouts);
-        //}
+        if let Some(layouts) = layouts_v2
+            && layouts.validate().is_ok()
+            && layouts
+                .layouts
+                .iter()
+                .all(crate::io::VirtualColumnLayoutPlannerV2::matches_fingerprint)
+        {
+            projected.project_v2(layouts, requested_paths);
+        }
         Some(Arc::new(projected))
     }
 
@@ -713,8 +718,8 @@ impl FusePruner {
                                     block_metas = Arc::new(sample_block_metas);
                                 }
                             }
-                            let projected_virtual_schema = pruning_ctx
-                                .project_virtual_segment_schema(&info.summary);
+                            let projected_virtual_schema =
+                                pruning_ctx.project_virtual_segment_schema(&info.summary);
                             res.extend(
                                 block_pruner
                                     .pruning(

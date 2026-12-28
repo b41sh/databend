@@ -26,6 +26,7 @@ mod builder;
 mod columns;
 mod layout;
 mod leaf_meta;
+mod leaf_tape;
 mod planner;
 mod policy;
 mod residual_keys;
@@ -35,6 +36,7 @@ mod statistics;
 
 pub use builder::VirtualColumnBuilderV2;
 pub use builder::VirtualColumnStateV2;
+pub(crate) use builder::VirtualWritePlanV2;
 pub use planner::VirtualColumnLayoutPlannerV2;
 pub use policy::VirtualColumnFormat;
 pub use policy::VirtualLayoutPolicyV2;

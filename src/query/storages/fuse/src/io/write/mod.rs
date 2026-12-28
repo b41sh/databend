@@ -67,6 +67,7 @@ pub use virtual_column_v2::VirtualColumnFormat;
 pub use virtual_column_v2::VirtualColumnLayoutPlannerV2;
 pub use virtual_column_v2::VirtualColumnStateV2;
 pub use virtual_column_v2::VirtualLayoutPolicyV2;
+pub(crate) use virtual_column_v2::VirtualWritePlanV2;
 pub(crate) use virtual_column_v2::typed_data_type as virtual_v2_typed_data_type;
 pub use virtual_segment_schema::build_virtual_segment_schema;
 pub use write_settings::MAX_BLOCK_UNCOMPRESSED_SIZE;

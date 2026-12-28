@@ -46,9 +46,9 @@ use super::columns::NodeColumns;
 use super::columns::TypedColumns;
 use super::columns::drain_leaves;
 use super::columns::finish_nulls;
-use super::layout::layout_fingerprint;
 use super::leaf_meta::LeafCounts;
 use super::leaf_meta::leaf_metas;
+use super::planner::VirtualColumnLayoutPlannerV2;
 use super::schema::node_children;
 use super::schema::sidecar_schema;
 use super::shredder::ShredPlan;
@@ -77,6 +77,14 @@ struct SourceRoot {
     validity: BooleanBufferBuilder,
 }
 
+/// A processor caches this plan, never a block's columns or pinned JSONB.
+pub(crate) struct VirtualWritePlanV2 {
+    layout: Arc<VirtualLayoutV2>,
+    schema: SchemaRef,
+    plan: Arc<ShredPlan>,
+    offsets: Vec<usize>,
+}
+
 /// Writes the rows of a block as a shredded Parquet Variant sidecar of a
 /// segment layout.
 ///
@@ -85,7 +93,7 @@ struct SourceRoot {
 pub struct VirtualColumnBuilderV2 {
     layout: Arc<VirtualLayoutV2>,
     schema: SchemaRef,
-    plan: ShredPlan,
+    plan: Arc<ShredPlan>,
     columns: Vec<NodeColumns>,
     sources: Vec<SourceRoot>,
     walk: WalkState,
@@ -94,18 +102,19 @@ pub struct VirtualColumnBuilderV2 {
     fallback_rows: u64,
 }
 
-impl VirtualColumnBuilderV2 {
-    /// `schema` is the schema of the blocks given to [`Self::add_block`]; it
-    /// must have every source of `layout`.
-    pub fn try_create(schema: TableSchemaRef, layout: Arc<VirtualLayoutV2>) -> Result<Self> {
+impl VirtualWritePlanV2 {
+    pub(crate) fn try_create(
+        schema: &TableSchemaRef,
+        layout: Arc<VirtualLayoutV2>,
+    ) -> Result<Self> {
         layout.validate()?;
-        if layout.schema_fingerprint != layout_fingerprint(&layout) {
+        if !VirtualColumnLayoutPlannerV2::matches_fingerprint(&layout) {
             return Err(ErrorCode::StorageOther(
                 "Invalid virtual column layout: the fingerprint does not match",
             ));
         }
-        let (fields, offsets) = extract_variant_fields(&schema);
-        let sources = layout
+        let (fields, offsets) = extract_variant_fields(schema);
+        let offsets = layout
             .sources
             .iter()
             .map(|source| {
@@ -118,30 +127,55 @@ impl VirtualColumnBuilderV2 {
                             source.source_column_id
                         ))
                     })?;
-                Ok(SourceRoot {
-                    root: source.root_node,
-                    offset: offsets[index],
-                    validity: BooleanBufferBuilder::new(0),
-                })
+                Ok(offsets[index])
             })
             .collect::<Result<Vec<_>>>()?;
         let schema = sidecar_schema(&layout)?;
-        let plan = ShredPlan::new(&layout, node_children(&layout))?;
-        let columns = layout
-            .nodes
-            .iter()
-            .map(|node| NodeColumns::new(&node.shape))
-            .collect();
+        let plan = Arc::new(ShredPlan::new(&layout, node_children(&layout))?);
         Ok(Self {
             layout,
             schema,
             plan,
-            columns,
-            sources,
+            offsets,
+        })
+    }
+
+    pub(crate) fn matches(&self, layout: &Arc<VirtualLayoutV2>) -> bool {
+        Arc::ptr_eq(&self.layout, layout) || self.layout.as_ref() == layout.as_ref()
+    }
+
+    pub(crate) fn builder(&self) -> VirtualColumnBuilderV2 {
+        VirtualColumnBuilderV2 {
+            layout: self.layout.clone(),
+            schema: self.schema.clone(),
+            plan: self.plan.clone(),
+            columns: self
+                .layout
+                .nodes
+                .iter()
+                .map(|node| NodeColumns::new(&node.shape))
+                .collect(),
+            sources: self
+                .layout
+                .sources
+                .iter()
+                .zip(&self.offsets)
+                .map(|(s, &offset)| SourceRoot {
+                    root: s.root_node,
+                    offset,
+                    validity: BooleanBufferBuilder::new(0),
+                })
+                .collect(),
             walk: WalkState::default(),
             rows: 0,
             fallback_rows: 0,
-        })
+        }
+    }
+}
+
+impl VirtualColumnBuilderV2 {
+    pub fn try_create(schema: TableSchemaRef, layout: Arc<VirtualLayoutV2>) -> Result<Self> {
+        Ok(VirtualWritePlanV2::try_create(&schema, layout)?.builder())
     }
 
     pub fn add_block(&mut self, block: &DataBlock) -> Result<()> {
@@ -163,24 +197,26 @@ impl VirtualColumnBuilderV2 {
         for source in sources.iter_mut() {
             let entry = block.get_by_offset(source.offset);
             if let Some((column, validity)) = fast_variant_column(entry) {
+                let buffer: arrow_buffer::Buffer = column.data().clone().into();
+                let offsets = column.offsets().as_slice();
                 for (row, doc) in column.iter().enumerate() {
                     let doc = validity
                         .is_none_or(|validity| validity.get_bit(row))
                         .then_some(doc);
-                    rows.add(source, doc, 1)?;
+                    rows.add(source, doc, 1, Some((&buffer, offsets[row] as usize)))?;
                 }
             } else if let BlockEntry::Const(scalar, _, len) = entry {
                 // A constant row is walked once.
                 match scalar.as_ref() {
-                    ScalarRef::Variant(doc) => rows.add(source, Some(doc), *len)?,
-                    ScalarRef::Null => rows.add(source, None, *len)?,
+                    ScalarRef::Variant(doc) => rows.add(source, Some(doc), *len, None)?,
+                    ScalarRef::Null => rows.add(source, None, *len, None)?,
                     _ => return Err(not_variant()),
                 }
             } else {
                 for row in 0..num_rows {
                     match entry.index(row) {
-                        Some(ScalarRef::Variant(doc)) => rows.add(source, Some(doc), 1)?,
-                        Some(ScalarRef::Null) => rows.add(source, None, 1)?,
+                        Some(ScalarRef::Variant(doc)) => rows.add(source, Some(doc), 1, None)?,
+                        Some(ScalarRef::Null) => rows.add(source, None, 1, None)?,
                         _ => return Err(not_variant()),
                     }
                 }
@@ -299,7 +335,13 @@ struct SourceRows<'s> {
 impl SourceRows<'_> {
     /// Adds `doc` to the columns of `source` `repeat` times; `None` is a SQL
     /// NULL row.
-    fn add(&mut self, source: &mut SourceRoot, doc: Option<&[u8]>, repeat: usize) -> Result<()> {
+    fn add(
+        &mut self,
+        source: &mut SourceRoot,
+        doc: Option<&[u8]>,
+        repeat: usize,
+        buffer: super::leaf_tape::RowBuffer<'_>,
+    ) -> Result<()> {
         let Some(doc) = doc else {
             for _ in 0..repeat {
                 source.validity.append(false);
@@ -313,7 +355,7 @@ impl SourceRows<'_> {
         }
         for _ in 0..repeat {
             source.validity.append(true);
-            self.walk.apply(self.plan, self.columns, doc)?;
+            self.walk.apply(self.plan, self.columns, doc, buffer)?;
         }
         Ok(())
     }
@@ -335,7 +377,7 @@ fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts 
                 if let Some((min, max)) = columns.typed_min_max() {
                     typed_stats.push((leaf, min, max, residual > 0));
                 } else if residual > 0 {
-                    // Strings and all-null batches may have no min/max.
+                    // All-null batches and unsupported bounds may have no min/max.
                     json_null_only.push(leaf);
                 }
             }

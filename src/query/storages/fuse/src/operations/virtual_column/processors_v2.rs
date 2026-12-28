@@ -46,8 +46,8 @@ use super::processors::log_sidecar_progress;
 use crate::FuseStorageFormat;
 use crate::io::BlockReader;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::VirtualColumnBuilderV2;
 use crate::io::VirtualColumnStateV2;
+use crate::io::VirtualWritePlanV2;
 use crate::io::WriteSettings;
 use crate::io::write_data;
 use crate::operations::BlockMetaIndex;
@@ -78,6 +78,7 @@ pub struct BuildVirtualColumnV2Transform {
     storage_format: FuseStorageFormat,
     /// The schema of the decoded source blocks: the Variant source columns.
     source_schema: TableSchemaRef,
+    template: Option<VirtualWritePlanV2>,
     write_settings: WriteSettings,
     segment_layouts: Arc<HashMap<usize, Arc<VirtualLayoutV2>>>,
     location_generator: TableMetaLocationGenerator,
@@ -101,6 +102,7 @@ impl BuildVirtualColumnV2Transform {
             block_reader,
             storage_format,
             source_schema,
+            template: None,
             write_settings,
             segment_layouts,
             location_generator,
@@ -131,9 +133,15 @@ impl BlockMetaTransform<VirtualColumnRefreshInput> for BuildVirtualColumnV2Trans
             })?
             .clone();
 
-        let mut builder = VirtualColumnBuilderV2::try_create(self.source_schema.clone(), layout)?;
+        let plan = match &self.template {
+            Some(plan) if plan.matches(&layout) => plan,
+            _ => self
+                .template
+                .insert(VirtualWritePlanV2::try_create(&self.source_schema, layout)?),
+        };
+        let mut builder = plan.builder();
         builder.add_block(&block)?;
-        // The source block is dropped before Parquet encoding to bound peak memory.
+        // Only buffers referenced by long byte views remain pinned while encoding.
         drop(block);
         let state = builder.finalize(
             &self.write_settings,

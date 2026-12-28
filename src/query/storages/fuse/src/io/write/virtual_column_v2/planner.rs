@@ -24,6 +24,8 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::TableSchemaRef;
 use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use jsonb::keypath::OwnedKeyPath;
+use jsonb::keypath::OwnedKeyPaths;
 
 use super::layout::SelectedShape;
 use super::layout::build_layout;
@@ -33,6 +35,7 @@ use super::statistics::ScalarSlot;
 use super::statistics::SourceStats;
 use super::statistics::StatsNode;
 use super::statistics::StatsStep;
+use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::write::virtual_column::extract_variant_fields;
 use crate::io::write::virtual_column::fast_variant_column;
 
@@ -54,6 +57,10 @@ pub struct VirtualColumnLayoutPlannerV2 {
 }
 
 impl VirtualColumnLayoutPlannerV2 {
+    pub(crate) fn matches_fingerprint(layout: &VirtualLayoutV2) -> bool {
+        layout.schema_fingerprint == super::layout::layout_fingerprint(layout)
+    }
+
     /// `schema` is the schema of the blocks given to [`Self::add_block`]; its
     /// Variant columns are the sources.
     pub fn try_create(schema: TableSchemaRef, policy: VirtualLayoutPolicyV2) -> Result<Self> {
@@ -119,6 +126,41 @@ impl VirtualColumnLayoutPlannerV2 {
             }
         }
         Ok(())
+    }
+
+    /// Only rank sampled object leaves with persisted frequencies. The legacy
+    /// path counter doesn't describe kinds, arrays, or root scalars. Scale into
+    /// the sample's row domain so those candidates remain comparable.
+    pub(crate) fn apply_path_counts(&mut self, paths: &VirtualColumnLayoutPlanner) {
+        let Some((counts, rows)) = paths.complete_counts() else {
+            return;
+        };
+        for source in &mut self.sources {
+            let Some(counts) = counts.get(&source.source_column_id) else {
+                continue;
+            };
+            for (path, &count) in counts {
+                let Ok(path) = OwnedKeyPaths::from_canonical_path(path) else {
+                    continue;
+                };
+                let node = path.paths.iter().try_fold(ROOT, |node, step| {
+                    let OwnedKeyPath::Name(key) = step else {
+                        return None;
+                    };
+                    source.nodes[node as usize]
+                        .fields
+                        .get(key.as_str())
+                        .copied()
+                });
+                if let Some(node) = node.filter(|&id| id != ROOT) {
+                    let stats = &mut source.nodes[node as usize];
+                    if stats.lists == 0 && stats.objects == 0 && count <= rows {
+                        stats.rows = ((count as u128 * self.total_rows as u128)
+                            .div_ceil(rows as u128)) as u64;
+                    }
+                }
+            }
+        }
     }
 
     /// The layout of the selected paths, or `None` if no path is worth

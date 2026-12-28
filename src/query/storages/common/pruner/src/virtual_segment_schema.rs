@@ -21,13 +21,16 @@ use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use jsonb::keypath::OwnedKeyPaths;
 
+use crate::VirtualProjectionV2;
+
 /// Query-level canonical path and its precomputed segment-lookup prefixes.
 ///
 /// Construct this once from the complete virtual-column field list and reuse it
 /// while projecting every segment touched by the query.
 #[derive(Debug, Eq, PartialEq)]
 pub struct ProjectedVirtualPath {
-    path: String,
+    pub(crate) path: String,
+    pub(crate) steps: OwnedKeyPaths,
     object_prefix: String,
     array_prefix: String,
     /// Canonical parent prefixes ordered from the nearest parent to the root.
@@ -47,6 +50,7 @@ impl ProjectedVirtualPath {
         }
         Self {
             path,
+            steps: key_paths.clone(),
             object_prefix,
             array_prefix,
             parent_prefixes,
@@ -68,7 +72,7 @@ pub struct ProjectedVirtualSegmentSchema {
     /// Keyed only by source column ID and query-requested canonical path.
     pub sources: HashMap<ColumnId, HashMap<String, ProjectedVirtualSegmentField>>,
     /// The layouts of the shredded Parquet Variant sidecars of the segment.
-    pub layouts_v2: Option<Arc<VirtualSegmentLayoutsV2>>,
+    pub layouts_v2: Arc<[VirtualProjectionV2]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +108,18 @@ impl ProjectedVirtualSegmentField {
 }
 
 impl ProjectedVirtualSegmentSchema {
+    pub fn project_v2(
+        &mut self,
+        layouts: &VirtualSegmentLayoutsV2,
+        requested: &[(ColumnId, ProjectedVirtualPath)],
+    ) {
+        self.layouts_v2 = layouts
+            .layouts
+            .iter()
+            .map(|layout| VirtualProjectionV2::new(layout, requested))
+            .collect();
+    }
+
     /// Projects one persisted segment schema using query-level paths whose
     /// canonical prefixes were already computed and deduplicated by the caller.
     /// Duplicate inputs remain harmless because the final map insertion uses the

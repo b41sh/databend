@@ -20,6 +20,7 @@ mod limiter_pruner;
 pub mod partition_prunner;
 mod range_pruner;
 mod topn_pruner;
+mod virtual_projection_v2;
 mod virtual_segment_schema;
 
 pub use block_meta::BlockMetaIndex;
@@ -42,6 +43,7 @@ pub use range_pruner::RangePruner;
 pub use range_pruner::RangePrunerCreator;
 pub use range_pruner::RangeResult;
 pub use topn_pruner::TopNPruner;
+pub use virtual_projection_v2::VirtualProjectionV2;
 pub use virtual_segment_schema::ProjectedVirtualPath;
 pub use virtual_segment_schema::ProjectedVirtualSegmentField;
 pub use virtual_segment_schema::ProjectedVirtualSegmentSchema;

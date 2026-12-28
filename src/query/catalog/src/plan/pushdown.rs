@@ -100,6 +100,8 @@ pub struct VirtualPredicateRef {
     pub query_column_id: u32,
     /// Compact canonical JSON path relative to the source column.
     pub encoded_path: String,
+    /// Query-visible type, including nullability, for safe shredded statistics.
+    pub data_type: Box<TableDataType>,
 }
 
 /// Information about prewhere optimization.
@@ -261,6 +263,7 @@ impl PushDownInfo {
                 source_column_id: field.source_column_id,
                 query_column_id: field.query_column_id,
                 encoded_path: field.key_paths.to_canonical_path(),
+                data_type: field.data_type.clone(),
             })
             .collect()
     }
