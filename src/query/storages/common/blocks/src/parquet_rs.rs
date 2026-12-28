@@ -162,9 +162,7 @@ pub fn parquet_writer_defaults(
         .set_bloom_filter_enabled(false)
         .set_dictionary_enabled(enable_dictionary);
     if enable_dictionary {
-        builder = builder
-            .set_writer_version(WriterVersion::PARQUET_2_0)
-            .set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
+        builder = builder.set_dictionary_page_size_limit(DICTIONARY_PAGE_SIZE_LIMIT);
     }
 
     if let Some(rows) = data_page_rows {
@@ -225,6 +223,7 @@ pub fn build_parquet_writer_properties(
     }
 
     if enable_dictionary {
+        builder = builder.set_writer_version(WriterVersion::PARQUET_2_0);
         let leaf_fields = table_schema.leaf_fields();
         if leaf_fields
             .iter()

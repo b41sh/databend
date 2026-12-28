@@ -35,6 +35,7 @@ use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::basic::Encoding;
+use parquet::file::properties::WriterVersion;
 
 use super::columns::NodeColumns;
 use super::columns::TypedColumns;
@@ -335,7 +336,9 @@ fn writer_options(
         settings.enable_parquet_dictionary,
         settings.data_page_rows,
         settings.data_page_bytes,
-    );
+    )
+    // The shredded layout version is independent of the Parquet page version.
+    .set_writer_version(WriterVersion::PARQUET_1_0);
     for (node, column) in layout.nodes.iter().zip(columns) {
         if settings.enable_parquet_dictionary && column.value.high_cardinality() {
             let path = descriptor.column(node.value_leaf as usize).path().clone();

@@ -1016,6 +1016,29 @@ pub fn metrics_inc_maintenance_occ_retries() {
     MAINTENANCE_OCC_RETRIES.inc();
 }
 
+// Temporary V2 page-format comparison. Count requested column chunks, not
+// merged IO buffers. Timings accumulate across concurrent block reads.
+pub fn metrics_virtual_column_v2_read(selected: u64, missed: u64, elapsed_us: u64) {
+    static SELECTED: LazyLock<Counter> =
+        LazyLock::new(|| register_counter("fuse_virtual_column_v2_selected_bytes"));
+    static MISSED: LazyLock<Counter> =
+        LazyLock::new(|| register_counter("fuse_virtual_column_v2_cache_miss_bytes"));
+    static READ: LazyLock<Counter> =
+        LazyLock::new(|| register_counter("fuse_virtual_column_v2_read_microseconds"));
+    SELECTED.inc_by(selected);
+    MISSED.inc_by(missed);
+    READ.inc_by(elapsed_us);
+}
+
+pub fn metrics_virtual_column_v2_decode(rows: u64, elapsed_us: u64) {
+    static ROWS: LazyLock<Counter> =
+        LazyLock::new(|| register_counter("fuse_virtual_column_v2_decoded_rows"));
+    static DECODE: LazyLock<Counter> =
+        LazyLock::new(|| register_counter("fuse_virtual_column_v2_decode_microseconds"));
+    ROWS.inc_by(rows);
+    DECODE.inc_by(elapsed_us);
+}
+
 /// Virtual column metrics.
 pub fn metrics_inc_block_virtual_column_write_nums(c: u64) {
     BLOCK_VIRTUAL_COLUMN_WRITE_NUMS.inc_by(c);

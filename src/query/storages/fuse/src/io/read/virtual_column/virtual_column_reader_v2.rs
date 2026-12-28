@@ -35,6 +35,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::Array;
 use arrow_array::ArrayRef;
@@ -64,6 +65,8 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
+use databend_common_metrics::storage::metrics_virtual_column_v2_decode;
+use databend_common_metrics::storage::metrics_virtual_column_v2_read;
 use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::kinds::column;
@@ -111,6 +114,7 @@ impl VirtualColumnReader {
             .map(|(leaf, range)| (leaf as ColumnId, range.clone()))
             .collect();
         // Leaf column chunks are units of the disk cache, as legacy sidecar slots are.
+        let started = Instant::now();
         let units = DiskCachedStorage::new(self.dal.clone())
             .read_units(
                 CacheKind::of::<column::Data>(),
@@ -122,14 +126,21 @@ impl VirtualColumnReader {
             .await;
         match units {
             Ok(units) => {
+                let read_us = started.elapsed().as_micros() as u64;
+                let mut selected = 0;
+                let mut missed = 0;
                 for (id, range) in &ranges {
+                    let bytes = range.end - range.start;
+                    selected += bytes;
                     if !units.cached.contains_key(id) {
+                        missed += bytes;
                         Profile::record_usize_profile(
                             ProfileStatisticsName::ScanBytesFromRemote,
-                            (range.end - range.start) as usize,
+                            bytes as usize,
                         );
                     }
                 }
+                metrics_virtual_column_v2_read(selected, missed, read_us);
                 Some(BlockReadResult::from(units))
             }
             Err(error) => {
@@ -259,6 +270,7 @@ pub(super) fn decode_sidecar_v2(
     }
     let row_group = row_group.build();
     let out_rows = selection.as_ref().map_or(num_rows, RowSelection::row_count);
+    let started = Instant::now();
     let mut reader = ParquetRecordBatchReader::try_new_with_row_groups(
         &schema.levels,
         &row_group,
@@ -274,6 +286,11 @@ pub(super) fn decode_sidecar_v2(
             "a shredded virtual sidecar decoded into more than one batch",
         ));
     }
+
+    metrics_virtual_column_v2_decode(
+        batch.num_rows() as u64,
+        started.elapsed().as_micros() as u64,
+    );
 
     let mut decoded = HashMap::with_capacity(schema.roots.len());
     for (index, column) in schema.roots.iter().zip(batch.columns()) {
