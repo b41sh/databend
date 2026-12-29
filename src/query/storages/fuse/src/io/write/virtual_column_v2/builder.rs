@@ -252,6 +252,7 @@ impl VirtualColumnBuilderV2 {
 
         // Counted before the arrays take the buffers.
         let counts = leaf_counts(&layout, &columns);
+        let list_max_lens = list_max_lens(&columns);
         let mut payload = Vec::new();
         let mut writer = parquet_writer(
             &mut payload,
@@ -319,6 +320,7 @@ impl VirtualColumnBuilderV2 {
                 authoritative_sources: Vec::new(),
                 unshredded_rows: Some(fallback_rows),
                 residual_key_hashes: Some(walk.seen_residual_keys.finish()),
+                list_max_lens: Some(list_max_lens),
             },
         })
     }
@@ -390,6 +392,26 @@ fn leaf_counts(layout: &VirtualLayoutV2, columns: &[NodeColumns]) -> LeafCounts 
         typed_stats,
         json_null_only,
     }
+}
+
+/// The length of the longest array of each list node, by node. Call before
+/// the arrays take the offsets.
+fn list_max_lens(columns: &[NodeColumns]) -> Vec<(u32, u32)> {
+    columns
+        .iter()
+        .enumerate()
+        .filter_map(|(node, columns)| {
+            let TypedColumns::List { offsets, .. } = &columns.typed else {
+                return None;
+            };
+            let max_len = offsets
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]) as u32)
+                .max()
+                .unwrap_or(0);
+            Some((node as u32, max_len))
+        })
+        .collect()
 }
 
 /// Use the physical descriptor rather than parsing JSON keys as dotted paths.

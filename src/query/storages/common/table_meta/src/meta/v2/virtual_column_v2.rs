@@ -186,6 +186,11 @@ pub struct VirtualBlockMetaV2 {
     /// if not recorded, in which case any key may be in any residual object.
     #[serde(default)]
     pub residual_key_hashes: Option<VirtualResidualKeysV2>,
+    /// `(node, length of its longest array in the block)` of every list node,
+    /// sorted by node; `None` if not recorded, in which case an array may
+    /// have any length. Arrays below a list count per parent element.
+    #[serde(default)]
+    pub list_max_lens: Option<Vec<(u32, u32)>>,
 }
 
 /// The keys that the residual `value` objects of the object nodes of a
@@ -546,7 +551,38 @@ impl VirtualBlockMetaV2 {
         if let Some(residual_keys) = &self.residual_key_hashes {
             residual_keys.validate(layout)?;
         }
+        if let Some(lens) = &self.list_max_lens {
+            if !lens.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+                return Err(invalid_block_meta("list lengths are not sorted and unique"));
+            }
+            if !lens.iter().all(|(node, _)| {
+                layout.node(*node).map(|n| &n.shape) == Some(&VirtualNodeShapeV2::List)
+            }) {
+                return Err(invalid_block_meta(
+                    "list length of a node that is not a list",
+                ));
+            }
+        }
         Ok(ranges)
+    }
+
+    /// Whether `index` is outside every array shredded at list `node` in the
+    /// block, so that no element of the node can answer it. A negative index
+    /// counts from the end. Values kept whole in a `value` leaf are not
+    /// covered: the caller still decides whether to read those.
+    pub fn list_index_out_of_bounds(&self, node: u32, index: i32) -> bool {
+        let Some(lens) = &self.list_max_lens else {
+            return false;
+        };
+        let Ok(position) = lens.binary_search_by_key(&node, |(node, _)| *node) else {
+            return false;
+        };
+        let max_len = lens[position].1;
+        if index < 0 {
+            index.unsigned_abs() > max_len
+        } else {
+            index as u32 >= max_len
+        }
     }
 }
 

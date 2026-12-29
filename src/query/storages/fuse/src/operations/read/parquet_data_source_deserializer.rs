@@ -57,7 +57,6 @@ use crate::io::BlockReader;
 use crate::io::RowSelection;
 use crate::io::VirtualColumnReader;
 use crate::io::VirtualParquetSchemaCache;
-use crate::io::VirtualPrewhereV2;
 use crate::operations::read::data_source_with_meta::DataSourceWithMeta;
 
 pub struct DeserializeDataTransform {
@@ -76,7 +75,6 @@ pub struct DeserializeDataTransform {
 
     virtual_reader: Arc<Option<VirtualColumnReader>>,
     virtual_schema_cache: VirtualParquetSchemaCache,
-    virtual_prewhere: Option<VirtualPrewhereV2>,
 
     base_block_ids: Option<Scalar>,
     block_meta_options: BlockMetaOptions,
@@ -144,18 +142,6 @@ impl DeserializeDataTransform {
             _ => None,
         };
         let condition_cache = condition_cache::enabled(ctx.as_ref(), plan)?;
-        let virtual_prewhere = if virtual_reader.is_some()
-            && prewhere_info.is_none()
-            && !plan.block_meta_options.query_internal_columns
-            && !plan.block_meta_options.update_stream_columns
-        {
-            let threshold = ctx.get_settings().get_prewhere_selectivity_threshold()?;
-            plan.push_downs
-                .as_ref()
-                .and_then(|push| VirtualPrewhereV2::try_create(push, threshold))
-        } else {
-            None
-        };
 
         Ok(ProcessorPtr::create(Box::new(DeserializeDataTransform {
             ctx: ctx.clone(),
@@ -171,7 +157,6 @@ impl DeserializeDataTransform {
             chunks: vec![],
             virtual_reader,
             virtual_schema_cache: VirtualParquetSchemaCache::default(),
-            virtual_prewhere,
             base_block_ids: plan.base_block_ids.clone(),
             block_meta_options: plan.block_meta_options.clone(),
             prewhere_info,
@@ -242,7 +227,7 @@ impl DeserializeDataTransform {
 
         let ReadStateOutput {
             block: mut data_block,
-            mut bitmap_selection,
+            bitmap_selection,
             mut scan_stats,
         } = self.read_state_mut(all_true).deserialize_and_filter(
             columns_chunks,
@@ -255,32 +240,14 @@ impl DeserializeDataTransform {
         // Virtual columns are read in addition to the columns `ReadState`
         // accounted for, so add them to the scan statistics.
         if let Some(virtual_reader) = self.virtual_reader.as_ref() {
-            // Existing runtime/index selections already reduce the original block;
-            // keep their original row numbering and use the single-stage reader.
-            if let Some(prewhere) = &mut self.virtual_prewhere
-                && bitmap_selection.is_none()
-                && let Some(data) = &read_res.virtual_data
-                && data.num_rows != 0
-                && data.num_rows == data_block.num_rows()
-                && let Some(staged) =
-                    prewhere.decode(virtual_reader, data, &mut self.virtual_schema_cache)?
-            {
-                scan_stats.add_decoded_bytes(staged.early_bytes, data.num_rows);
-                scan_stats.add_decoded_bytes(staged.late_bytes, staged.columns.num_rows());
-                bitmap_selection = staged.selection;
-                if let Some(selection) = &bitmap_selection {
-                    data_block = data_block.filter_with_bitmap(selection)?;
-                }
-                data_block.merge_block(staged.columns);
-            } else {
-                let bytes_before = data_block.memory_size();
-                let virtual_block_location = read_res
-                    .virtual_data
-                    .as_ref()
-                    .map(|data| data.virtual_block_location.clone());
-                // `src_schema` describes the block `ReadState` returned, which leaves out the
-                // columns only its early stage reads, followed by the virtual columns.
-                data_block = virtual_reader
+            let bytes_before = data_block.memory_size();
+            let virtual_block_location = read_res
+                .virtual_data
+                .as_ref()
+                .map(|data| data.virtual_block_location.clone());
+            // `src_schema` describes the block `ReadState` returned, which leaves out the
+            // columns only its early stage reads, followed by the virtual columns.
+            data_block = virtual_reader
                 .deserialize_virtual_columns_with_cache(
                     data_block,
                     &self.src_schema,
@@ -298,9 +265,8 @@ impl DeserializeDataTransform {
                         error
                     );
                 })?;
-                let decoded_delta_bytes = data_block.memory_size().saturating_sub(bytes_before);
-                scan_stats.add_decoded_bytes(decoded_delta_bytes, data_block.num_rows());
-            }
+            let decoded_delta_bytes = data_block.memory_size().saturating_sub(bytes_before);
+            scan_stats.add_decoded_bytes(decoded_delta_bytes, data_block.num_rows());
         }
 
         self.record_scan(start.elapsed(), scan_stats);

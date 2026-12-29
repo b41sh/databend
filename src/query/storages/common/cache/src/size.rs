@@ -105,6 +105,7 @@ fn virtual_block_meta_v2(v: &VirtualBlockMetaV2) -> usize {
         + vec(&leaves.json_null_only, none)
         + vec(&leaves.typed_stats, |s| scalar(&s.min) + scalar(&s.max))
         + vec(&v.authoritative_sources, none)
+        + option(&v.list_max_lens, |lens| vec(lens, none))
         + option(&v.residual_key_hashes, |keys| {
             keys.key_hashes.capacity() + vec(&keys.any_key_nodes, none)
         })

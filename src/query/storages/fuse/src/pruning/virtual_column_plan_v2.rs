@@ -15,7 +15,8 @@
 //! Plans the leaves of a shredded Parquet Variant sidecar that a query reads.
 //!
 //! A query path is followed through the layout as far as it goes: object
-//! fields by name, array indexes into the list element. A value that does not
+//! fields by name, array indexes into the list element, unless the index is
+//! past the longest array of the block. A value that does not
 //! match the shape of a node is stored whole in its `value` leaf, and so are
 //! the fields of an object outside the layout; a `value` leaf on the way is
 //! read only if it may hold the rest of the path, see `value_may_hold`. The
@@ -109,6 +110,14 @@ pub(super) fn plan_virtual_block_v2<'a>(
         let mut rest = field.key_paths.paths.as_slice();
         for &child in matched {
             let (step, tail) = rest.split_first()?;
+            // No array of the block has this element: stop here, so that only
+            // a value kept whole in the `value` leaf of the list can answer.
+            if let OwnedKeyPath::Index(index) = step
+                && layout.nodes[node as usize].shape == VirtualNodeShapeV2::List
+                && meta.list_index_out_of_bounds(node, *index)
+            {
+                break;
+            }
             if value_may_hold(layout, meta, unshredded, node, step, true) {
                 read_value[node as usize] = true;
                 reads = true;

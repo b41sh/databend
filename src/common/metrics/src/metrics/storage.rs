@@ -1030,17 +1030,6 @@ pub fn metrics_virtual_column_v2_read(selected: u64, missed: u64, elapsed_us: u6
     READ.inc_by(elapsed_us);
 }
 
-// Rows handed to the first and second decoders, including dense selections
-// left for the upper Filter. These are not Parquet page read counts.
-pub fn metrics_virtual_column_v2_prewhere(input: u64, late: u64) {
-    static INPUT: LazyLock<Counter> =
-        LazyLock::new(|| register_counter("fuse_virtual_column_v2_prewhere_input_rows"));
-    static LATE: LazyLock<Counter> =
-        LazyLock::new(|| register_counter("fuse_virtual_column_v2_prewhere_late_rows"));
-    INPUT.inc_by(input);
-    LATE.inc_by(late);
-}
-
 pub fn metrics_virtual_column_v2_decode(rows: u64, elapsed_us: u64) {
     static ROWS: LazyLock<Counter> =
         LazyLock::new(|| register_counter("fuse_virtual_column_v2_decoded_rows"));

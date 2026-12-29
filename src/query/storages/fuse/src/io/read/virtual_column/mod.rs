@@ -15,7 +15,6 @@
 mod null_only;
 mod parquet_reader;
 mod plan_eval;
-mod prewhere_v2;
 mod shared_map;
 mod typed_scalar_v2;
 mod virtual_column_reader;
@@ -23,6 +22,5 @@ mod virtual_column_reader_v2;
 
 pub use parquet_reader::VirtualBlockReadResult;
 pub use parquet_reader::VirtualParquetSchemaCache;
-pub(crate) use prewhere_v2::VirtualPrewhereV2;
 pub use virtual_column_reader::VirtualColumnReader;
 pub use virtual_column_reader::load_virtual_column_file_meta;

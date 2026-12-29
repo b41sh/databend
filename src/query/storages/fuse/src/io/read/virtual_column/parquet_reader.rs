@@ -366,7 +366,6 @@ impl VirtualColumnReader {
                     &virtual_data.data,
                     virtual_data.num_rows,
                     row_selection.clone(),
-                    None,
                     schema_cache.as_deref_mut(),
                 )?;
                 if decoded.num_rows() != data_block.num_rows() {
@@ -453,7 +452,23 @@ impl VirtualColumnReader {
             if let Some((decoded, fields)) = &decoded_v2
                 && let Some(root) = fields.get(&field.query_column_id)
             {
-                decoded.append_field(&mut data_block, field, *root, &func_ctx)?;
+                let (value, data_type) = match root {
+                    Some(root) => {
+                        let column = decoded.eval_path(*root, &field.key_paths, &target_type)?;
+                        let data_type = column.data_type();
+                        cast_to_target_type(
+                            Value::Column(column),
+                            data_type,
+                            &target_type,
+                            field.is_try,
+                            &func_ctx,
+                            num_rows,
+                        )?
+                    }
+                    // No leaf of the sidecar can hold the path.
+                    None => (Value::Scalar(Scalar::Null), target_type.wrap_nullable()),
+                };
+                data_block.add_value(value, data_type);
                 continue;
             }
             if let Some(plan) = virtual_fields.get(&field.query_column_id)
