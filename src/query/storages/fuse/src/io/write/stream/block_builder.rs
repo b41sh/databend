@@ -583,7 +583,7 @@ impl StreamBlockProperties {
             .map(|v| v.column_id())
             .collect::<HashSet<_>>();
 
-        let inverted_index_builders = create_inverted_index_builders(table)?;
+        let inverted_index_builders = create_inverted_index_builders(table, true)?;
 
         let (virtual_column_builder, json_path_statistics_builder) =
             VirtualBlockBuilder::for_block_write(table, source_schema.clone(), kind);

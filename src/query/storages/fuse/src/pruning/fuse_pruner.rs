@@ -55,6 +55,8 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
+use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::info;
 use log::warn;
 use opendal::Operator;
@@ -480,6 +482,16 @@ pub struct FusePruner {
     /// a centroid budget.
     pub vector_cluster_column: Option<(ColumnId, u32)>,
     pub(crate) block_thresholds: BlockThresholds,
+    pub(crate) stat_columns: Option<Arc<HashSet<ColumnId>>>,
+}
+
+pub(crate) struct PrunedRefreshSegment {
+    pub segment_idx: usize,
+    pub virtual_segment_schema: Option<VirtualSegmentSchema>,
+    /// The layouts of the shredded sidecars of the segment.
+    pub virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+    pub all_blocks: Arc<Vec<Arc<BlockMeta>>>,
+    pub surviving_blocks: Vec<(usize, Arc<BlockMeta>)>,
 }
 
 impl FusePruner {
@@ -565,6 +577,7 @@ impl FusePruner {
             deleted_segments: vec![],
             vector_cluster_column: None,
             block_thresholds: BlockThresholds::default(),
+            stat_columns: None,
         })
     }
 
@@ -582,6 +595,73 @@ impl FusePruner {
         segment_locs: Vec<SegmentLocation>,
     ) -> Result<Vec<(BlockMetaIndex, Arc<BlockMeta>)>> {
         self.pruning(segment_locs, true).await
+    }
+
+    #[async_backtrace::framed]
+    pub(crate) async fn refresh_pruning(
+        &mut self,
+        segment_locs: Vec<SegmentLocation>,
+        policy: CachePolicy,
+    ) -> Result<Vec<PrunedRefreshSegment>> {
+        if segment_locs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let policy = policy.at_most(self.pruning_ctx.ctx.cache_policy());
+        let sp0 = SegmentPruner::create(
+            self.pruning_ctx.clone(),
+            self.table_schema.clone(),
+            Default::default(),
+        )?;
+        let bp0 = Arc::new(BlockPruner::create(self.pruning_ctx.clone())?);
+        let rt = self.pruning_ctx.pruning_runtime()?;
+        let chunk_sz = segment_locs.len().div_ceil(self.max_concurrency.max(1));
+        let works: Vec<_> = segment_locs
+            .chunks(chunk_sz)
+            .map(|chunk| {
+                let (mut batch, bp, sp, pctx) = (
+                    chunk.to_vec(),
+                    bp0.clone(),
+                    sp0.clone(),
+                    self.pruning_ctx.clone(),
+                );
+                rt.spawn(async move {
+                    if let Some(icp) = &pctx.internal_column_pruner {
+                        batch.retain(|s| icp.should_keep(SEGMENT_NAME_COL_NAME, &s.location.0));
+                    }
+                    let mut res = Vec::new();
+                    for (loc, seg) in sp.pruning_with_policy(batch, policy).await? {
+                        pctx.check_aborting()?;
+                        let bms = ExtractSegmentTransform::extract_block_metas(
+                            &loc.location.0,
+                            &seg,
+                            policy,
+                            &pctx.pruning_cost,
+                            None,
+                        )?;
+                        let vschema = seg.summary.virtual_segment_schema.clone();
+                        let vs = pctx.project_virtual_segment_schema(&seg.summary);
+                        let mut surv = bp.pruning(loc.clone(), bms.clone(), vs).await?;
+                        if !surv.is_empty() {
+                            surv.sort_unstable_by_key(|(idx, _)| idx.block_idx);
+                            let blks = surv.into_iter().map(|(i, bm)| (i.block_idx, bm)).collect();
+                            res.push(PrunedRefreshSegment {
+                                segment_idx: loc.segment_idx,
+                                virtual_segment_schema: vschema,
+                                virtual_layouts_v2: seg.summary.virtual_layouts_v2.clone(),
+                                all_blocks: bms,
+                                surviving_blocks: blks,
+                            });
+                        }
+                    }
+                    Result::<_>::Ok(res)
+                })
+            })
+            .collect();
+        let mut segments = Vec::new();
+        for worker in Runtime::try_join_all(works).await? {
+            segments.extend(worker?);
+        }
+        Ok(segments)
     }
 
     // Pruning chain:
@@ -617,6 +697,7 @@ impl FusePruner {
                 let segment_pruner = segment_pruner.clone();
                 let pruning_ctx = self.pruning_ctx.clone();
                 let push_down = self.push_down.clone();
+                let stat_columns = self.stat_columns.clone();
                 let pruning_cost = self.pruning_ctx.pruning_cost.clone();
 
                 async move {
@@ -656,6 +737,7 @@ impl FusePruner {
                                 compact_segment_info,
                                 CachePolicy::READ_ONLY.at_most(pruning_ctx.ctx.cache_policy()),
                                 &pruning_cost,
+                                None,
                             )?;
                             let projected_virtual_schema = pruning_ctx
                                 .project_virtual_segment_schema(&compact_segment_info.summary);
@@ -678,6 +760,7 @@ impl FusePruner {
                                 &info,
                                 pruning_ctx.ctx.cache_policy(),
                                 &pruning_cost,
+                                stat_columns.as_deref(),
                             )?;
                             if let Some(probability) = sample_probability {
                                 if block_metas.len() <= SMALL_DATASET_SAMPLE_THRESHOLD {

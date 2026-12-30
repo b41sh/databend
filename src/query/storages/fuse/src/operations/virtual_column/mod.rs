@@ -12,30 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column sidecar maintenance operations, mirroring `operations/table_index`:
-//! - `plan`: metadata-first layout planning, legacy equidistant block sampling, and
-//!   block-level `VirtualColumnRefreshPartInfo` generation.
-//! - `processors`: 3-stage distributed pipeline processors (`VirtualColumnRefreshSource`
-//!   -> `BuildVirtualColumnTransform` -> `WriteVirtualColumnTransform`) and shared
-//!   build/upload helpers.
-//! - `processors_v2`: stages 2 and 3 for shredded Parquet Variant sidecars
-//!   (`BuildVirtualColumnV2Transform` -> `WriteVirtualColumnV2Transform`).
-//! - `vacuum`: legacy virtual column metadata cleanup and unreferenced sidecar GC.
+//! Virtual column sidecar maintenance helpers (`sampler`, `sidecar`, and `vacuum`).
 
-mod plan;
-mod processors;
-mod processors_v2;
+mod sampler;
+mod sidecar;
 mod vacuum;
 
-pub use plan::PlannedVirtualColumnRefresh;
-pub use plan::VirtualColumnRefreshPartInfo;
-pub use plan::plan_refresh_virtual_column;
-pub use plan::virtual_column_source_fields;
-pub use processors::BuildVirtualColumnTransform;
-pub use processors::VirtualColumnRefreshSource;
-pub use processors::WriteVirtualColumnTransform;
-pub use processors_v2::BuildVirtualColumnV2Transform;
-pub use processors_v2::WriteVirtualColumnV2Transform;
+pub(crate) use sampler::SegmentPlanner;
+pub(crate) use sampler::VcLayoutJob;
+pub(crate) use sampler::empty_virtual_mutation;
+pub(crate) use sampler::exceeds_segment_limit;
+pub(crate) use sampler::needs_virtual_refresh;
+pub use sampler::virtual_column_source_fields;
+pub(crate) use sidecar::build_virtual_column_state;
+pub(crate) use sidecar::build_virtual_column_state_v2;
+pub(crate) use sidecar::write_virtual_column_sidecar;
+pub(crate) use sidecar::write_virtual_column_sidecar_v2;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;
 pub use vacuum::do_vacuum_virtual_column;
