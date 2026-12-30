@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_storage::read_parquet_schema_async_rs;
@@ -24,12 +25,14 @@ use databend_common_storages_fuse::io::TableMetaLocationGenerator;
 use databend_common_storages_fuse::operations::VirtualColumnVacuumResult;
 use databend_common_storages_fuse::operations::do_vacuum_virtual_column;
 use databend_common_storages_fuse::statistics::merge_statistics;
+use databend_common_storages_fuse::table_functions::virtual_node_paths;
 use databend_query::pipelines::PipelineBuildResult;
 use databend_query::sessions::QueryContext;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_cache::Reader;
 use databend_storages_common_cache::Table;
+use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
@@ -119,20 +122,23 @@ async fn test_fuse_do_refresh_virtual_column() -> anyhow::Result<()> {
 
         let block_metas = segment_info.block_metas()?;
         for block_meta in block_metas {
-            assert!(block_meta.legacy_virtual_block_meta.is_some());
-            let legacy_virtual_block_meta = block_meta.legacy_virtual_block_meta.clone().unwrap();
+            assert!(block_meta.legacy_virtual_block_meta.is_none());
+            let virtual_loc = &block_meta.virtual_block_meta.as_ref().unwrap().location.0;
+            assert!(dal.exists(virtual_loc).await?);
 
-            let virtual_loc = legacy_virtual_block_meta.virtual_location.0;
-            assert!(dal.exists(&virtual_loc).await?);
+            let layout = segment_info
+                .summary
+                .virtual_layout_for_block(&block_meta)
+                .unwrap();
+            let paths: Vec<_> = virtual_node_paths(layout)
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            assert_eq!(paths, ["", "a", "b"]);
 
-            let schema = read_parquet_schema_async_rs(dal, &virtual_loc, None)
-                .await
-                .ok();
-            assert!(schema.is_some());
-            let schema = schema.unwrap();
-            assert_eq!(schema.fields.len(), 2);
-            assert_eq!(schema.fields[0].name(), "1_v.a");
-            assert_eq!(schema.fields[1].name(), "1_v.b");
+            // One group per source column.
+            let schema = read_parquet_schema_async_rs(dal, virtual_loc, None).await?;
+            assert_eq!(schema.fields.len(), 1);
         }
     }
 
@@ -170,9 +176,10 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_without_cleanup() -> anyhow
     Ok(())
 }
 
-// Simulate a table with both _vb_v2 blocks and one legacy _vb block (by tampering
-// a block's virtual_location prefix). Vacuum prepare should build a commit
-// pipeline but should not change metadata until that pipeline is executed.
+// Simulate a table with shredded sidecars and one block of the legacy _vb format,
+// which is no longer written (by tampering the metadata of a block). Vacuum prepare
+// should build a commit pipeline but should not change metadata until that pipeline
+// is executed.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> anyhow::Result<()> {
     let fixture = setup_table_with_virtual_columns(2).await?;
@@ -180,7 +187,7 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
     let table = fixture.latest_default_table().await?;
     assert!(table.get_table_info().meta.virtual_schema.is_none());
 
-    // Tamper block[0] in segment[0]: change _vb_v2 prefix to _vb (legacy).
+    // Tamper block[0] in segment[0]: replace its sidecar by a _vb (legacy) one.
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
     let operator = fuse_table.get_operator();
     let snapshot = fuse_table.read_table_snapshot().await?.unwrap();
@@ -192,21 +199,19 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
         .await?;
 
     let mut seg_info = SegmentInfo::try_from(seg.as_ref())?;
-    let original_virtual_segment_schema = seg_info
-        .summary
-        .legacy_virtual_segment_schema
-        .clone()
-        .expect("segment should have legacy_virtual_segment_schema");
     let mut blocks = seg_info.blocks.clone();
     let mut bm = Arc::unwrap_or_clone(blocks[0].clone());
-    let vbm = bm
-        .legacy_virtual_block_meta
-        .as_mut()
-        .expect("block should have legacy_virtual_block_meta");
-    vbm.virtual_location.0 = vbm.virtual_location.0.replace(
-        FUSE_TBL_VIRTUAL_BLOCK_PREFIX,
-        FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1,
-    );
+    let prefix = fuse_table.meta_location_generator().prefix();
+    bm.virtual_block_meta = None;
+    bm.legacy_virtual_block_meta = Some(LegacyVirtualBlockMeta {
+        virtual_column_metas: HashMap::new(),
+        virtual_column_size: 128,
+        virtual_location: (
+            format!("{prefix}/{FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1}/legacy.parquet"),
+            0,
+        ),
+        virtual_columns_complete: true,
+    });
     blocks[0] = Arc::new(bm);
     seg_info.blocks = blocks;
     seg_info.format_version = SegmentInfo::VERSION;
@@ -225,7 +230,7 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
         TestFixture::default_table_meta_timestamps(),
     )?;
     let mut segs = snapshot.segments.clone();
-    segs.push((new_seg_loc.clone(), SegmentInfo::VERSION));
+    segs.push((new_seg_loc, SegmentInfo::VERSION));
     new_snap.segments = segs;
     new_snap.summary = merge_statistics(snapshot.summary.clone(), &seg_info.summary, None);
     fuse_table
@@ -251,26 +256,13 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
     assert_eq!(vacuum_result.removed_files, 1);
     assert!(!pipeline_is_empty);
 
-    // Verify table-level virtual schema stays unused and the segment-local
-    // schema is unchanged because the commit pipeline was not executed.
+    // Verify table-level virtual schema stays unused and the legacy block is
+    // unchanged because the commit pipeline was not executed.
     let table = fixture.latest_default_table().await?;
     assert!(table.get_table_info().meta.virtual_schema.is_none());
 
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
     let reader = SegmentInfoReader::new(fuse_table.get_operator(), table.schema());
-    let tampered_segment = reader
-        .read(
-            &(new_seg_loc.clone(), SegmentInfo::VERSION),
-            &CachePolicy::BYPASS,
-        )
-        .await?;
-    assert_eq!(
-        tampered_segment
-            .summary
-            .legacy_virtual_segment_schema
-            .as_ref(),
-        Some(&original_virtual_segment_schema)
-    );
 
     let snap = fuse_table.read_table_snapshot().await?.unwrap();
     let mut legacy_ref_count = 0;
@@ -327,7 +319,7 @@ async fn wait_for_table_lock_waiter(
 
 // REFRESH VIRTUAL COLUMN does not acquire the table lock: it can run concurrently while
 // VACUUM VIRTUAL COLUMN (or DML) holds the table lock, and `h`-prefixed sidecar leases
-// preserve every committed `_vb_v2` sidecar across the concurrent vacuum sweep.
+// preserve every committed `_vb_v3` sidecar across the concurrent vacuum sweep.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep()
 -> anyhow::Result<()> {
@@ -356,7 +348,7 @@ async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep(
         .await?;
 
     // 1. Vacuum acquires the table lock and collects snapshot-referenced segments
-    //    (currently 0 `_vb_v2` sidecars), then pauses before listing/deleting `_vb_v2/`.
+    //    (currently 0 sidecars), then pauses before listing/deleting `_vb_v3/`.
     let vacuum_ctx = fixture.new_query_ctx().await?;
     let table_before = vacuum_ctx.get_table("default", &db, "t_vac_race").await?;
     let table_id = table_before.get_id();
@@ -375,12 +367,12 @@ async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep(
         .await?;
 
     // 2. REFRESH VIRTUAL COLUMN completes without waiting on the table lock, even while
-    //    vacuum still holds it, and vacuum's `_vb_v2` sweep preserves the committed sidecar.
+    //    vacuum still holds it, and vacuum's `_vb_v3` sweep preserves the committed sidecar.
     let refresh_ctx = fixture.new_query_ctx().await?;
     let refresh_sql = format!("REFRESH VIRTUAL COLUMN FOR {db}.t_vac_race");
     execute_command(refresh_ctx, &refresh_sql).await?;
 
-    // 3. Vacuum runs its `_vb_v2` sweep and releases the table lock.
+    // 3. Vacuum runs its `_vb_v3` sweep and releases the table lock.
     cleanup_vacuum_virtual_column_files(vacuum_ctx.clone(), &fuse_before).await?;
     drop(lock_guard);
 
@@ -402,13 +394,13 @@ async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep(
             .await?;
         for bm in seg.block_metas()? {
             let vbm = bm
-                .legacy_virtual_block_meta
+                .virtual_block_meta
                 .as_ref()
-                .expect("refreshed block must carry legacy_virtual_block_meta");
+                .expect("refreshed block must carry virtual_block_meta");
             assert!(
-                dal.exists(&vbm.virtual_location.0).await?,
+                dal.exists(&vbm.location.0).await?,
                 "committed sidecar {} was deleted by concurrent vacuum",
-                vbm.virtual_location.0
+                vbm.location.0
             );
             checked_sidecars += 1;
         }

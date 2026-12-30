@@ -507,7 +507,7 @@ async fn test_optimize_privileges_and_virtual_column_toctou() -> anyhow::Result<
     let toggle_segs = snapshot_segments(&toggle_fuse).await?;
     assert!(
         segment_blocks(&toggle_fuse, &toggle_segs[0]).await?[0]
-            .legacy_virtual_block_meta
+            .virtual_block_meta
             .is_none()
     );
 

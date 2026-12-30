@@ -45,8 +45,8 @@ use crate::io::write::legacy_virtual_column::fast_variant_column;
 /// objects inside arrays included (`a[*].b`). A path is shredded as one typed
 /// kind when it appears in enough of the rows and enough of its values have
 /// that kind. Paths are selected by the rows they appear in until the sidecar
-/// reaches `max_leaves` Parquet leaves; the others stay in the residual
-/// `value` leaf of their closest shredded ancestor.
+/// reaches `max_columns`; the others stay in the residual `value` leaf of
+/// their closest shredded ancestor.
 ///
 /// The layout depends on the values observed, not on the order of the
 /// blocks or of the rows.
@@ -170,20 +170,22 @@ impl VirtualColumnLayoutPlanner {
 
         let mut selected: Vec<AHashMap<u32, SelectedShape>> =
             vec![AHashMap::new(); self.sources.len()];
-        let mut leaves = 0;
+        let mut columns = 0;
         for candidate in candidates {
+            if columns == self.policy.max_columns {
+                break;
+            }
             let stats = &self.sources[candidate.source];
             let shapes = &mut selected[candidate.source];
             let Some(ancestors) = new_ancestors_of(stats, shapes, candidate.node) else {
                 continue;
             };
-            // A value leaf for each new ancestor, and the value and typed
-            // leaves of the path.
-            let cost = ancestors.len() + 2;
-            if leaves + cost > self.policy.max_leaves {
+            // The path and its new ancestors, but not the root.
+            let cost = 1 + ancestors.iter().filter(|(node, _)| *node != ROOT).count();
+            if columns + cost > self.policy.max_columns {
                 continue;
             }
-            leaves += cost;
+            columns += cost;
             shapes.extend(ancestors);
             shapes.insert(candidate.node, SelectedShape::Scalar(candidate.kind));
         }
@@ -199,7 +201,7 @@ impl VirtualColumnLayoutPlanner {
         }
         let layout = build_layout(sources);
         layout.validate()?;
-        debug_assert_eq!(layout.leaf_count as usize, leaves);
+        debug_assert!(self.policy.allows(&layout));
         Ok(Some(layout))
     }
 

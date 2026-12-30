@@ -339,7 +339,7 @@ async fn test_refresh_batch_shared_reads_and_hint_scope() -> anyhow::Result<()> 
         let before_filters = refresh_batch_filters(&fixture).await?;
         assert_eq!(before_blocks.len(), 3);
         assert_eq!(
-            before_blocks[0].legacy_virtual_block_meta.is_some(),
+            before_blocks[0].virtual_block_meta.is_some(),
             mode == RefreshBatchMode::VirtualMetadata
         );
         let ctx = fixture.new_query_ctx().await?;
@@ -706,7 +706,7 @@ async fn refresh_batch_non_index_metadata(
         )
         .await?;
         assert!(!stats.block_hlls[0].is_empty());
-        if blocks[0].legacy_virtual_block_meta.is_none() {
+        if blocks[0].virtual_block_meta.is_none() {
             assert!(stats.block_top_ns[0].contains_key(&6));
         }
         result.insert(
@@ -714,6 +714,7 @@ async fn refresh_batch_non_index_metadata(
             serde_json::to_value((
                 &segment.summary.legacy_virtual_segment_schema,
                 &segment.summary.virtual_col_stats,
+                &segment.summary.virtual_layouts,
                 stats.as_ref(),
             ))?,
         );

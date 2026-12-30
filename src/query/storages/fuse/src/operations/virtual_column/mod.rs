@@ -20,13 +20,11 @@ mod vacuum;
 
 pub(crate) use sampler::SegmentPlanner;
 pub(crate) use sampler::VcLayoutJob;
-pub(crate) use sampler::empty_virtual_mutation;
+pub(crate) use sampler::empty_layout_mutation;
 pub(crate) use sampler::exceeds_segment_limit;
 pub(crate) use sampler::needs_virtual_refresh;
 pub use sampler::virtual_column_source_fields;
-pub(crate) use sidecar::build_legacy_virtual_column_state;
 pub(crate) use sidecar::build_virtual_column_sidecar;
-pub(crate) use sidecar::write_legacy_virtual_column_sidecar;
 pub(crate) use sidecar::write_virtual_column_sidecar;
 pub use vacuum::VirtualColumnVacuumResult;
 pub use vacuum::cleanup_vacuum_virtual_column_files;

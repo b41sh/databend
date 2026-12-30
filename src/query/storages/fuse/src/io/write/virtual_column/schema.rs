@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The Arrow schema of a shredded sidecar, derived from its layout alone.
+//! The Arrow schema of a shredded sidecar, derived from its layout and from
+//! the leaves that its block omits.
 //!
 //! Each source is a nullable root group named by its column id; a SQL NULL
 //! row is a null root. Every node is a group of a nullable `value` leaf of
 //! residual Jsonb bytes and a nullable `typed_value`: a struct of required
 //! field groups for an object, a list of required `element` groups for a
-//! list, or a leaf of the typed kind for a scalar. The depth-first order of
-//! the leaves is the leaf order of the layout.
+//! list, or a leaf of the typed kind for a scalar. A `value` leaf without a
+//! value in the block is left out. The depth-first order of the leaves is the
+//! leaf order of the layout.
 //!
 //! The file is read by Databend only: the residual `value` leaves are Jsonb,
 //! not Variant binary, so the schema has no Variant logical type.
@@ -55,27 +57,35 @@ pub(super) fn node_children(layout: &VirtualLayout) -> Vec<Vec<u32>> {
     children
 }
 
-/// The Arrow schema of the sidecar of `layout`, which must be valid.
-pub(super) fn sidecar_schema(layout: &VirtualLayout) -> Result<SchemaRef> {
-    let children = node_children(layout);
+/// The Arrow schema of a sidecar of `layout`, which must be valid. `columns`
+/// are the Parquet columns of its leaves, `None` for those it omits.
+pub(super) fn sidecar_schema(
+    layout: &VirtualLayout,
+    children: &[Vec<u32>],
+    columns: &[Option<usize>],
+) -> Result<SchemaRef> {
     let fields = layout
         .sources
         .iter()
         .map(|source| {
-            let group = node_group_type(layout, &children, source.root_node)?;
+            let group = node_group_type(layout, children, columns, source.root_node)?;
             Ok(Field::new(source.source_column_id.to_string(), group, true))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(Schema::new(fields)))
 }
 
-/// The struct of the `value` and `typed_value` of `node`.
-pub(super) fn node_group_type(
+/// The struct of the `value`, unless it is omitted, and `typed_value` of `node`.
+fn node_group_type(
     layout: &VirtualLayout,
     children: &[Vec<u32>],
+    columns: &[Option<usize>],
     node: u32,
 ) -> Result<DataType> {
-    let mut fields = vec![Field::new(VALUE, DataType::LargeBinary, true)];
+    let mut fields = Vec::with_capacity(2);
+    if columns[layout.nodes[node as usize].value_leaf as usize].is_some() {
+        fields.push(Field::new(VALUE, DataType::LargeBinary, true));
+    }
     let typed = match &layout.nodes[node as usize].shape {
         VirtualNodeShape::Scalar(kind) => typed_data_type(kind),
         VirtualNodeShape::Object => {
@@ -85,7 +95,7 @@ pub(super) fn node_group_type(
                     let name = layout
                         .field_name(&layout.nodes[*child as usize].step)
                         .ok_or_else(|| invalid_layout("an object child is not a field"))?;
-                    let group = node_group_type(layout, children, *child)?;
+                    let group = node_group_type(layout, children, columns, *child)?;
                     Ok(Field::new(name, group, false))
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -98,7 +108,7 @@ pub(super) fn node_group_type(
             if layout.nodes[element as usize].step != VirtualPathStep::ListElement {
                 return Err(invalid_layout("a list child is not its element"));
             }
-            let group = node_group_type(layout, children, element)?;
+            let group = node_group_type(layout, children, columns, element)?;
             DataType::List(Arc::new(Field::new(ELEMENT, group, false)))
         }
     };

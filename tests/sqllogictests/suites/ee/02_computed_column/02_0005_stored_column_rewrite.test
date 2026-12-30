@@ -717,7 +717,7 @@ WHERE shipping['LOGISTIC_TYPE']::STRING = 'fulfillment';
 ----
 <slt:ignore>{"name":"Optimization hint","value":["Raw VARIANT is <slt:ignore>% of scan read (<slt:ignore>); consider VIRTUAL or STORED columns"]}<slt:ignore>
 
-# Runtime VC fallback (virtual columns planned, but block has no refreshed _vb_v2 sidecar)
+# Runtime VC fallback (virtual columns planned, but block has no refreshed _vb_v3 sidecar)
 # also records `variant bytes read` and annotates the Profile optimization hint.
 statement ok
 CREATE TABLE vc_unrefreshed_profile (
@@ -1066,7 +1066,7 @@ SELECT id, s::BIGINT FROM lazy_cond_cast WHERE s <> 'bad';
 ----
 1 10
 
-# 8b. VC-enabled table: unmaterialized STORED columns stay on _vb_v2 virtual columns
+# 8b. VC-enabled table: unmaterialized STORED columns stay on _vb_v3 virtual columns
 #     until REFRESH STORED COLUMN completes; after REFRESH, BOTH scalar and ARRAY(STRING)
 #     STORED columns upgrade transparently (including inside unflattened SubqueryExprs).
 statement ok

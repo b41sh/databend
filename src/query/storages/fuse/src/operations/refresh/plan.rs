@@ -60,10 +60,7 @@ use super::scan::selection_not_found_error;
 use super::scan::unscheduled_stored_dependency;
 use crate::FuseTable;
 use crate::io::FuseCaches;
-use crate::io::LegacyVirtualColumnBuilder;
 use crate::io::SegmentInfoReader;
-use crate::io::VirtualColumnFormat;
-use crate::io::VirtualColumnLayoutPlanner;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 use crate::operations::PlanOutcome;
@@ -197,7 +194,6 @@ struct RefreshPlanConfig<'a> {
     stored_targets: Vec<TableField>,
     index_specs: Vec<Arc<table_index::IndexSpec>>,
     virtual_column_overwrite: Option<bool>,
-    virtual_format: VirtualColumnFormat,
     virtual_source_column_ids: HashSet<ColumnId>,
     vc_segment_mode: bool,
     strict_index_errors: bool,
@@ -358,7 +354,6 @@ async fn inspect_segment_batch(
 
             let needs_virtual_column = config.virtual_column_overwrite.is_some_and(|overwrite| {
                 virtual_column::needs_virtual_refresh(
-                    config.virtual_format,
                     seg.virtual_layouts.as_ref(),
                     block_meta,
                     overwrite || rewrote_variant,
@@ -555,10 +550,16 @@ pub async fn plan_unified_refresh(
     if segment_locs.as_ref().is_some_and(Vec::is_empty) {
         return Ok(PlanOutcome::empty(false));
     }
-    if matches!(component, RefreshComponentFilter::VirtualColumns { .. })
-        && !table.enable_virtual_column()
-    {
-        return Err(ErrorCode::VirtualColumnError(VC_DISABLED_MSG));
+    if matches!(component, RefreshComponentFilter::VirtualColumns { .. }) {
+        if !table.enable_virtual_column() {
+            return Err(ErrorCode::VirtualColumnError(VC_DISABLED_MSG));
+        }
+        // Their segments have no place for the metadata of the sidecars.
+        if table.is_column_oriented() {
+            return Err(ErrorCode::VirtualColumnError(
+                "Virtual columns are not supported on tables with segment_format = 'column_oriented'",
+            ));
+        }
     }
     if user_block_limit == Some(0) {
         return Ok(PlanOutcome::empty(false));
@@ -578,19 +579,6 @@ pub async fn plan_unified_refresh(
     let table_schema = table.schema();
     let schema_with_stream = table.schema_with_stream();
     let (vc_source_schema, vc_fields) = virtual_column::virtual_column_source_fields(&table_schema);
-    let vc_policy = table.legacy_virtual_column_layout_policy();
-    let virtual_format = table.virtual_column_format();
-    // Whether the table can build sidecars of its format from its sources.
-    let check_virtual_sources = || match virtual_format {
-        VirtualColumnFormat::Legacy => {
-            LegacyVirtualColumnBuilder::try_create(vc_source_schema.clone(), vc_policy).map(|_| ())
-        }
-        VirtualColumnFormat::Variant => VirtualColumnLayoutPlanner::try_create(
-            vc_source_schema.clone(),
-            table.virtual_layout_policy(),
-        )
-        .map(|_| ()),
-    };
     let virtual_column_overwrite = match component {
         RefreshComponentFilter::VirtualColumns { overwrite } => {
             if vc_fields.is_empty() {
@@ -598,7 +586,6 @@ pub async fn plan_unified_refresh(
                     "Virtual column only support variant type, but this table don't have variant type fields",
                 ));
             }
-            check_virtual_sources()?;
             Some(*overwrite)
         }
         RefreshComponentFilter::All
@@ -607,7 +594,7 @@ pub async fn plan_unified_refresh(
                 && !table.is_column_oriented()
                 && !vc_fields.is_empty() =>
         {
-            check_virtual_sources().ok().map(|_| false)
+            Some(false)
         }
         _ => None,
     };
@@ -741,7 +728,6 @@ pub async fn plan_unified_refresh(
         stored_targets,
         index_specs,
         virtual_column_overwrite,
-        virtual_format,
         virtual_source_column_ids,
         vc_segment_mode,
         strict_index_errors: matches!(component, RefreshComponentFilter::Indexes { .. }),
@@ -906,11 +892,9 @@ pub async fn plan_unified_refresh(
                     && part.virtual_mode != VirtualRefreshMode::BuildSidecar
                 {
                     if part.virtual_mode == VirtualRefreshMode::StampEmpty {
-                        if let Some(entry) = virtual_column::empty_virtual_mutation(
-                            virtual_format,
-                            part.index,
-                            part.block_meta,
-                        ) {
+                        if let Some(entry) =
+                            virtual_column::empty_layout_mutation(part.index, part.block_meta)
+                        {
                             let stats = seg_stats.entry(segment_idx).or_default();
                             stats.components.virtual_blocks += 1;
                             if vc_segment_mode && has_layout {

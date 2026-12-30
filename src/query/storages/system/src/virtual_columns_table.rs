@@ -32,9 +32,12 @@ use databend_common_meta_app::schema::TableMeta;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::TableContext;
 use databend_common_storages_fuse::io::SegmentsIO;
+use databend_common_storages_fuse::table_functions::has_residual_values;
+use databend_common_storages_fuse::table_functions::virtual_kind_data_type;
+use databend_common_storages_fuse::table_functions::virtual_node_paths;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use databend_storages_common_table_meta::meta::SegmentInfo;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
 use itertools::Itertools;
 use jsonb::keypath::OwnedKeyPaths;
 
@@ -107,20 +110,17 @@ impl AsyncSystemTable for VirtualColumnsTable {
                 let Ok(fuse_table) = FuseTable::try_from_table(table.as_ref()) else {
                     continue;
                 };
-                if !fuse_table.enable_virtual_column() {
+                // Column-oriented segments do not store virtual columns.
+                if !fuse_table.enable_virtual_column() || fuse_table.is_column_oriented() {
                     continue;
                 }
                 let Some(snapshot) = fuse_table.read_table_snapshot().await? else {
                     continue;
                 };
 
-                // Merge the segment-local virtual schemas into one summary schema.
-                // Key is (source_column_id, canonical path), value is the union of
-                // observed data types across segments.
                 let segments_io =
                     SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), fuse_table.schema());
-                let mut merged: BTreeMap<(u32, String), Vec<LegacyVirtualColumnPhysicalType>> =
-                    BTreeMap::new();
+                let mut merged = ColumnTypes::new();
                 let chunk_size = (ctx.get_settings().get_max_threads()? as usize * 4).max(1);
                 for chunk in snapshot.segments.chunks(chunk_size) {
                     let segments = segments_io
@@ -128,30 +128,8 @@ impl AsyncSystemTable for VirtualColumnsTable {
                         .await?;
                     for segment in segments {
                         let segment = segment?;
-                        let Some(schema) = &segment.summary.legacy_virtual_segment_schema else {
-                            continue;
-                        };
-                        for column in &schema.column_paths {
-                            for path in &column.paths {
-                                let column_id = path.column_id;
-                                let entry = merged
-                                    .entry((column.source_column_id, path.path.clone()))
-                                    .or_default();
-                                for block in &segment.blocks {
-                                    let Some(column_meta) = block
-                                        .legacy_virtual_block_meta
-                                        .as_ref()
-                                        .and_then(|meta| meta.virtual_column_metas.get(&column_id))
-                                    else {
-                                        continue;
-                                    };
-                                    let physical_type = column_meta.physical_type();
-                                    if !entry.contains(&physical_type) {
-                                        entry.push(physical_type);
-                                    }
-                                }
-                            }
-                        }
+                        add_legacy_columns(&segment, &mut merged);
+                        add_shredded_columns(&segment, &mut merged);
                     }
                 }
                 if merged.is_empty() {
@@ -163,22 +141,13 @@ impl AsyncSystemTable for VirtualColumnsTable {
                     let Ok(source_field) = table_schema.field_of_column_id(source_column_id) else {
                         continue;
                     };
-                    let name = OwnedKeyPaths::from_canonical_path(&path)
-                        .map(|path| path.to_canonical_path())
-                        .unwrap_or(path);
                     data_types.sort_by_key(|data_type| format!("{data_type:?}"));
-                    data_types.dedup();
 
                     database_names.push(db.name().to_owned());
                     table_names.push(table.name().to_owned());
                     source_column_names.push(source_field.name().clone());
-                    virtual_column_names.push(name);
-                    virtual_column_types.push(
-                        data_types
-                            .iter()
-                            .map(|data_type| data_type.table_data_type().to_string())
-                            .join(", "),
-                    );
+                    virtual_column_names.push(path);
+                    virtual_column_types.push(data_types.iter().join(", "));
                 }
             }
         }
@@ -190,6 +159,73 @@ impl AsyncSystemTable for VirtualColumnsTable {
             StringType::from_data(virtual_column_names),
             StringType::from_data(virtual_column_types),
         ]))
+    }
+}
+
+/// The types that the values of each virtual column of a table are stored as,
+/// over all its segments, by source column id and canonical path.
+type ColumnTypes = BTreeMap<(u32, String), Vec<TableDataType>>;
+
+fn add_type(types: &mut Vec<TableDataType>, data_type: TableDataType) {
+    if !types.contains(&data_type) {
+        types.push(data_type);
+    }
+}
+
+fn add_legacy_columns(segment: &SegmentInfo, columns: &mut ColumnTypes) {
+    let Some(schema) = &segment.summary.legacy_virtual_segment_schema else {
+        return;
+    };
+    for column in &schema.column_paths {
+        for path in &column.paths {
+            let name = OwnedKeyPaths::from_canonical_path(&path.path)
+                .map_or_else(|_| path.path.clone(), |path| path.to_canonical_path());
+            let types = columns.entry((column.source_column_id, name)).or_default();
+            for block in &segment.blocks {
+                if let Some(meta) = block
+                    .legacy_virtual_block_meta
+                    .as_ref()
+                    .and_then(|meta| meta.virtual_column_metas.get(&path.column_id))
+                {
+                    add_type(types, meta.physical_type().table_data_type());
+                }
+            }
+        }
+    }
+}
+
+/// Adds the typed paths of the layouts. A path is also a Variant if some block
+/// keeps values of other types.
+fn add_shredded_columns(segment: &SegmentInfo, columns: &mut ColumnTypes) {
+    let Some(layouts) = &segment.summary.virtual_layouts else {
+        return;
+    };
+    for (index, layout) in layouts.layouts.iter().enumerate() {
+        let sidecars = segment
+            .blocks
+            .iter()
+            .filter_map(|block| block.virtual_block_meta.as_ref())
+            .filter(|meta| {
+                meta.layout_index as usize == index
+                    && meta.layout_fingerprint == layout.schema_fingerprint
+            })
+            .collect::<Vec<_>>();
+        if sidecars.is_empty() {
+            continue;
+        }
+        for (node, path) in layout.nodes.iter().zip(virtual_node_paths(layout)) {
+            let VirtualNodeShape::Scalar(kind) = &node.shape else {
+                continue;
+            };
+            let types = columns.entry(path).or_default();
+            add_type(types, virtual_kind_data_type(kind));
+            if sidecars
+                .iter()
+                .any(|meta| has_residual_values(&meta.leaves, node))
+            {
+                add_type(types, TableDataType::Variant);
+            }
+        }
     }
 }
 

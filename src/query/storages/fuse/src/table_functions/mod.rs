@@ -37,6 +37,7 @@ mod fuse_virtual_column_build;
 mod fuse_virtual_column_parquet_meta;
 mod fuse_virtual_column_segment_schema;
 mod set_cache_capacity;
+mod virtual_column_diagnostics;
 
 pub use authorization::check_table_select;
 pub use clustering_information::ClusteringInformationFunc;
@@ -73,3 +74,6 @@ pub use fuse_virtual_column_build::FuseVirtualColumnBuildFunc;
 pub use fuse_virtual_column_parquet_meta::FuseVirtualColumnParquetMetaFunc;
 pub use fuse_virtual_column_segment_schema::FuseVirtualColumnSegmentSchemaFunc;
 pub use set_cache_capacity::SetCacheCapacity;
+pub use virtual_column_diagnostics::has_residual_values;
+pub use virtual_column_diagnostics::virtual_kind_data_type;
+pub use virtual_column_diagnostics::virtual_node_paths;

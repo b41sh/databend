@@ -19,32 +19,47 @@ INSERT INTO t SELECT parse_json('{"app":{"name":"alpha"}}') FROM numbers(1000)
 statement ok
 REFRESH VIRTUAL COLUMN FOR t OVERWRITE
 
-query TI
-SELECT count(virtual_column_v1_size) = count(*), count(virtual_column_v2_size)
-FROM fuse_block('test_vc_variant_storage', 't')
-----
-true 0
-
-statement ok
-ALTER TABLE t SET OPTIONS(virtual_column_format = 'variant')
-
-statement ok
-REFRESH VIRTUAL COLUMN FOR t OVERWRITE
-
-# Refresh replaces V1. The current snapshot counts each live file exactly once.
-query ITTT
+# The current snapshot counts each live file exactly once.
+query IBBB
 SELECT count(virtual_column_v1_size), count(virtual_column_v2_size) = count(*),
        sum(virtual_column_size) = sum(virtual_column_v2_size), sum(virtual_column_size) > 0
 FROM fuse_block('test_vc_variant_storage', 't')
 ----
-0 true true true
+0 1 1 1
 
-query TT
+query TTTTT
+SHOW VIRTUAL COLUMNS FROM t
+----
+test_vc_variant_storage t v app.name String
+
+query T
+SELECT DISTINCT virtual_schema::STRING
+FROM fuse_virtual_column_segment_schema('test_vc_variant_storage', 't')
+----
+[{"data_type":"String","layout_index":0,"path":"v.app.name"}]
+
+# Node 2 is app.name, below the root and app. Every value has its typed kind.
+query BTTTT
+SELECT DISTINCT virtual_columns_complete, virtual_column_metas #>> '{2,path}',
+       virtual_column_metas #>> '{2,data_type}', virtual_column_metas #>> '{2,min}',
+       virtual_column_metas #>> '{2,residual_len}'
+FROM fuse_virtual_column_block_meta('test_vc_variant_storage', 't')
+----
+1 v.app.name String alpha NULL
+
+query BTB
+SELECT DISTINCT virtual_column_size > 0, direct_columns['v.app.name'] #>> '{type}',
+       shared_columns['v.app.name'] IS NULL
+FROM fuse_virtual_column_parquet_meta('test_vc_variant_storage', 't')
+----
+1 String 1
+
+query BB
 SELECT virtual_column_size = (SELECT sum(virtual_column_v2_size) FROM fuse_block('test_vc_variant_storage', 't')),
        index_size >= virtual_column_size
 FROM system.tables WHERE database = 'test_vc_variant_storage' AND name = 't'
 ----
-true true
+1 1
 
 statement ok
 INSERT INTO t SELECT parse_json('{"app":{"name":"beta"}}') FROM numbers(1000)
@@ -53,11 +68,11 @@ statement ok
 OPTIMIZE TABLE t COMPACT
 
 # No REFRESH between rewriting the blocks and reading their new sidecars.
-query ITT
+query IBB
 SELECT count(virtual_column_v1_size), count(virtual_column_v2_size) = count(*),
        sum(virtual_column_v2_size) > 0 FROM fuse_block('test_vc_variant_storage', 't')
 ----
-0 true true
+0 1 1
 
 query TI
 SELECT v #>> '{app,name}', count(*) FROM t GROUP BY 1 ORDER BY 1
@@ -65,12 +80,12 @@ SELECT v #>> '{app,name}', count(*) FROM t GROUP BY 1 ORDER BY 1
 alpha 1000
 beta 1000
 
-query TT
+query BB
 SELECT sum(virtual_block_count) = sum(block_count),
        sum(virtual_column_size) = (SELECT sum(virtual_column_v2_size) FROM fuse_block('test_vc_variant_storage', 't'))
 FROM fuse_segment('test_vc_variant_storage', 't')
 ----
-true true
+1 1
 
 statement ok
 ALTER TABLE t SET OPTIONS(enable_virtual_column = false)
@@ -94,7 +109,7 @@ beta 1000
 # nested lists exercise leaf ordering, empty arrays and definition levels.
 statement ok
 CREATE TABLE tc (id INT, v VARIANT, w VARIANT NULL) CLUSTER BY (id)
-    storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+    storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO tc SELECT number, parse_json('{"a":[{"x":1},{"x":2}]}'), parse_json('{"s":"one"}') FROM numbers(10000)
@@ -105,16 +120,56 @@ INSERT INTO tc SELECT number, parse_json('{"a":[]}'), NULL FROM numbers(10000)
 statement ok
 ALTER TABLE tc RECLUSTER FINAL
 
-query ITT
+query IBB
 SELECT count(virtual_column_v1_size), count(virtual_column_v2_size) = count(*),
        sum(virtual_column_v2_size) > 0 FROM fuse_block('test_vc_variant_storage', 'tc')
 ----
-0 true true
+0 1 1
 
 query IIII
 SELECT count(*), count(v #>> '{a,0,x}'), sum((v #>> '{a,-1,x}')::BIGINT), count(w #>> '{s}') FROM tc
 ----
 20000 10000 20000 10000
+
+# A path is also a Variant if some of its values have another type. A JSON
+# null does not count, and [*] stands for every element of an array.
+statement ok
+CREATE TABLE tm (v VARIANT) storage_format = 'parquet' enable_virtual_column = true
+
+statement ok
+INSERT INTO tm VALUES
+    ('{"a":1,"b":1,"l":[{"k":1}]}'), ('{"a":2,"b":null,"l":[]}'),
+    ('{"a":3,"b":2,"l":[{"k":2},{"k":3}]}'), ('{"a":"x","b":3}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR tm OVERWRITE
+
+query TTTTT
+SHOW VIRTUAL COLUMNS FROM tm
+----
+test_vc_variant_storage tm v a UInt64, Variant
+test_vc_variant_storage tm v b UInt64
+test_vc_variant_storage tm v l[*].k UInt64
+
+query BB
+SELECT virtual_columns_complete, virtual_column_metas::STRING LIKE '%"path":"v.a"%'
+FROM fuse_virtual_column_block_meta('test_vc_variant_storage', 'tm')
+----
+0 1
+
+# The residual string of a is a Jsonb column of the file.
+query TT
+SELECT direct_columns['v.a'] #>> '{type}', shared_columns['v.a'] #>> '{type}'
+FROM fuse_virtual_column_parquet_meta('test_vc_variant_storage', 'tm')
+----
+UInt64 Variant
+
+# Column-oriented segments cannot store the metadata of the sidecars.
+statement ok
+CREATE TABLE tco (v VARIANT) storage_format = 'parquet' segment_format = 'column_oriented' enable_virtual_column = true
+
+statement error (?s).*Virtual columns are not supported on tables with segment_format.*
+REFRESH VIRTUAL COLUMN FOR tco
 
 statement ok
 UNSET enable_compact_after_write

@@ -49,6 +49,9 @@ use crate::table_functions::TableMetaFuncTemplate;
 use crate::table_functions::function_template::TableMetaFunc;
 use crate::table_functions::fuse_block_statistics::build_variant;
 use crate::table_functions::fuse_virtual_column_parquet_meta::build_source_column_name_map;
+use crate::table_functions::virtual_column_diagnostics::NodeNames;
+use crate::table_functions::virtual_column_diagnostics::block_columns;
+use crate::table_functions::virtual_column_diagnostics::has_residual_values;
 
 pub struct FuseVirtualColumnBlockMeta;
 pub type FuseVirtualColumnBlockMetaFunc = TableMetaFuncTemplate<FuseVirtualColumnBlockMeta>;
@@ -90,6 +93,10 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
         let source_column_names = build_source_column_name_map(tbl.schema().as_ref());
         // An ATTACH table with a column list shows only the listed columns.
         let listed_only = FuseTable::has_attached_column_list(&tbl.schema());
+        let names = NodeNames {
+            source_column_names: &source_column_names,
+            listed_only,
+        };
         let func_ctx = ctx.get_function_context()?;
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
         let mut segment_locations = Vec::new();
@@ -119,7 +126,26 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                     block_locations.push(block.location.0.clone());
                     row_counts.push(block.row_count);
 
-                    if let Some(legacy_virtual_block_meta) = &block.legacy_virtual_block_meta {
+                    // Queries prefer the shredded sidecar of a block that has both.
+                    if let Some(meta) = &block.virtual_block_meta {
+                        virtual_locations.push(Some(meta.location.0.clone()));
+                        virtual_column_sizes.push(Some(meta.file_size));
+                        // Both are null if queries cannot use the sidecar.
+                        let layout = segment.summary.virtual_layout_for_block(block);
+                        let columns = layout.and_then(|layout| {
+                            block_columns(meta, block.row_count, layout, &names, &func_ctx).ok()
+                        });
+                        virtual_columns_complete.push(layout.filter(|_| columns.is_some()).map(
+                            |layout| {
+                                !layout
+                                    .nodes
+                                    .iter()
+                                    .any(|node| has_residual_values(&meta.leaves, node))
+                            },
+                        ));
+                        virtual_column_metas.push(columns);
+                    } else if let Some(legacy_virtual_block_meta) = &block.legacy_virtual_block_meta
+                    {
                         virtual_locations.push(Some(
                             legacy_virtual_block_meta.virtual_location.0.to_string(),
                         ));

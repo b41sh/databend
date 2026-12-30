@@ -2,7 +2,7 @@ statement ok
 SET enable_experimental_virtual_column = 1
 
 statement ok
-CREATE OR REPLACE TABLE t_v2_string_path(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+CREATE OR REPLACE TABLE t_v2_string_path(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO t_v2_string_path VALUES
@@ -39,7 +39,7 @@ statement ok
 DROP TABLE t_v2_string_path
 
 statement ok
-CREATE OR REPLACE TABLE t_v2_typed_path(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+CREATE OR REPLACE TABLE t_v2_typed_path(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO t_v2_typed_path VALUES
@@ -83,7 +83,7 @@ statement ok
 DROP TABLE t_v2_typed_path
 
 statement ok
-CREATE OR REPLACE TABLE t_v2_json_null(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+CREATE OR REPLACE TABLE t_v2_json_null(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO t_v2_json_null VALUES
@@ -132,7 +132,7 @@ statement ok
 SET enable_compact_after_write = 0
 
 statement ok
-CREATE OR REPLACE TABLE t_v2_bounds(v VARIANT) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+CREATE OR REPLACE TABLE t_v2_bounds(v VARIANT) storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO t_v2_bounds VALUES

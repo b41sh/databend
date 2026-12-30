@@ -146,7 +146,6 @@ use parking_lot::Mutex;
 use sha2::Digest;
 
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
-use crate::DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES;
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use crate::FUSE_OPT_KEY_ATTACH_COLUMN_IDS;
 use crate::FUSE_OPT_KEY_BLOCK_IN_MEM_SIZE_THRESHOLD;
@@ -161,7 +160,6 @@ use crate::FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN;
 use crate::FUSE_OPT_KEY_FILE_SIZE;
 use crate::FUSE_OPT_KEY_ROW_PER_BLOCK;
 use crate::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
-use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use crate::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use crate::FuseSegmentFormat;
@@ -180,7 +178,6 @@ use crate::io::SnapshotStatsReader;
 use crate::io::TableFileOwner;
 use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::VirtualColumnFormat;
 use crate::io::VirtualLayoutPolicy;
 use crate::io::WriteSettings;
 use crate::operations::ChangesDesc;
@@ -529,25 +526,11 @@ impl FuseTable {
         }
     }
 
-    pub fn virtual_column_format(&self) -> VirtualColumnFormat {
-        VirtualColumnFormat::from_option(
-            self.table_info
-                .options()
-                .get(FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT)
-                .map(String::as_str),
-        )
-    }
-
-    /// The leaf budget is fixed for now; the path statistics limit is shared
-    /// with the legacy format.
+    /// The table options are shared with the legacy format, but the column
+    /// limit is for all the source columns together, not for each of them.
     pub fn virtual_layout_policy(&self) -> VirtualLayoutPolicy {
-        VirtualLayoutPolicy::new(
-            DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES,
-            self.get_option(
-                FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
-                DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
-            ),
-        )
+        let options = self.legacy_virtual_column_layout_policy();
+        VirtualLayoutPolicy::new(options.max_direct_columns, options.max_path_statistics)
     }
 
     pub async fn remove_inverted_index_files_by_op(

@@ -49,14 +49,12 @@ use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_PER_BLOCK;
 use databend_common_storages_fuse::FUSE_OPT_KEY_ROW_PER_PAGE;
 use databend_common_storages_fuse::FUSE_OPT_KEY_STRING_DICTIONARY_PAGE_SIZE;
 use databend_common_storages_fuse::FUSE_OPT_KEY_VECTOR_BLOCK_SIZE;
-use databend_common_storages_fuse::FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT;
 use databend_common_storages_fuse::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use databend_common_storages_fuse::FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use databend_common_storages_fuse::MAX_RECLUSTER_DEPTH;
 use databend_common_storages_fuse::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
 use databend_common_storages_fuse::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
 use databend_common_storages_fuse::MIN_RECLUSTER_DEPTH;
-use databend_common_storages_fuse::VIRTUAL_COLUMN_FORMAT_VARIANT;
 use databend_storages_common_index::BloomIndex;
 use databend_storages_common_index::RangeIndex;
 use databend_storages_common_table_meta::table::OPT_KEY_ANALYZE_COUNT_MIN_SKETCH_ERROR_RATE;
@@ -120,7 +118,6 @@ pub static CREATE_FUSE_OPTIONS: LazyLock<HashSet<&'static str>> = LazyLock::new(
     r.insert(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN);
     r.insert(FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS);
     r.insert(FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS);
-    r.insert(FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT);
     r.insert(FUSE_OPT_KEY_AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD);
 
     r.insert(OPT_KEY_BLOOM_INDEX_COLUMNS);
@@ -253,7 +250,6 @@ pub static UNSET_TABLE_OPTIONS_WHITE_LIST: LazyLock<HashSet<&'static str>> = Laz
     r.insert(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN);
     r.insert(FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS);
     r.insert(FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS);
-    r.insert(FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT);
     r.insert(FUSE_OPT_KEY_ENABLE_SEGMENT_ZONE_MAP);
     r.insert(OPT_KEY_ENABLE_COPY_DEDUP_FULL_PATH);
     r.insert(FUSE_OPT_KEY_DATA_PAGE_ROWS);
@@ -562,13 +558,6 @@ pub fn is_valid_fuse_virtual_column_opt(
 ) -> databend_common_exception::Result<()> {
     if let Some(value) = options.get(FUSE_OPT_KEY_ENABLE_VIRTUAL_COLUMN) {
         value.parse::<bool>()?;
-    }
-    if let Some(value) = options.get(FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT) {
-        if !value.eq_ignore_ascii_case(VIRTUAL_COLUMN_FORMAT_VARIANT) {
-            return Err(ErrorCode::TableOptionInvalid(format!(
-                "{FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT} must be '{VIRTUAL_COLUMN_FORMAT_VARIANT}', got: {value}"
-            )));
-        }
     }
     Ok(())
 }

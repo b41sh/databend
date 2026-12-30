@@ -14,10 +14,10 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
+use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
@@ -40,23 +40,22 @@ use databend_storages_common_index::LegacyVirtualColumnIdWithMeta;
 use databend_storages_common_index::LegacyVirtualColumnNameIndex;
 use databend_storages_common_index::LegacyVirtualColumnNode;
 use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
+use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractBlockMeta;
-use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use log::warn;
 
 use crate::FuseTable;
 use crate::io::SegmentsIO;
-use crate::io::read::ColumnOrientedSegmentReader;
-use crate::io::read::RowOrientedSegmentReader;
-use crate::io::read::SegmentReader;
 use crate::io::read::load_legacy_virtual_column_file_meta;
 use crate::sessions::TableContext;
 use crate::table_functions::TableMetaFuncTemplate;
 use crate::table_functions::function_template::TableMetaFunc;
 use crate::table_functions::fuse_block_statistics::build_variant;
+use crate::table_functions::virtual_column_diagnostics::NodeNames;
+use crate::table_functions::virtual_column_diagnostics::sidecar_file_entries;
 
 pub struct FuseVirtualColumnParquetMeta;
 pub type FuseVirtualColumnParquetMetaFunc = TableMetaFuncTemplate<FuseVirtualColumnParquetMeta>;
@@ -85,24 +84,6 @@ impl TableMetaFunc for FuseVirtualColumnParquetMeta {
         snapshot: Arc<TableSnapshot>,
         limit: Option<usize>,
     ) -> Result<DataBlock> {
-        match tbl.is_column_oriented() {
-            true => {
-                Self::apply_generic::<ColumnOrientedSegmentReader>(ctx, tbl, snapshot, limit).await
-            }
-            false => {
-                Self::apply_generic::<RowOrientedSegmentReader>(ctx, tbl, snapshot, limit).await
-            }
-        }
-    }
-}
-
-impl FuseVirtualColumnParquetMeta {
-    async fn apply_generic<R: SegmentReader>(
-        ctx: &Arc<dyn TableContext>,
-        tbl: &FuseTable,
-        snapshot: Arc<TableSnapshot>,
-        limit: Option<usize>,
-    ) -> Result<DataBlock> {
         let limit = limit.unwrap_or(usize::MAX);
         let len = std::cmp::min(snapshot.summary.block_count as usize, limit);
 
@@ -120,55 +101,78 @@ impl FuseVirtualColumnParquetMeta {
         let source_column_names = build_source_column_name_map(schema.as_ref());
         // An ATTACH table with a column list shows only the listed columns.
         let listed_only = FuseTable::has_attached_column_list(&schema);
+        let names = NodeNames {
+            source_column_names: &source_column_names,
+            listed_only,
+        };
         let func_ctx = ctx.get_function_context()?;
         let mut num_rows = 0;
         let chunk_size =
             std::cmp::min(ctx.get_settings().get_max_threads()? as usize * 4, len).max(1);
-        let projection = HashSet::new();
-        'outer: for chunk in snapshot.segments.chunks(chunk_size) {
-            let chunk_refs = chunk.iter().collect::<Vec<_>>();
+        // Column-oriented segments do not store virtual columns.
+        let segments = match tbl.is_column_oriented() {
+            true => &[],
+            false => snapshot.segments.as_slice(),
+        };
+        'outer: for chunk in segments.chunks(chunk_size) {
             let segments = segments_io
-                .generic_read_compact_segments::<R>(&chunk_refs, CachePolicy::DEFAULT, &projection)
+                .read_segments::<SegmentInfo>(chunk, CachePolicy::DEFAULT)
                 .await?;
             for segment in segments {
                 let segment = segment?;
-                for block_meta in segment.block_metas()? {
-                    let Some(legacy_virtual_block_meta) = block_meta.legacy_virtual_block_meta()
-                    else {
-                        continue;
-                    };
-                    let virtual_location = legacy_virtual_block_meta.virtual_location.0;
-                    let virtual_meta = match load_legacy_virtual_column_file_meta(
-                        tbl.operator.clone(),
-                        &virtual_location,
-                        ctx.cache_policy(),
-                    )
-                    .await
-                    {
-                        Ok(meta) => meta,
-                        Err(error) => {
-                            warn!(
-                                "Failed to load virtual column metadata from {}: {}",
-                                virtual_location, error
-                            );
-                            continue;
+                for block_meta in &segment.blocks {
+                    // A block has both files if it was written before its migration completed.
+                    let legacy = block_meta.legacy_virtual_block_meta.as_ref().map(|meta| {
+                        (
+                            SidecarFormat::Legacy,
+                            &meta.virtual_location.0,
+                            meta.virtual_column_size,
+                        )
+                    });
+                    let shredded = block_meta
+                        .virtual_block_meta
+                        .as_ref()
+                        .map(|meta| (SidecarFormat::Shredded, &meta.location.0, meta.file_size));
+                    for (format, virtual_location, size) in legacy.into_iter().chain(shredded) {
+                        let entries = match format {
+                            SidecarFormat::Legacy => load_legacy_virtual_column_file_meta(
+                                tbl.operator.clone(),
+                                virtual_location,
+                                ctx.cache_policy(),
+                            )
+                            .await
+                            .map(|meta| {
+                                collect_virtual_column_entries(
+                                    &meta,
+                                    &source_column_names,
+                                    listed_only,
+                                )
+                            }),
+                            SidecarFormat::Shredded => {
+                                shredded_entries(tbl, &segment, block_meta, &names).await
+                            }
+                        };
+                        let entries = match entries {
+                            Ok(entries) => entries,
+                            Err(error) => {
+                                warn!(
+                                    "Failed to load virtual column metadata from {}: {}",
+                                    virtual_location, error
+                                );
+                                continue;
+                            }
+                        };
+                        let (direct, shared) = virtual_column_entry_variants(entries, &func_ctx);
+                        block_locations.push(block_meta.location.0.clone());
+                        virtual_locations.push(virtual_location.clone());
+                        virtual_column_sizes.push(size);
+                        row_counts.push(block_meta.row_count);
+                        direct_columns.push(direct);
+                        shared_columns.push(shared);
+                        num_rows += 1;
+                        if num_rows >= limit {
+                            break 'outer;
                         }
-                    };
-                    let (direct, shared) = virtual_column_file_variants(
-                        &virtual_meta,
-                        &source_column_names,
-                        listed_only,
-                        &func_ctx,
-                    );
-                    block_locations.push(block_meta.location_path());
-                    virtual_locations.push(virtual_location);
-                    virtual_column_sizes.push(legacy_virtual_block_meta.virtual_column_size);
-                    row_counts.push(block_meta.row_count());
-                    direct_columns.push(direct);
-                    shared_columns.push(shared);
-                    num_rows += 1;
-                    if num_rows >= limit {
-                        break 'outer;
                     }
                 }
             }
@@ -190,6 +194,28 @@ impl FuseVirtualColumnParquetMeta {
     }
 }
 
+enum SidecarFormat {
+    Legacy,
+    Shredded,
+}
+
+async fn shredded_entries(
+    tbl: &FuseTable,
+    segment: &SegmentInfo,
+    block: &BlockMeta,
+    names: &NodeNames<'_>,
+) -> Result<Vec<VirtualColumnEntry>> {
+    let (Some(meta), Some(layout)) = (
+        &block.virtual_block_meta,
+        segment.summary.virtual_layout_for_block(block),
+    ) else {
+        return Err(ErrorCode::StorageOther(
+            "the segment has no layout for the sidecar",
+        ));
+    };
+    sidecar_file_entries(&tbl.operator, meta, block.row_count, layout, names).await
+}
+
 /// `listed_only` keeps only the source columns of `source_column_names`.
 pub(crate) fn virtual_column_file_variants(
     virtual_meta: &LegacyVirtualColumnFileMeta,
@@ -197,7 +223,17 @@ pub(crate) fn virtual_column_file_variants(
     listed_only: bool,
     func_ctx: &FunctionContext,
 ) -> (Vec<u8>, Vec<u8>) {
-    let entries = collect_virtual_column_entries(virtual_meta, source_column_names, listed_only);
+    virtual_column_entry_variants(
+        collect_virtual_column_entries(virtual_meta, source_column_names, listed_only),
+        func_ctx,
+    )
+}
+
+/// The `direct` entries, which are the typed columns, and all the others.
+fn virtual_column_entry_variants(
+    entries: Vec<VirtualColumnEntry>,
+    func_ctx: &FunctionContext,
+) -> (Vec<u8>, Vec<u8>) {
     let mut direct = BTreeMap::new();
     let mut shared = BTreeMap::new();
     for entry in entries {

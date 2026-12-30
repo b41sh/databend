@@ -99,6 +99,7 @@ fn virtual_layouts(l: &VirtualSegmentLayouts) -> usize {
 fn virtual_block_meta(v: &VirtualBlockMeta) -> usize {
     let leaves = &v.leaves;
     location(&v.location)
+        + leaves.omitted_leaves.capacity()
         + option(&leaves.offsets, |offsets| vec(offsets, none))
         + vec(&leaves.lens, none)
         + vec(&leaves.non_null_counts, none)

@@ -65,7 +65,6 @@ pub(crate) use virtual_column::ELEMENT as VIRTUAL_ELEMENT;
 pub(crate) use virtual_column::TYPED_VALUE as VIRTUAL_TYPED_VALUE;
 pub(crate) use virtual_column::VALUE as VIRTUAL_VALUE;
 pub use virtual_column::VirtualColumnBuilder;
-pub use virtual_column::VirtualColumnFormat;
 pub use virtual_column::VirtualColumnLayoutPlanner;
 pub use virtual_column::VirtualLayoutPolicy;
 pub use virtual_column::VirtualSidecar;

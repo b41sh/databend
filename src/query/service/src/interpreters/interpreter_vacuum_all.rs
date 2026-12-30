@@ -78,7 +78,7 @@ impl Interpreter for VacuumAllInterpreter {
             .await?;
 
             // Phase 2: active tables (`do_vacuum2`: snapshots, segments, blocks, zone maps, table
-            // stats `_ts/`, indexes `_i_i_v2/`/`_i_v_v2/`/`_i_s/`, and virtual columns `_vb_v2/`).
+            // stats `_ts/`, indexes `_i_i_v2/`/`_i_v_v2/`/`_i_s/`, and virtual columns `_vb_v2/`/`_vb_v3/`).
             VacuumTablesInterpreter::try_create(self.ctx.clone(), VacuumTablesPlan {
                 catalog: self.plan.catalog.clone(),
                 database: None,

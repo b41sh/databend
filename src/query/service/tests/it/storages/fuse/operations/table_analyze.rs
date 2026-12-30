@@ -949,62 +949,61 @@ async fn test_analyze_rejects_non_append_snapshot_change() -> anyhow::Result<()>
 #[tokio::test(flavor = "multi_thread")]
 async fn test_analyze_does_not_publish_virtual_column_statistics() -> anyhow::Result<()> {
     let fixture = TestFixture::setup().await?;
-    fixture
-        .default_session()
-        .get_settings()
-        .set_enable_experimental_virtual_column(1)?;
     let ctx = fixture.new_query_ctx().await?;
     let name = "t_analyze_virtual";
     fixture
-        .execute_command(&format!(
-            "create table {name}(id int, v variant) enable_virtual_column = true"
-        ))
+        .execute_command(&format!("create table {name}(id int)"))
         .await?;
-    // Two segments whose virtual columns have different paths but the same type.
-    // Type-conflict checks alone cannot detect that their segment-local ids collide.
-    fixture
-        .execute_command(&format!(
-            "insert into {name} select number::int + 1, \
-             parse_json('{{\"a\":\"x' || number::string || '\"}}') from numbers(10)"
-        ))
-        .await?;
-    fixture
-        .execute_command(&format!(
-            "insert into {name} select number::int + 11, \
-             parse_json('{{\"b\":\"y' || number::string || '\"}}') from numbers(10)"
-        ))
-        .await?;
+    for start in [1, 11] {
+        fixture
+            .execute_command(&format!(
+                "insert into {name} select number::int + {start} from numbers(10)"
+            ))
+            .await?;
+    }
 
-    // INSERT alone does not materialize the virtual columns. Refresh the blocks first so
-    // the two segment summaries contain virtual stats to exercise the ANALYZE path.
-    fixture
-        .execute_command(&format!("REFRESH VIRTUAL COLUMN ON {name} OVERWRITE"))
-        .await?;
-
+    // Only the legacy virtual columns have segment stats, and they are no longer written.
+    // Add stats to both segments under the same id, which is also the id of `id`.
     let table = latest_fuse_table(&ctx, name).await?;
-    let snapshot = table.read_table_snapshot().await?.unwrap();
-    assert_eq!(snapshot.segments.len(), 2);
-    let segment_reader = SegmentInfoReader::new(table.get_operator(), table.schema_with_stream());
-    let mut segment_virtual_ids = Vec::new();
-    let mut segment_paths = Vec::new();
-    for (location, ver) in snapshot.segments.iter() {
+    let original = table.read_table_snapshot().await?.unwrap();
+    assert_eq!(original.segments.len(), 2);
+    let operator = table.get_operator();
+    let segment_reader = SegmentInfoReader::new(operator.clone(), table.schema_with_stream());
+    let mut segments = Vec::with_capacity(original.segments.len());
+    for (location, ver) in &original.segments {
         let segment = segment_reader
             .read(&(location.clone(), *ver), &CachePolicy::BYPASS)
             .await?;
-        let summary = SegmentInfo::try_from(segment)?.summary;
-        let schema = summary
-            .legacy_virtual_segment_schema
-            .expect("segment virtual schema");
-        let (source_column_id, path) = schema.field_of_column_id(0).unwrap();
-        assert_eq!(source_column_id, 1);
-        segment_paths.push(path.path.clone());
-        let virtual_col_stats = summary.virtual_col_stats.expect("segment virtual stats");
-        segment_virtual_ids.push(virtual_col_stats.keys().copied().collect::<Vec<_>>());
+        let mut segment = SegmentInfo::try_from(segment)?;
+        let mut virtual_stat = segment.summary.col_stats[&0].clone();
+        virtual_stat.min = Scalar::Number(NumberScalar::Int32(-99));
+        virtual_stat.max = Scalar::Number(NumberScalar::Int32(-99));
+        segment.summary.virtual_col_stats = Some(HashMap::from([(0, virtual_stat)]));
+        segment.format_version = SegmentInfo::VERSION;
+        let location = table
+            .meta_location_generator()
+            .gen_segment_info_location(TestFixture::default_table_meta_timestamps(), false);
+        segment.write_meta(&operator, &location).await?;
+        segments.push((location, SegmentInfo::VERSION));
     }
-    // Different paths share the same segment-local id, which is also the id of `id`.
-    assert_eq!(segment_virtual_ids, vec![vec![0], vec![0]]);
-    segment_paths.sort();
-    assert_eq!(segment_paths, ["a", "b"]);
+    let mut snapshot = TableSnapshot::try_from_previous(
+        original,
+        table.cluster_key_info(),
+        None,
+        TestFixture::default_table_meta_timestamps(),
+    )?;
+    snapshot.segments = segments;
+    table
+        .commit_to_meta_server(
+            ctx.as_ref(),
+            table.get_table_info(),
+            table.meta_location_generator(),
+            snapshot,
+            None,
+            &None,
+            &operator,
+        )
+        .await?;
 
     fixture
         .execute_command(&format!("analyze table default.{name}"))

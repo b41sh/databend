@@ -66,13 +66,13 @@ pub struct VirtualSegmentLayouts {
 /// Shredded shape of all source Variant columns in one sidecar.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualLayout {
-    /// [`Self::fingerprint`] of the other fields of the layout. The sidecar
-    /// Parquet schema is derived from the layout alone, so equal fingerprints
-    /// mean equal schemas; it keys schema caches, tells whether blocks share
-    /// a layout, and binds a block to the layout its sidecar was written with.
+    /// [`Self::fingerprint`] of the other fields of the layout. It tells
+    /// whether blocks share a layout, and binds a block to the layout its
+    /// sidecar was written with. The Parquet schema of a sidecar is the one
+    /// of its layout without [`VirtualLeafMetas::omitted_leaves`].
     pub schema_fingerprint: [u8; 16],
-    /// Number of Parquet leaves in the sidecar. Leaf ordinals follow the
-    /// depth-first order of the Parquet schema.
+    /// Number of leaf ordinals, which follow the depth-first order of the
+    /// Parquet schema. A sidecar may omit some of the leaves.
     pub leaf_count: u32,
     /// Object field names, referenced by `VirtualPathStep::Field`.
     pub names: Vec<String>,
@@ -297,18 +297,27 @@ impl VirtualResidualKeys {
     }
 }
 
-/// Column chunk metadata of all leaves of a sidecar, indexed by leaf ordinal.
+/// Column chunk metadata of the leaves written to a sidecar, in the order of
+/// their ordinals. [`Self::written_index`] maps an ordinal to its entry.
 ///
 /// Stored column-wise to avoid repeating field names per leaf.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualLeafMetas {
-    /// Start of leaf 0. When `offsets` is `None`, the column chunks are
-    /// contiguous and leaf `i` starts where leaf `i - 1` ends.
+    /// The leaf ordinals that are not in the sidecar, as a bitmap with the
+    /// lowest bit first and without trailing zero bytes. Only `value` leaves
+    /// without a value in the block are omitted, so a block whose values all
+    /// match their typed kind has one leaf per scalar node. Empty if every
+    /// leaf is written.
+    #[serde(default, with = "serde_bytes")]
+    pub omitted_leaves: Vec<u8>,
+    /// Start of the first written leaf. When `offsets` is `None`, the column
+    /// chunks are contiguous and each leaf starts where the previous one ends.
     pub first_offset: u64,
-    /// Explicit start of every leaf, for sidecars whose chunks are not contiguous.
+    /// Explicit start of every written leaf, for sidecars whose chunks are
+    /// not contiguous.
     pub offsets: Option<Vec<u64>>,
     pub lens: Vec<u64>,
-    /// Values that are not null in each leaf. A leaf below a list counts
+    /// Values that are not null in each written leaf. A leaf below a list counts
     /// list elements. Empty in metadata written before it was recorded, which
     /// then fails validation, so that the sidecar is not used.
     #[serde(default)]
@@ -465,8 +474,7 @@ impl VirtualLayout {
     }
 
     /// Checks the fingerprint, the node tree and that every leaf ordinal is
-    /// used exactly once. The physical Parquet schema is derived from the
-    /// layout, so the fingerprint covers it too.
+    /// used exactly once.
     pub fn validate(&self) -> Result<()> {
         if self.schema_fingerprint != self.fingerprint() {
             return Err(invalid_layout("the fingerprint does not match"));
@@ -561,6 +569,7 @@ impl VirtualBlockMeta {
         self.validated_ranges(layout, block_row_count).map(drop)
     }
 
+    /// [`Self::validate_layout`], and the byte ranges of the written leaves.
     pub fn validated_ranges(
         &self,
         layout: &VirtualLayout,
@@ -575,13 +584,24 @@ impl VirtualBlockMeta {
             ));
         }
         let leaves = &self.leaves;
-        let leaf_count = layout.leaf_count as usize;
-        if leaves.lens.len() != leaf_count
-            || leaves.non_null_counts.len() != leaf_count
+        // Readers rely on the typed leaves being written.
+        let omitted = layout
+            .nodes
+            .iter()
+            .filter(|node| leaves.is_omitted(node.value_leaf))
+            .count();
+        if omitted != leaves.omitted_count() {
+            return Err(invalid_block_meta(
+                "an omitted leaf is not a value leaf of the layout",
+            ));
+        }
+        let written = leaves.lens.len();
+        if written + omitted != layout.leaf_count as usize
+            || leaves.non_null_counts.len() != written
             || leaves
                 .offsets
                 .as_ref()
-                .is_some_and(|offsets| offsets.len() != leaf_count)
+                .is_some_and(|offsets| offsets.len() != written)
         {
             return Err(invalid_block_meta("leaf count differs from the layout"));
         }
@@ -622,7 +642,7 @@ impl VirtualBlockMeta {
                 } else {
                     continue;
                 };
-                if (leaves.non_null_counts[node.value_leaf as usize] > 0) != has_nulls {
+                if (leaves.non_null_count(node.value_leaf) > 0) != has_nulls {
                     return Err(invalid_block_meta(
                         "typed stats disagree with their residual values",
                     ));
@@ -736,6 +756,55 @@ impl VirtualSegmentLayoutsBuilder {
 }
 
 impl VirtualLeafMetas {
+    /// Encodes leaf ordinals as [`Self::omitted_leaves`].
+    pub fn encode_omitted_leaves(leaves: impl IntoIterator<Item = u32>) -> Vec<u8> {
+        let mut bitmap = Vec::new();
+        for leaf in leaves {
+            let byte = leaf as usize / 8;
+            if bitmap.len() <= byte {
+                bitmap.resize(byte + 1, 0);
+            }
+            bitmap[byte] |= 1 << (leaf % 8);
+        }
+        bitmap
+    }
+
+    fn is_omitted(&self, leaf: u32) -> bool {
+        self.omitted_leaves
+            .get(leaf as usize / 8)
+            .is_some_and(|byte| byte & (1 << (leaf % 8)) != 0)
+    }
+
+    fn omitted_count(&self) -> usize {
+        count_ones(&self.omitted_leaves)
+    }
+
+    /// The index of `leaf` among the written leaves, or `None` if it is
+    /// omitted.
+    pub fn written_index(&self, leaf: u32) -> Option<usize> {
+        if self.is_omitted(leaf) {
+            return None;
+        }
+        let byte = leaf as usize / 8;
+        let omitted_before = match self.omitted_leaves.get(byte) {
+            Some(last) => {
+                count_ones(&self.omitted_leaves[..byte])
+                    + (last & ((1 << (leaf % 8)) - 1)).count_ones() as usize
+            }
+            None => self.omitted_count(),
+        };
+        Some(leaf as usize - omitted_before)
+    }
+
+    /// The values of `leaf` that are not null, 0 if it is omitted.
+    pub fn non_null_count(&self, leaf: u32) -> u64 {
+        self.written_index(leaf)
+            .and_then(|index| self.non_null_counts.get(index))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Number of written leaves.
     pub fn len(&self) -> usize {
         self.lens.len()
     }
@@ -744,7 +813,7 @@ impl VirtualLeafMetas {
         self.lens.is_empty()
     }
 
-    /// Byte ranges of all leaves in the sidecar, indexed by leaf ordinal.
+    /// Byte ranges of the written leaves in the sidecar, in their order.
     pub fn ranges(&self) -> Result<Vec<Range<u64>>> {
         let overflow = || invalid_block_meta("leaf range overflows");
         match &self.offsets {
@@ -781,6 +850,10 @@ impl VirtualLeafMetas {
             .ok()
             .map(|index| &self.typed_stats[index])
     }
+}
+
+fn count_ones(bitmap: &[u8]) -> usize {
+    bitmap.iter().map(|byte| byte.count_ones() as usize).sum()
 }
 
 fn invalid_layout(message: impl AsRef<str>) -> ErrorCode {

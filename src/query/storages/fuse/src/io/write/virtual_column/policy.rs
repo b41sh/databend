@@ -12,34 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+
+use crate::DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
-use crate::MAX_VIRTUAL_COLUMN_LEAVES;
+use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
-use crate::VIRTUAL_COLUMN_FORMAT_VARIANT;
-
-/// Storage format of the virtual columns of a table.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum VirtualColumnFormat {
-    /// Direct and shared columns, described by `LegacyVirtualBlockMeta`.
-    #[default]
-    Legacy,
-    /// Shredded Parquet Variant, described by `VirtualBlockMeta`.
-    Variant,
-}
-
-impl VirtualColumnFormat {
-    /// The format of the `virtual_column_format` table option. Unknown values
-    /// are rejected when the option is set, so they fall back to `Legacy`.
-    pub fn from_option(value: Option<&str>) -> Self {
-        match value {
-            Some(value) if value.eq_ignore_ascii_case(VIRTUAL_COLUMN_FORMAT_VARIANT) => {
-                Self::Variant
-            }
-            _ => Self::Legacy,
-        }
-    }
-}
 
 /// Bounds of [`super::VirtualColumnLayoutPlanner`].
 ///
@@ -47,9 +26,10 @@ impl VirtualColumnFormat {
 /// floating point rounding.
 #[derive(Clone, Copy, Debug)]
 pub struct VirtualLayoutPolicy {
-    /// Parquet leaves of one sidecar, including the residual `value` leaves.
-    /// Every block of a segment records an entry per leaf.
-    pub max_leaves: usize,
+    /// Paths of all source columns together that one sidecar shreds, and the
+    /// objects and arrays above them other than the roots. Each one adds a
+    /// node to the layout and at most two leaves to every sidecar.
+    pub max_columns: usize,
     /// Distinct paths tracked per source column while collecting statistics.
     pub max_path_statistics: usize,
     /// Nesting depth of a tracked path, counting fields and array elements.
@@ -66,7 +46,7 @@ pub struct VirtualLayoutPolicy {
 impl Default for VirtualLayoutPolicy {
     fn default() -> Self {
         Self {
-            max_leaves: DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES,
+            max_columns: DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS,
             max_path_statistics: DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
             max_depth: 32,
             max_key_bytes: 1024,
@@ -79,12 +59,25 @@ impl Default for VirtualLayoutPolicy {
 impl VirtualLayoutPolicy {
     /// Clamps the configurable limits to their hard bounds; zero selects the
     /// hard bound, as the legacy policy does.
-    pub fn new(max_leaves: usize, max_path_statistics: usize) -> Self {
+    pub fn new(max_columns: usize, max_path_statistics: usize) -> Self {
         let clamp = |value: usize, max: usize| if value == 0 { max } else { value.min(max) };
         Self {
-            max_leaves: clamp(max_leaves, MAX_VIRTUAL_COLUMN_LEAVES),
+            max_columns: clamp(max_columns, MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS),
             max_path_statistics: clamp(max_path_statistics, MAX_VIRTUAL_COLUMN_PATH_STATISTICS),
             ..Self::default()
         }
+    }
+
+    /// Whether `layout` is within the limits, so that new sidecars may use it.
+    /// It may have been planned before the limits of the table were lowered.
+    pub fn allows(&self, layout: &VirtualLayout) -> bool {
+        let columns = layout
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.parent.is_some() || matches!(node.shape, VirtualNodeShape::Scalar(_))
+            })
+            .count();
+        columns <= self.max_columns
     }
 }

@@ -469,7 +469,7 @@ SELECT id, v['a']::STRING, b_stored, pair.1, pair.2 FROM t_vc ORDER BY id
 1 x 100 x 100
 2 y 200 y 200
 
-## Add another stored column on top of a block with both _cg/ and _vb_v2/ sidecars!
+## Add another stored column on top of a block with both _cg/ and _vb_v3/ sidecars!
 statement ok
 ALTER TABLE t_vc ADD COLUMN b_plus BIGINT AS (v['b']::INT + 1) STORED
 
@@ -1031,7 +1031,7 @@ UNSET sql_dialect
 
 ## Authoritative 0-path (`S1`) virtual-column blocks transition to `S0` when a newly
 ## added STORED VARIANT column is materialized via REFRESH STORED COLUMN, so ordinary
-## REFRESH VIRTUAL COLUMN builds `_vb_v2` without requiring OVERWRITE.
+## REFRESH VIRTUAL COLUMN builds `_vb_v3` without requiring OVERWRITE.
 statement ok
 CREATE TABLE t_s1_stored_vc (
     id INT NOT NULL,

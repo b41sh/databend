@@ -737,6 +737,19 @@ impl BlockMeta {
         )
     }
 
+    /// Drops the legacy sidecar and path statistics (`S1`/`S2`/`S3` -> `S0`).
+    pub fn clear_legacy_virtual_metadata(&mut self) {
+        self.legacy_virtual_block_meta = None;
+        self.legacy_virtual_path_statistics = None;
+    }
+
+    /// Records that a refresh found nothing worth shredding, which replaces
+    /// what the legacy format knew of the block.
+    pub fn mark_virtual_layout_empty(&mut self) {
+        self.clear_legacy_virtual_metadata();
+        self.virtual_layout_empty = true;
+    }
+
     /// Clears persisted virtual sidecar and path statistics when any rewritten
     /// leaf column belongs to a `Variant` field (`S1`/`S2`/`S3` -> `S0`).
     pub fn invalidate_virtual_metadata_if_variant_rewritten(
@@ -751,8 +764,7 @@ impl BlockMeta {
                     .any(|id| rewritten_leaf_ids.contains(id))
         });
         if touches_variant {
-            self.legacy_virtual_block_meta = None;
-            self.legacy_virtual_path_statistics = None;
+            self.clear_legacy_virtual_metadata();
             self.virtual_block_meta = None;
             self.virtual_layout_empty = false;
         }

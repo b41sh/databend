@@ -13,8 +13,8 @@
 ## limitations under the License.
 
 ## Comprehensive end-to-end safety and correctness coverage for VACUUM ALL:
-## 1. Orphaned virtual column sidecars (`_vb_v2/`) cleanup & idempotency
-## 2. Virtual column sidecar (`_vb_v2/`) protection across CLONE + TAG after TRUNCATE
+## 1. Orphaned virtual column sidecars (`_vb_v3/`) cleanup & idempotency
+## 2. Virtual column sidecar (`_vb_v3/`) protection across CLONE + TAG after TRUNCATE
 ## 3. Dropped INVERTED / VECTOR / SPATIAL indexes + recreating ASYNC SPATIAL INDEX before REFRESH
 ## 4. CREATE OR REPLACE for INVERTED / VECTOR / SPATIAL indexes
 ## 5. Active SPATIAL index (`_i_s/`) and historical table snapshot statistics (`_ts/`) GC
@@ -62,7 +62,7 @@ statement ok
 REMOVE @stage_vacuum_all_complete
 
 # ----------------------------------------------------------------------
-# Case 1: Orphaned `_vb_v2/` sidecars reclaimed cleanly & idempotently
+# Case 1: Orphaned `_vb_v3/` sidecars reclaimed cleanly & idempotently
 # ----------------------------------------------------------------------
 statement ok
 CREATE TABLE t_vc (id INT, v VARIANT) 's3://testbucket/vacuum_all_complete/t_vc/' connection = (endpoint_url = 'http://127.0.0.1:9900' access_key_id = 'minioadmin' secret_access_key = 'minioadmin') storage_format = 'parquet' enable_virtual_column = true
@@ -77,7 +77,7 @@ statement ok
 REFRESH VIRTUAL COLUMN FOR t_vc
 
 query I
-SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v2/%'
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v3/%'
 ----
 2
 
@@ -88,7 +88,7 @@ statement ok
 REFRESH VIRTUAL COLUMN FOR t_vc
 
 # ----------------------------------------------------------------------
-# Case 2: Virtual column (`_vb_v2/`) protection across CLONE + TAG
+# Case 2: Virtual column (`_vb_v3/`) protection across CLONE + TAG
 # ----------------------------------------------------------------------
 statement ok
 CREATE TABLE t_vc_src (id INT, v VARIANT) storage_format = 'parquet' enable_virtual_column = true
@@ -111,7 +111,7 @@ CREATE TABLE t_vc_clone_refreshed CLONE t_vc_src
 statement ok
 REFRESH VIRTUAL COLUMN FOR t_vc_clone_refreshed OVERWRITE
 
-# Clone refresh on an inherited source block must place its new `_vb_v2/` sidecar under the
+# Clone refresh on an inherited source block must place its new `_vb_v3/` sidecar under the
 # clone's own storage prefix (matching its segment_location) rather than the source block's prefix.
 query I
 SELECT count()
@@ -406,9 +406,9 @@ DROP DATABASE db_03_vacuum_all_drop
 statement ok
 VACUUM ALL
 
-# Verify Case 1: `_vb_v2/` reclaimed 2 -> 1, idempotent on second pass.
+# Verify Case 1: `_vb_v3/` reclaimed 2 -> 1, idempotent on second pass.
 query I
-SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v2/%'
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v3/%'
 ----
 1
 
@@ -610,9 +610,9 @@ SELECT count() FROM t_clone_src
 ----
 3
 
-# Verify Case 7: table-level `data_retention_period_in_hours = 24` protected `_vb_v2/` & `_i_i_v2/`.
+# Verify Case 7: table-level `data_retention_period_in_hours = 24` protected `_vb_v3/` & `_i_i_v2/`.
 query I
-SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v2/%'
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v3/%'
 ----
 2
 
@@ -669,7 +669,7 @@ VACUUM ALL
 
 # Idempotency on t_vc, full release on t_vc_src, t_clone_src, and t_ret.
 query I
-SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v2/%'
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc/%/_vb_v3/%'
 ----
 1
 
@@ -703,7 +703,7 @@ SELECT count() FROM fuse_vacuum_drop_inverted_index('db_03_vacuum_all_complete',
 # `segment_block_timestamp` writer lease (`h`-prefixed), so they remain protected
 # until that lease elapses while dropped `_i_i_v2/` responds immediately to the new retention.
 query I
-SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v2/%'
+SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_ret/%/_vb_v3/%'
 ----
 2
 
@@ -834,7 +834,7 @@ DROP TABLE t_spa_clone
 statement ok
 DROP TABLE t_spa_clone_src
 
-# Metadata-only `_vb_v2` detachment and reclamation after `enable_virtual_column = false`
+# Metadata-only `_vb_v3` detachment and reclamation after `enable_virtual_column = false`
 # without rewriting base Parquet blocks.
 statement ok
 CREATE TABLE t_vc_disable_reclaim (
@@ -855,16 +855,16 @@ SELECT
     count(),
     (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size > 0)
 FROM list_stage(location => '@stage_vacuum_all_complete')
-WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'
+WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v3/%'
 ----
 1 1
 
 statement ok
 ALTER TABLE t_vc_disable_reclaim SET OPTIONS (enable_virtual_column = false)
 
-# Metadata-only detach clears `virtual_block_meta` on the head snapshot without deleting `_vb_v2`
+# Metadata-only detach clears `virtual_block_meta` on the head snapshot without deleting `_vb_v3`
 # while the historical snapshot is still retained, then `VACUUM TABLE` prunes the expired snapshot
-# and reclaims `_vb_v2` without rewriting the base Parquet block.
+# and reclaims `_vb_v3` without rewriting the base Parquet block.
 query I
 VACUUM VIRTUAL COLUMN FROM t_vc_disable_reclaim
 ----
@@ -875,7 +875,7 @@ VACUUM TABLE t_vc_disable_reclaim
 
 query IIII
 SELECT
-    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v2/%'),
+    (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_vb_v3/%'),
     (SELECT count() FROM list_stage(location => '@stage_vacuum_all_complete') WHERE name LIKE 't_vc_disable_reclaim/%/_b/%'),
     (SELECT count() FROM fuse_virtual_column_block_meta('db_03_vacuum_all_complete', 't_vc_disable_reclaim') WHERE virtual_column_size IS NOT NULL),
     (SELECT count() FROM system.tables WHERE database = 'db_03_vacuum_all_complete' AND name = 't_vc_disable_reclaim' AND virtual_column_size IS NOT NULL)

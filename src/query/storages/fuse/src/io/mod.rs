@@ -97,7 +97,6 @@ pub use write::VectorIndexBuilder;
 pub use write::VectorIndexSearchOptions;
 pub use write::VirtualBlockBuilder;
 pub use write::VirtualColumnBuilder;
-pub use write::VirtualColumnFormat;
 pub use write::VirtualColumnLayoutPlanner;
 pub use write::VirtualColumnState;
 pub use write::VirtualLayoutPolicy;

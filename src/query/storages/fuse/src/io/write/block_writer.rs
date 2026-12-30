@@ -257,7 +257,6 @@ impl BlockBuilder {
                 virtual_column_builder.add_block(&data_block)?;
                 virtual_column_builder.finalize_for_table(
                     &self.write_settings,
-                    &block_location,
                     &self.meta_locations,
                     Some(self.table_meta_timestamps),
                 )?

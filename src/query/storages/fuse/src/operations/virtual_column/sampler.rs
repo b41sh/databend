@@ -41,10 +41,7 @@ use databend_common_expression::TableSchemaRef;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
-use databend_storages_common_table_meta::meta::LegacyBlockVirtualState;
-use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
@@ -60,21 +57,18 @@ use tokio::task::JoinHandle;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockReader;
-use crate::io::JsonPathStatisticsBuilder;
 use crate::io::LegacyVirtualColumnLayoutPlanner;
 use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::TableFileOwner;
-use crate::io::TableMetaLocationGenerator;
-use crate::io::VirtualColumnFormat;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualLayoutPolicy;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 
-/// Equidistant blocks sampled per legacy segment lacking persisted path stats.
-/// Retained in memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build
-/// `_vb_v2` without re-reading S3.
-const LEGACY_LAYOUT_SAMPLE_BLOCKS: usize = 8;
+/// Equidistant blocks sampled per segment to plan its layout. Retained in
+/// memory (up to `MAX_PRESAMPLED_BYTES`) so local workers build the sidecars
+/// without re-reading S3.
+const LAYOUT_SAMPLE_BLOCKS: usize = 8;
 const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
 /// Sample bytes all planning tasks may hold at once; see `SampleBudget`.
 const MAX_SAMPLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -107,34 +101,6 @@ fn equidistant_sample_indices(total: usize, max_samples: usize) -> Vec<usize> {
         .collect()
 }
 
-#[inline]
-fn is_valid_legacy_sidecar(meta: &LegacyVirtualBlockMeta) -> bool {
-    meta.virtual_column_size > 0
-        && !TableMetaLocationGenerator::is_legacy_virtual_block_location(&meta.virtual_location.0)
-}
-
-#[inline]
-fn has_persisted_virtual_metadata(bm: &BlockMeta, overwrite: bool) -> bool {
-    match bm.legacy_virtual_state() {
-        LegacyBlockVirtualState::Uninspected => false,
-        LegacyBlockVirtualState::EmptyPaths => !overwrite,
-        LegacyBlockVirtualState::PathStatsOnly(_) => true,
-        LegacyBlockVirtualState::Sidecar {
-            meta,
-            path_statistics,
-        } => is_valid_legacy_sidecar(meta) || path_statistics.is_some_and(|s| !s.is_empty()),
-    }
-}
-
-#[inline]
-fn needs_legacy_segment_sampling(block_metas: &[Arc<BlockMeta>], overwrite: bool) -> bool {
-    let blocks_with_meta = block_metas
-        .iter()
-        .filter(|bm| has_persisted_virtual_metadata(bm, overwrite))
-        .count();
-    blocks_with_meta < block_metas.len().min(LEGACY_LAYOUT_SAMPLE_BLOCKS)
-}
-
 /// The error a planner stopped by the abort notify returns: the cause the query
 /// was killed with (e.g. `QueryKilled`), or a generic abort when none is recorded.
 fn abort_error<C>(checked: std::result::Result<(), ErrorCode<C>>) -> ErrorCode {
@@ -155,23 +121,13 @@ pub(crate) fn exceeds_segment_limit(
         && already_selected.saturating_add(segment_blocks) > user_limit
 }
 
-#[inline]
-fn needs_legacy_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
-    match block_meta.legacy_virtual_state() {
-        LegacyBlockVirtualState::Uninspected | LegacyBlockVirtualState::PathStatsOnly(_) => true,
-        LegacyBlockVirtualState::EmptyPaths => overwrite,
-        LegacyBlockVirtualState::Sidecar { meta, .. } => {
-            overwrite || !is_valid_legacy_sidecar(meta)
-        }
-    }
-}
-
-/// Whether a block needs a shredded sidecar: it has none with a layout in
-/// `layouts`, those of its segment, and no refresh has found its segment to
+/// Whether a refresh builds the sidecar of a block: it has none with a layout
+/// in `layouts`, those of its segment, and no refresh has found its segment to
 /// have nothing worth shredding. A layout is missing if a newer version wrote
-/// it in a form that this one cannot decode.
+/// it in a form that this one cannot decode. A block with a legacy sidecar is
+/// always refreshed, which retires that sidecar.
 #[inline]
-fn needs_sidecar_refresh(
+pub(crate) fn needs_virtual_refresh(
     layouts: Option<&VirtualSegmentLayouts>,
     block_meta: &BlockMeta,
     overwrite: bool,
@@ -183,51 +139,24 @@ fn needs_sidecar_refresh(
             .zip(layouts)
             .is_some_and(|(meta, layouts)| layouts.layout_of(meta).is_some())
     };
-    overwrite || !(block_meta.virtual_layout_empty || readable())
-}
-
-/// Whether a refresh builds the sidecar of a block, in the format of the table.
-#[inline]
-pub(crate) fn needs_virtual_refresh(
-    format: VirtualColumnFormat,
-    layouts: Option<&VirtualSegmentLayouts>,
-    block_meta: &BlockMeta,
-    overwrite: bool,
-) -> bool {
-    match format {
-        VirtualColumnFormat::Legacy => needs_legacy_sidecar_refresh(block_meta, overwrite),
-        VirtualColumnFormat::Variant => needs_sidecar_refresh(layouts, block_meta, overwrite),
-    }
-}
-
-#[inline]
-fn empty_legacy_paths_mutation(
-    index: BlockMetaIndex,
-    block_meta: Arc<BlockMeta>,
-) -> Option<MutationLogEntry> {
-    (!block_meta.has_authoritative_empty_virtual_paths()).then(|| MutationLogEntry::ReplacedBlock {
-        index,
-        block_meta: Arc::new(ExtendedBlockMeta {
-            block_meta: Arc::unwrap_or_clone(block_meta),
-            draft_virtual_block_meta: Some(DraftVirtualBlockMeta::empty_paths()),
-            column_hlls: None,
-            column_top_n: None,
-        }),
-    })
+    overwrite
+        || block_meta.legacy_virtual_block_meta.is_some()
+        || !(block_meta.virtual_layout_empty || readable())
 }
 
 /// A metadata-only replacement that marks a block as having nothing worth
-/// shredding, so that later refreshes skip it. `None` if it is marked.
+/// shredding, so that later refreshes skip it. `None` if it is marked and has
+/// no legacy sidecar to retire.
 #[inline]
-fn empty_layout_mutation(
+pub(crate) fn empty_layout_mutation(
     index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
 ) -> Option<MutationLogEntry> {
-    if block_meta.virtual_layout_empty {
+    if block_meta.virtual_layout_empty && block_meta.legacy_virtual_block_meta.is_none() {
         return None;
     }
     let mut block_meta = Arc::unwrap_or_clone(block_meta);
-    block_meta.virtual_layout_empty = true;
+    block_meta.mark_virtual_layout_empty();
     // Without a draft, a refresh keeps the virtual metadata, the HLLs and the
     // Top-N of the block it replaces.
     Some(MutationLogEntry::ReplacedBlock {
@@ -239,20 +168,6 @@ fn empty_layout_mutation(
             column_top_n: None,
         }),
     })
-}
-
-/// A metadata-only replacement that records that a block has nothing to
-/// build a sidecar from, in the format of the table. `None` if it is recorded.
-#[inline]
-pub(crate) fn empty_virtual_mutation(
-    format: VirtualColumnFormat,
-    index: BlockMetaIndex,
-    block_meta: Arc<BlockMeta>,
-) -> Option<MutationLogEntry> {
-    match format {
-        VirtualColumnFormat::Legacy => empty_legacy_paths_mutation(index, block_meta),
-        VirtualColumnFormat::Variant => empty_layout_mutation(index, block_meta),
-    }
 }
 
 /// Sample reads one segment keeps in flight. `window` segments share a budget of
@@ -479,7 +394,6 @@ pub(crate) struct SegmentPlanner {
     file_owner: Arc<TableFileOwner>,
     source_schema: TableSchemaRef,
     legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
-    format: VirtualColumnFormat,
     layout_policy: VirtualLayoutPolicy,
     /// Created when a segment is first sampled: it binds every column's default,
     /// which a refresh that samples nothing must not depend on.
@@ -527,7 +441,6 @@ impl SegmentPlanner {
             file_owner: fuse_table.file_owner(),
             source_schema,
             legacy_layout_policy: fuse_table.legacy_virtual_column_layout_policy(),
-            format: fuse_table.virtual_column_format(),
             layout_policy: fuse_table.virtual_layout_policy(),
             reader: Mutex::new(None),
             read_settings: ReadSettings::from_ctx(&ctx)?,
@@ -583,31 +496,16 @@ impl SegmentPlanner {
                 let p = self.clone();
                 let fut = async move {
                     let seg_idx = job.segment_idx;
-                    let pool = job.sample_pool.as_deref();
-                    let r = match p.format {
-                        VirtualColumnFormat::Legacy => {
-                            p.build_legacy_layout(
-                                seg_idx,
-                                job.legacy_virtual_segment_schema.as_ref(),
-                                &job.all_blocks,
-                                pool,
-                                workers,
-                                job.force_overwrite,
-                            )
-                            .await?
-                        }
-                        VirtualColumnFormat::Variant => {
-                            p.build_layout(
-                                seg_idx,
-                                job.legacy_virtual_segment_schema.as_ref(),
-                                job.virtual_layouts.as_ref(),
-                                pool.unwrap_or(job.all_blocks.as_slice()),
-                                workers,
-                                job.force_overwrite,
-                            )
-                            .await?
-                        }
-                    };
+                    let r = p
+                        .build_layout(
+                            seg_idx,
+                            job.legacy_virtual_segment_schema.as_ref(),
+                            job.virtual_layouts.as_ref(),
+                            job.sample_pool.as_deref().unwrap_or(&job.all_blocks),
+                            workers,
+                            job.force_overwrite,
+                        )
+                        .await?;
                     Ok((seg_idx, r))
                 };
                 tasks
@@ -638,62 +536,15 @@ impl SegmentPlanner {
         Ok(reader.insert(created).clone())
     }
 
-    async fn build_legacy_layout(
-        &self,
-        segment_idx: usize,
-        legacy_virtual_segment_schema: Option<&LegacyVirtualSegmentSchema>,
-        block_metas: &[Arc<BlockMeta>],
-        sample_pool_override: Option<&[Arc<BlockMeta>]>,
-        sample_workers: usize,
-        force_overwrite: bool,
-    ) -> Result<VcLayoutResult> {
-        let overwrite = self.overwrite || force_overwrite;
-        let mut planner = LegacyVirtualColumnLayoutPlanner::create(self.legacy_layout_policy);
-        planner.add_blocks(
-            legacy_virtual_segment_schema,
-            block_metas.iter().map(AsRef::as_ref),
-        );
-
-        let sample_pool = sample_pool_override.unwrap_or(block_metas);
-        let untracked_blocks: Vec<Arc<BlockMeta>> = sample_pool
-            .iter()
-            .filter(|bm| !has_persisted_virtual_metadata(bm, overwrite))
-            .cloned()
-            .collect();
-        let sampled_empty = if (!planner.has_observed_paths()
-            || needs_legacy_segment_sampling(block_metas, overwrite))
-            && !untracked_blocks.is_empty()
-        {
-            sample_legacy_segment_layout(
-                segment_idx,
-                &untracked_blocks,
-                self.block_reader()?,
-                self.read_settings,
-                self.storage_format,
-                &self.source_schema,
-                self.legacy_layout_policy,
-                sample_workers,
-                &mut planner,
-                &self.presample,
-                &self.sample_budget,
-                &self.source_column_ids,
-            )
-            .await?
-        } else {
-            HashMap::new()
-        };
-        Ok((planner.build(), sampled_empty))
-    }
-
     /// Plans the shredded layout of a segment for `selected`, the blocks to
     /// refresh. Persisted path counts rank sampled object leaves; the samples
     /// determine physical kinds and list element shapes.
     ///
-    /// The layout of a segment is planned from samples for all its blocks,
-    /// and so is its absence: when the samples have nothing worth shredding,
-    /// every selected block is returned as empty, as every one of them would
-    /// have got the layout. Without any sampled row, a missing layout says
-    /// nothing about the blocks.
+    /// The layout of a segment is planned from samples for all its blocks. If
+    /// they have nothing worth shredding, it is planned from the first other
+    /// block that has, as the writers of a compaction do. If there is none,
+    /// every selected block is returned as empty. Without any row read, a
+    /// missing layout says nothing about the blocks.
     async fn build_layout(
         &self,
         segment_idx: usize,
@@ -715,7 +566,7 @@ impl SegmentPlanner {
                 let [layout] = layouts.layouts.as_slice() else {
                     return None;
                 };
-                (layout.leaf_count as usize <= self.layout_policy.max_leaves
+                (self.layout_policy.allows(layout)
                     && layout.sources.len() == self.source_column_ids.len()
                     && self
                         .source_column_ids
@@ -759,9 +610,10 @@ impl SegmentPlanner {
             )?;
             Ok((bm.location.0.clone(), block))
         };
-        let targets = equidistant_sample_indices(selected.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS)
-            .into_iter()
-            .map(|idx| selected[idx].clone())
+        let sample_indices = equidistant_sample_indices(selected.len(), LAYOUT_SAMPLE_BLOCKS);
+        let targets = sample_indices
+            .iter()
+            .map(|&idx| selected[idx].clone())
             .collect();
         let mut sampled = HashMap::new();
         let inspected = stream_samples(
@@ -794,8 +646,44 @@ impl SegmentPlanner {
             paths.add_blocks(virtual_schema, selected.iter().map(AsRef::as_ref));
             planner.apply_path_counts(&paths);
         }
-        let has_rows = planner.total_rows() > 0;
-        match planner.build()? {
+        let mut has_rows = planner.total_rows() > 0;
+        let mut layout = planner.build()?;
+        if layout.is_none() && inspected < selected.len() {
+            let others = selected
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| sample_indices.binary_search(idx).is_err())
+                .map(|(_, bm)| bm.clone())
+                .collect();
+            stream_samples(
+                others,
+                sample_workers,
+                fetch_one,
+                decode_one,
+                &self.sample_budget,
+                sample_bytes,
+                |location, block| {
+                    let mut planner = VirtualColumnLayoutPlanner::try_create(
+                        self.source_schema.clone(),
+                        self.layout_policy,
+                    )?;
+                    planner.add_block(&block)?;
+                    has_rows |= planner.total_rows() > 0;
+                    layout = planner.build()?;
+                    if layout.is_some() {
+                        self.presample.lock().try_admit(location, block);
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    sampled.insert(location, ProgressValues {
+                        rows: block.num_rows(),
+                        bytes: block.memory_size(),
+                    });
+                    Ok(ControlFlow::Continue(()))
+                },
+            )
+            .await?;
+        }
+        match layout {
             Some(layout) => Ok((Some(shredded(layout)), HashMap::new())),
             None if has_rows => Ok((
                 None,
@@ -811,86 +699,6 @@ impl SegmentPlanner {
             None => Ok((None, HashMap::new())),
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn admit_sampled_block(
-    location: String,
-    block: DataBlock,
-    source_schema: &TableSchemaRef,
-    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
-    planner: &mut LegacyVirtualColumnLayoutPlanner,
-    sampled_rows: &mut u64,
-    presample: &Mutex<PresampleCache>,
-) -> Result<Option<ProgressValues>> {
-    let mut path_builder =
-        JsonPathStatisticsBuilder::try_create(source_schema.clone(), legacy_layout_policy)?;
-    path_builder.add_block(&block)?;
-    let rows = block.num_rows() as u64;
-    *sampled_rows += rows;
-    let stats = path_builder.finalize();
-    let has_paths = !stats.is_empty();
-    planner.add_draft_statistics(&stats, rows);
-    if has_paths {
-        presample.lock().try_admit(location, block);
-        Ok(None)
-    } else {
-        Ok(Some(ProgressValues {
-            rows: block.num_rows(),
-            bytes: block.memory_size(),
-        }))
-    }
-}
-
-/// Streams concurrent compressed reads (`workers` in flight), then decodes and
-/// admits at most ONE `DataBlock` at a time in deterministic sample order so
-/// buffered futures never retain decoded blocks beyond the presample budget.
-#[allow(clippy::too_many_arguments)]
-async fn consume_compressed_samples<T, R, Fut>(
-    targets: Vec<T>,
-    workers: usize,
-    stop_on_first_path: bool,
-    fetch_compressed: impl FnMut(T) -> Fut,
-    decode_one: impl FnMut(R) -> Result<(String, DataBlock)>,
-    source_schema: &TableSchemaRef,
-    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
-    planner: &mut LegacyVirtualColumnLayoutPlanner,
-    sampled_rows: &mut u64,
-    presample: &Mutex<PresampleCache>,
-    sampled_empty: &mut HashMap<String, ProgressValues>,
-    sample_budget: &SampleBudget,
-    sample_bytes: impl Fn(&T) -> usize,
-) -> Result<usize>
-where
-    Fut: std::future::Future<Output = Result<R>>,
-{
-    stream_samples(
-        targets,
-        workers,
-        fetch_compressed,
-        decode_one,
-        sample_budget,
-        sample_bytes,
-        |loc, block| {
-            match admit_sampled_block(
-                loc.clone(),
-                block,
-                source_schema,
-                legacy_layout_policy,
-                planner,
-                sampled_rows,
-                presample,
-            )? {
-                Some(progress) => {
-                    sampled_empty.insert(loc, progress);
-                }
-                None if stop_on_first_path => return Ok(ControlFlow::Break(())),
-                None => {}
-            }
-            Ok(ControlFlow::Continue(()))
-        },
-    )
-    .await
 }
 
 /// Streams concurrent compressed reads (`workers` in flight), then decodes and
@@ -930,113 +738,6 @@ where
         }
     }
     Ok(inspected)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[async_backtrace::framed]
-async fn sample_legacy_segment_layout(
-    segment_idx: usize,
-    untracked_blocks: &[Arc<BlockMeta>],
-    reader: Arc<BlockReader>,
-    read_settings: ReadSettings,
-    storage_format: FuseStorageFormat,
-    source_schema: &TableSchemaRef,
-    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
-    workers: usize,
-    planner: &mut LegacyVirtualColumnLayoutPlanner,
-    presample: &Mutex<PresampleCache>,
-    sample_budget: &SampleBudget,
-    source_column_ids: &[ColumnId],
-) -> Result<HashMap<String, ProgressValues>> {
-    let default_scalar_bytes: Vec<usize> = reader
-        .default_vals
-        .iter()
-        .map(|v| v.as_ref().memory_size())
-        .collect();
-    let sample_bytes =
-        |bm: &Arc<BlockMeta>| estimated_sample_bytes(bm, source_column_ids, &default_scalar_bytes);
-    let fetch_one = |bm: Arc<BlockMeta>| {
-        let reader = reader.clone();
-        async move {
-            let read_res = reader
-                .read_files_by_merge_io(&read_settings, &bm.data_files(), &None)
-                .await?;
-            Result::<_>::Ok((bm, read_res))
-        }
-    };
-    let decode_one = |(bm, read_res): (Arc<BlockMeta>, crate::BlockReadResult)| {
-        let block = reader.deserialize_files(
-            bm.row_count as usize,
-            &bm.data_files(),
-            read_res.columns_chunks()?,
-            &storage_format,
-        )?;
-        Ok((bm.location.0.clone(), block))
-    };
-
-    let sample_indices =
-        equidistant_sample_indices(untracked_blocks.len(), LEGACY_LAYOUT_SAMPLE_BLOCKS);
-    let sample_targets: Vec<Arc<BlockMeta>> = sample_indices
-        .iter()
-        .map(|&idx| untracked_blocks[idx].clone())
-        .collect();
-    let mut sampled_rows = 0u64;
-    let mut sampled_empty = HashMap::new();
-
-    let mut inspected = consume_compressed_samples(
-        sample_targets,
-        workers,
-        false,
-        fetch_one,
-        decode_one,
-        source_schema,
-        legacy_layout_policy,
-        planner,
-        &mut sampled_rows,
-        presample,
-        &mut sampled_empty,
-        sample_budget,
-        sample_bytes,
-    )
-    .await?;
-
-    // If the equidistant sample observed zero paths across a >8-block segment,
-    // inspect the remaining untracked blocks before concluding the segment is
-    // pathless, stopping immediately at the first discovered path.
-    if !planner.has_observed_paths() && sample_indices.len() < untracked_blocks.len() {
-        let mut next_sample = 0usize;
-        let mut remaining_targets =
-            Vec::with_capacity(untracked_blocks.len() - sample_indices.len());
-        for (idx, bm) in untracked_blocks.iter().enumerate() {
-            if next_sample < sample_indices.len() && sample_indices[next_sample] == idx {
-                next_sample += 1;
-            } else {
-                remaining_targets.push(bm.clone());
-            }
-        }
-        inspected += consume_compressed_samples(
-            remaining_targets,
-            workers,
-            true,
-            fetch_one,
-            decode_one,
-            source_schema,
-            legacy_layout_policy,
-            planner,
-            &mut sampled_rows,
-            presample,
-            &mut sampled_empty,
-            sample_budget,
-            sample_bytes,
-        )
-        .await?;
-    }
-
-    debug!(
-        "Virtual column refresh sampled {} blocks ({} rows) for segment {}",
-        inspected, sampled_rows, segment_idx
-    );
-    Ok(sampled_empty)
 }
 
 #[cfg(test)]
@@ -1099,41 +800,36 @@ mod tests {
     }
 
     #[test]
-    fn test_needs_sidecar_refresh_and_limits() {
-        use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
+    fn test_needs_virtual_refresh_and_limits() {
+        let index = BlockMetaIndex {
+            segment_idx: 0,
+            block_idx: 0,
+        };
+        let fresh = test_block_meta(None);
+        assert!(needs_virtual_refresh(None, &fresh, false));
 
-        let missing = test_block_meta(None);
-        assert!(needs_legacy_sidecar_refresh(&missing, false));
+        let mut empty = fresh.clone();
+        empty.mark_virtual_layout_empty();
+        assert!(!needs_virtual_refresh(None, &empty, false));
+        assert!(needs_virtual_refresh(None, &empty, true));
+        assert!(empty_layout_mutation(index.clone(), Arc::new(empty.clone())).is_none());
 
-        let empty_v2 = test_block_meta(Some(LegacyVirtualBlockMeta {
-            virtual_column_metas: HashMap::new(),
-            virtual_column_size: 0,
-            virtual_location: ("1/_vb_v2/block.parquet".to_string(), 0),
-            virtual_columns_complete: true,
-        }));
-        assert!(needs_legacy_sidecar_refresh(&empty_v2, false));
-
-        let legacy_v1 = test_block_meta(Some(LegacyVirtualBlockMeta {
-            virtual_column_metas: HashMap::new(),
-            virtual_column_size: 128,
-            virtual_location: ("1/_vb/block.parquet".to_string(), 0),
-            virtual_columns_complete: true,
-        }));
-        assert!(needs_legacy_sidecar_refresh(&legacy_v1, false));
-
-        let fresh_v2 = test_block_meta(Some(LegacyVirtualBlockMeta {
+        // A legacy sidecar is retired even if there is nothing to shred.
+        let mut legacy = empty;
+        legacy.legacy_virtual_block_meta = Some(LegacyVirtualBlockMeta {
             virtual_column_metas: HashMap::new(),
             virtual_column_size: 128,
             virtual_location: ("1/_vb_v2/block.parquet".to_string(), 0),
             virtual_columns_complete: true,
-        }));
-        assert!(!needs_legacy_sidecar_refresh(&fresh_v2, false));
-        assert!(needs_legacy_sidecar_refresh(&fresh_v2, true));
-
-        let mut authoritative_empty = test_block_meta(None);
-        authoritative_empty.legacy_virtual_path_statistics = Some(HashMap::new());
-        assert!(!needs_legacy_sidecar_refresh(&authoritative_empty, false));
-        assert!(needs_legacy_sidecar_refresh(&authoritative_empty, true));
+        });
+        assert!(needs_virtual_refresh(None, &legacy, false));
+        let Some(MutationLogEntry::ReplacedBlock { block_meta, .. }) =
+            empty_layout_mutation(index, Arc::new(legacy))
+        else {
+            panic!("expected a replacement");
+        };
+        assert!(block_meta.block_meta.virtual_layout_empty);
+        assert!(block_meta.block_meta.legacy_virtual_block_meta.is_none());
 
         assert!(equidistant_sample_indices(0, 8).is_empty());
         assert_eq!(equidistant_sample_indices(1, 8), vec![0]);
@@ -1152,33 +848,6 @@ mod tests {
         assert!(!exceeds_segment_limit(5, 0, 12));
         assert!(!exceeds_segment_limit(5, 3, 2));
         assert!(exceeds_segment_limit(5, 3, 3));
-
-        let bare = Arc::new(test_block_meta(None));
-        let empty_stats = Arc::new(authoritative_empty);
-        let with_v2 = Arc::new(fresh_v2);
-        let mut with_stats_bm = test_block_meta(None);
-        with_stats_bm.legacy_virtual_path_statistics =
-            Some(HashMap::from([(0, LegacyVirtualColumnPathStatistics {
-                path_statistics_complete: true,
-                path_counts: vec![(0, 5)],
-            })]));
-        let with_stats = Arc::new(with_stats_bm);
-
-        assert!(!needs_legacy_segment_sampling(&[], false));
-        assert!(needs_legacy_segment_sampling(
-            &[bare.clone(), empty_stats.clone()],
-            false
-        ));
-        assert!(!needs_legacy_segment_sampling(
-            &[empty_stats.clone()],
-            false
-        ));
-        assert!(needs_legacy_segment_sampling(&[empty_stats], true));
-        let mut ten_blocks: Vec<Arc<BlockMeta>> = (0..7).map(|_| with_stats.clone()).collect();
-        ten_blocks.extend((0..3).map(|_| bare.clone()));
-        assert!(needs_legacy_segment_sampling(&ten_blocks, false));
-        ten_blocks[7] = with_v2;
-        assert!(!needs_legacy_segment_sampling(&ten_blocks, false));
     }
 
     #[test]
@@ -1201,27 +870,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_streaming_cap_mixed_segment_and_deterministic_order() -> Result<()> {
+    async fn test_streaming_samples_bound_decoded_blocks() -> Result<()> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
         use databend_common_expression::FromData;
         use databend_common_expression::types::VariantType;
-        use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
-        use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
-        use databend_storages_common_table_meta::meta::LegacyVirtualSegmentPath;
-        use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 
-        let schema = Arc::new(TableSchema::new(vec![TableField::new(
-            "v",
-            TableDataType::Variant,
-        )]));
-        let col_id = schema.fields[0].column_id;
-        let policy = LegacyVirtualColumnLayoutPolicy {
-            max_direct_columns: 1,
-            max_path_statistics: 16,
-        };
-        let mut streaming_planner = LegacyVirtualColumnLayoutPlanner::create(policy);
         let big_val = format!(r#"{{"a":"{}"}}"#, "z".repeat(64 * 1024))
             .parse::<jsonb::OwnedJsonb>()
             .unwrap()
@@ -1251,12 +906,11 @@ mod tests {
         let all_trailing_done = Arc::new(tokio::sync::Notify::new());
 
         let presample = Mutex::new(PresampleCache::new(cap));
-        let mut sampled_rows = 0u64;
+        let mut admitted = Vec::new();
 
-        let inspected = consume_compressed_samples(
+        let inspected = stream_samples(
             (0..8usize).collect(),
             8,
-            false,
             |i| {
                 let done_counter = trailing_finished.clone();
                 let notify = all_trailing_done.clone();
@@ -1289,123 +943,25 @@ mod tests {
                 );
                 Ok((loc, tracked_blk))
             },
-            &schema,
-            policy,
-            &mut streaming_planner,
-            &mut sampled_rows,
-            &presample,
-            &mut HashMap::new(),
             &SampleBudget::new(MAX_SAMPLE_BYTES),
             |_| 0,
+            |location, block| {
+                admitted.push(location.clone());
+                presample.lock().try_admit(location, block);
+                Ok(ControlFlow::Continue(()))
+            },
         )
         .await?;
         assert_eq!(inspected, 8);
         assert_eq!(trailing_finished.load(Ordering::SeqCst), 7);
-        assert_eq!(sampled_rows, 8);
+        // In sample order, although the first read finished last.
+        let expected: Vec<_> = (0..8).map(|i| format!("1/b/s{i}.parquet")).collect();
+        assert_eq!(admitted, expected);
         assert_eq!(presample.lock().blocks.len(), 2);
         assert_eq!(live_decoded_bytes.load(Ordering::SeqCst), 2 * one_mem);
         assert!(peak_decoded_bytes.load(Ordering::SeqCst) <= cap + one_mem);
         drop(presample);
         assert_eq!(live_decoded_bytes.load(Ordering::SeqCst), 0);
-
-        // Mixed segment samples only untracked blocks so persisted counts are never double-counted.
-        let vschema = LegacyVirtualSegmentSchema {
-            column_paths: vec![LegacyVirtualSegmentColumnPath {
-                source_column_id: col_id,
-                paths: vec![
-                    LegacyVirtualSegmentPath {
-                        path: "a".to_string(),
-                        column_id: 100,
-                    },
-                    LegacyVirtualSegmentPath {
-                        path: "b".to_string(),
-                        column_id: 101,
-                    },
-                ],
-            }],
-        };
-        let mut persisted_bm = test_block_meta(None);
-        persisted_bm.row_count = 10;
-        persisted_bm.location = ("1/b/persisted.parquet".to_string(), 0);
-        persisted_bm.legacy_virtual_path_statistics = Some(HashMap::from([(
-            col_id,
-            LegacyVirtualColumnPathStatistics {
-                path_statistics_complete: true,
-                path_counts: vec![(100, 6), (101, 10)],
-            },
-        )]));
-        let mut untracked_bm = test_block_meta(None);
-        untracked_bm.row_count = 10;
-        untracked_bm.location = ("1/b/untracked.parquet".to_string(), 0);
-
-        let mixed_blocks = vec![Arc::new(persisted_bm), Arc::new(untracked_bm)];
-        assert!(needs_legacy_segment_sampling(&mixed_blocks, false));
-        let mut planner = LegacyVirtualColumnLayoutPlanner::create(policy);
-        planner.add_blocks(Some(&vschema), mixed_blocks.iter().map(AsRef::as_ref));
-        let mut sample_pb = JsonPathStatisticsBuilder::try_create(schema.clone(), policy)?;
-        let jb = |s: &str| s.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
-        let mut b1_rows: Vec<Vec<u8>> = (0..5).map(|_| jb(r#"{"a":1}"#)).collect();
-        b1_rows.extend((0..5).map(|_| jb("{}")));
-        sample_pb.add_block(&DataBlock::new_from_columns(vec![VariantType::from_data(
-            b1_rows,
-        )]))?;
-        planner.add_draft_statistics(&sample_pb.finalize(), 10);
-        let layout = planner.build().unwrap();
-        assert_eq!(layout.direct_paths.len(), 1);
-        assert_eq!(layout.direct_paths[0].path, "a");
-
-        // Opposite async completion order produces identical direct paths under a 1-path cap.
-        let one_cap_policy = LegacyVirtualColumnLayoutPolicy {
-            max_direct_columns: 1,
-            max_path_statistics: 1,
-        };
-        let mut layouts_by_order = Vec::new();
-        for delay_first in [false, true] {
-            let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
-            let (mut gate_tx, mut gate_rx) = (Some(gate_tx), Some(gate_rx));
-            let s0 = DataBlock::new_from_columns(vec![VariantType::from_data(vec![jb(
-                r#"{"alpha":1}"#,
-            )])]);
-            let s1 = DataBlock::new_from_columns(vec![VariantType::from_data(vec![
-                jb(r#"{"beta":1}"#),
-                jb(r#"{"beta":2}"#),
-            ])]);
-            let items = vec![
-                ("1/b/0.parquet".to_string(), s0),
-                ("1/b/1.parquet".to_string(), s1),
-            ];
-            let mut ordered_stream = futures_util::stream::iter(items.into_iter().enumerate().map(
-                |(idx, (loc, blk))| {
-                    let wait = ((idx == 0) == delay_first)
-                        .then(|| gate_rx.take())
-                        .flatten();
-                    let notify = ((idx == 0) != delay_first)
-                        .then(|| gate_tx.take())
-                        .flatten();
-                    async move {
-                        if let Some(rx) = wait {
-                            let _ = rx.await;
-                        }
-                        if let Some(tx) = notify {
-                            let _ = tx.send(());
-                        }
-                        (loc, blk)
-                    }
-                },
-            ))
-            .buffered(2);
-
-            let mut p = LegacyVirtualColumnLayoutPlanner::create(one_cap_policy);
-            let mut rows = 0u64;
-            let cache = Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES));
-            while let Some((loc, blk)) = ordered_stream.next().await {
-                admit_sampled_block(loc, blk, &schema, one_cap_policy, &mut p, &mut rows, &cache)?;
-            }
-            layouts_by_order.push(p.build().unwrap());
-        }
-        assert_eq!(layouts_by_order[0], layouts_by_order[1]);
-        assert_eq!(layouts_by_order[0].direct_paths[0].path, "beta");
-
         Ok(())
     }
 
@@ -1513,18 +1069,7 @@ mod tests {
         let decoded = Arc::new(AtomicUsize::new(0));
         let peak_outstanding = Arc::new(AtomicUsize::new(0));
         let release_first = Arc::new(tokio::sync::Notify::new());
-        let schema = Arc::new(TableSchema::new(vec![TableField::new(
-            "v",
-            TableDataType::Variant,
-        )]));
-        let policy = LegacyVirtualColumnLayoutPolicy {
-            max_direct_columns: 1,
-            max_path_statistics: 16,
-        };
         let payload = "{\"k\":1}".parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
-        let mut planner = LegacyVirtualColumnLayoutPlanner::create(policy);
-        let mut rows = 0;
-        let cache = Mutex::new(PresampleCache::new(0));
 
         let watcher = {
             let (issued, decoded, release_first) =
@@ -1544,10 +1089,9 @@ mod tests {
                 seen
             })
         };
-        let inspected = consume_compressed_samples(
+        let inspected = stream_samples(
             (0..8usize).collect(),
             8,
-            false,
             |i| {
                 let (issued, decoded, peak, release_first, payload) = (
                     issued.clone(),
@@ -1572,14 +1116,9 @@ mod tests {
                     DataBlock::new_from_columns(vec![VariantType::from_data(vec![payload])]),
                 ))
             },
-            &schema,
-            policy,
-            &mut planner,
-            &mut rows,
-            &cache,
-            &mut HashMap::new(),
             &budget,
             |_| 30 * MIB,
+            |_, _| Ok(ControlFlow::Continue(())),
         )
         .await?;
         assert_eq!(watcher.await.unwrap(), (2, 0));
@@ -1587,10 +1126,9 @@ mod tests {
         assert_eq!(peak_outstanding.load(Ordering::SeqCst), 2);
         assert_eq!(budget.permits.available_permits(), budget.max_mib);
 
-        let inspected = consume_compressed_samples(
+        let inspected = stream_samples(
             vec![0usize],
             8,
-            false,
             |i| {
                 let payload = "{\"k\":1}".parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
                 async move { Ok((format!("1/b/{i}.parquet"), payload)) }
@@ -1601,14 +1139,9 @@ mod tests {
                     DataBlock::new_from_columns(vec![VariantType::from_data(vec![payload])]),
                 ))
             },
-            &schema,
-            policy,
-            &mut planner,
-            &mut rows,
-            &cache,
-            &mut HashMap::new(),
             &budget,
             |_| 500 * MIB,
+            |_, _| Ok(ControlFlow::Continue(())),
         )
         .await?;
         assert_eq!(inspected, 1);

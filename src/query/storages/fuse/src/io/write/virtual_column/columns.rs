@@ -451,8 +451,11 @@ pub(super) fn drain_leaves(
     let DataType::Struct(fields) = field.data_type() else {
         return Err(invalid_schema("a node is not a struct"));
     };
-    let [value, typed] = fields.as_ref() else {
-        return Err(invalid_schema("a node must have value and typed_value"));
+    let (value, typed) = match fields.as_ref() {
+        [value, typed] => (Some(value), typed),
+        // The block has no residual value of the node.
+        [typed] => (None, typed),
+        _ => return Err(invalid_schema("a node must have a typed_value")),
     };
     let mut group = |child: FieldRef, array: ArrayRef| {
         let array = StructArray::try_new(vec![child].into(), vec![array], nulls.clone())?;
@@ -463,7 +466,9 @@ pub(super) fn drain_leaves(
         emit(Arc::new(projected), Arc::new(array))
     };
     let index = node as usize;
-    group(value.clone(), columns[index].value.finish_binary()?)?;
+    if let Some(value) = value {
+        group(value.clone(), columns[index].value.finish_binary()?)?;
+    }
     match (&mut columns[index].typed, typed.data_type()) {
         (TypedColumns::Scalar(column), ty) => {
             let array = column.finish(ty)?;

@@ -32,7 +32,6 @@ use crate::ProjectedVirtualPath;
 #[derive(Debug, Clone)]
 pub struct VirtualProjection {
     pub layout: VirtualLayout,
-    pub children: Vec<Vec<u32>>,
     paths: HashMap<ColumnId, HashMap<String, Path>>,
 }
 
@@ -95,7 +94,6 @@ impl VirtualProjection {
         }
         Self {
             layout: layout.clone(),
-            children,
             paths,
         }
     }
@@ -125,8 +123,8 @@ impl VirtualProjection {
         };
         let leaf = node.typed_value_leaf?;
         let bounds = meta.leaves.typed_stats(leaf)?;
-        let residual = *meta.leaves.non_null_counts.get(node.value_leaf as usize)?;
-        let non_null = *meta.leaves.non_null_counts.get(leaf as usize)?;
+        let residual = meta.leaves.non_null_count(node.value_leaf);
+        let non_null = meta.leaves.non_null_count(leaf);
         if non_null == 0
             || non_null.checked_add(residual)? > meta.row_count
             || (residual != 0 && !bounds.residual_json_nulls)

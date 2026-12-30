@@ -14,7 +14,7 @@ USE test_vc_v2_mixed
 # type and exceptions in the same INSERT, not in homogeneous blocks.
 statement ok
 CREATE TABLE mixed (id INT, raw STRING NULL, v VARIANT NULL)
-    storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+    storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO mixed
@@ -29,11 +29,11 @@ SELECT id, raw, parse_json(raw) FROM (VALUES
 statement ok
 REFRESH VIRTUAL COLUMN FOR mixed OVERWRITE
 
-query T
+query B
 SELECT count(*) > 0 AND count_if(virtual_column_v2_size > 0) = count(*)
 FROM fuse_block('test_vc_v2_mixed', 'mixed')
 ----
-true
+1
 
 # Keep scalar-only, descendant-only and parent+child projections separate:
 # reading a whole parent can otherwise hide a missing residual in the plan.
@@ -83,7 +83,7 @@ WHERE try_cast(v['app'] AS BIGINT) IS DISTINCT FROM try_cast(parse_json(raw)['ap
 # nested lists, negative subscripts and non-list root exceptions.
 statement ok
 CREATE TABLE roots (id INT, raw STRING NULL, v VARIANT NULL)
-    storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+    storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 INSERT INTO roots
@@ -101,11 +101,11 @@ SELECT id, raw, parse_json(raw) FROM (VALUES
 statement ok
 REFRESH VIRTUAL COLUMN FOR roots OVERWRITE
 
-query T
+query B
 SELECT count(*) > 0 AND count_if(virtual_column_v2_size > 0) = count(*)
 FROM fuse_block('test_vc_v2_mixed', 'roots')
 ----
-true
+1
 
 query I
 SELECT count(*) FROM roots
@@ -192,11 +192,11 @@ SELECT count(*), count_if(v[0] IS DISTINCT FROM parse_json(raw)[0]
 statement ok
 OPTIMIZE TABLE roots COMPACT
 
-query T
+query B
 SELECT count(*) > 0 AND count_if(virtual_column_v2_size > 0) = count(*)
 FROM fuse_block('test_vc_v2_mixed', 'roots')
 ----
-true
+1
 
 query II
 SELECT count(*), count_if(v[0] IS DISTINCT FROM parse_json(raw)[0]

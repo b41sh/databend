@@ -1,5 +1,5 @@
 ## Default-on MutationInPlace coverage for:
-## 1. Tables with enable_virtual_column = true (with and without refreshed _vb_v2 sidecars).
+## 1. Tables with enable_virtual_column = true (with and without refreshed _vb_v3 sidecars).
 ## 2. Tables with expression CLUSTER BY (e.g. DATE_TRUNC(MONTH, ts), id) preserving clustering
 ##    level > 0 when updated rows stay in the same evaluated bucket, and re-sorting to level 0
 ##    when an updated row crosses into a different evaluated bucket.

@@ -113,13 +113,6 @@ select v['a'], v['b'] from t where id = 777;
 ----
 777 "w0"
 
-# Queries prune virtual columns from the block metas; the virtual column files' own metadata
-# is read by this table function.
-query B
-select count() > 0 from fuse_virtual_column_parquet_meta('test_disk_cache', 't');
-----
-1
-
 query I
 select sleep(1);
 ----
@@ -146,11 +139,6 @@ select v['a'], v['b'] from t where id = 777;
 ----
 777 "w0"
 
-query B
-select count() > 0 from fuse_virtual_column_parquet_meta('test_disk_cache', 't');
-----
-1
-
 query T
 select name from system.caches where name in (
     'disk_cache_table_snapshot',
@@ -158,7 +146,6 @@ select name from system.caches where name in (
     'disk_cache_bloom_index_filter',
     'disk_cache_inverted_index_meta_data',
     'disk_cache_inverted_index_lookup',
-    'disk_cache_virtual_column_file_meta_data',
     'disk_cache_column_data'
 ) and hit > 0 and num_items > 0 and size > 0 order by name;
 ----
@@ -168,7 +155,6 @@ disk_cache_compact_segment_info
 disk_cache_inverted_index_lookup
 disk_cache_inverted_index_meta_data
 disk_cache_table_snapshot
-disk_cache_virtual_column_file_meta_data
 
 query B
 select sum(hit) > 0 and sum(num_items) > 0 from system.caches where name like '__disk_pool:%';

@@ -15,8 +15,8 @@
 ## -------------------------------------------------------
 ## Vacuum virtual column test
 ##
-## Verifies schema pruning and orphan _vb_v2 file cleanup.
-## Uses an external S3 location + list_stage to observe _vb_v2 files.
+## Verifies schema pruning and orphan _vb_v3 file cleanup.
+## Uses an external S3 location + list_stage to observe _vb_v3 files.
 ##
 ## Other vacuum behaviors (legacy _vb cleanup, detaching legacy block metas)
 ## are covered by integration tests in
@@ -52,7 +52,7 @@ INSERT INTO vacuum_test VALUES (4, '{"a":7, "b":8, "c":9, "d":10}'), (5, '{"a":1
 statement ok
 REFRESH VIRTUAL COLUMN FOR vacuum_test;
 
-# Schema has 4 fields (a, b, c, d), 2 _vb_v2 files (one per block)
+# Schema has 4 fields (a, b, c, d), 2 _vb_v3 files (one per block)
 query TTTTT
 show virtual columns from vacuum_test;
 ----
@@ -62,15 +62,15 @@ test_vacuum_virtual_column vacuum_test v c UInt64
 test_vacuum_virtual_column vacuum_test v d UInt64
 
 query I
-select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v2%';
+select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v3%';
 ----
 2
 
-# Delete batch 2 (the rows with c, d). The block is removed, its _vb_v2 becomes orphan.
+# Delete batch 2 (the rows with c, d). The block is removed, its _vb_v3 becomes orphan.
 statement ok
 DELETE FROM vacuum_test WHERE id >= 4;
 
-# Refresh rebuilds _vb_v2 for the rewritten blocks (only a, b remain in data).
+# Refresh rebuilds _vb_v3 for the rewritten blocks (only a, b remain in data).
 # Schema still has 4 fields (refresh merges, doesn't prune).
 statement ok
 REFRESH VIRTUAL COLUMN FOR vacuum_test;
@@ -81,13 +81,13 @@ show virtual columns from vacuum_test;
 test_vacuum_virtual_column vacuum_test v a UInt64
 test_vacuum_virtual_column vacuum_test v b UInt64
 
-# Purge old snapshots and unreferenced _vb_v2 files in a single fuse_vacuum2 pass.
+# Purge old snapshots and unreferenced _vb_v3 files in a single fuse_vacuum2 pass.
 statement ok
 select * from fuse_vacuum2('test_vacuum_virtual_column', 'vacuum_test') ignore_result;
 
-# Orphan _vb_v2 file already removed by fuse_vacuum2, only 1 remains
+# Orphan _vb_v3 file already removed by fuse_vacuum2, only 1 remains
 query I
-select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v2%';
+select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v3%';
 ----
 1
 
@@ -104,9 +104,9 @@ show virtual columns from vacuum_test;
 test_vacuum_virtual_column vacuum_test v a UInt64
 test_vacuum_virtual_column vacuum_test v b UInt64
 
-# Still only 1 live _vb_v2 file
+# Still only 1 live _vb_v3 file
 query I
-select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v2%';
+select count() from list_stage(location=> '@vb_stage') where name like '%_vb_v3%';
 ----
 1
 

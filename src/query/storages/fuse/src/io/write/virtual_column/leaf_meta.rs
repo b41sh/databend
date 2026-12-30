@@ -27,6 +27,9 @@ pub(super) struct LeafCounts {
     /// Values that are not null, indexed by leaf ordinal. Parquet statistics
     /// are not written, so the counts come from the shredder.
     pub(super) non_null: Vec<u64>,
+    /// The Parquet column of each leaf, indexed by leaf ordinal; `None` for a
+    /// `value` leaf without a value, which is not written.
+    pub(super) columns: Vec<Option<usize>>,
     /// Min and max of the `typed_value` leaves whose `value` leaf holds
     /// nothing but JSON nulls, if anything, sorted by leaf, with whether it
     /// holds JSON nulls.
@@ -48,7 +51,7 @@ impl LeafCounts {
 }
 
 /// The leaf metadata of a sidecar of a single row group, whose columns are
-/// the leaves of its layout in order.
+/// the leaves of its layout in order, without those it omits.
 pub(super) fn leaf_metas(
     file_meta: &ParquetMetaData,
     counts: LeafCounts,
@@ -60,17 +63,23 @@ pub(super) fn leaf_metas(
         )));
     };
     let columns = row_group.columns();
-    if columns.len() != counts.non_null.len() {
+    let non_null_counts = counts
+        .non_null
+        .iter()
+        .zip(&counts.columns)
+        .filter_map(|(non_null, column)| column.map(|_| *non_null))
+        .collect::<Vec<_>>();
+    if columns.len() != non_null_counts.len() {
         return Err(ErrorCode::ParquetFileInvalid(format!(
-            "A virtual column sidecar has {} columns, but its layout has {} leaves",
+            "A virtual column sidecar has {} columns, but {} leaves to write",
             columns.len(),
-            counts.non_null.len()
+            non_null_counts.len()
         )));
     }
 
     let mut starts = Vec::with_capacity(columns.len());
     let mut lens = Vec::with_capacity(columns.len());
-    for (column, non_null) in columns.iter().zip(&counts.non_null) {
+    for (column, non_null) in columns.iter().zip(&non_null_counts) {
         let (start, len) = column.byte_range();
         // A leaf below a list has a value for each empty or null list too,
         // which the shredder does not count.
@@ -89,11 +98,15 @@ pub(super) fn leaf_metas(
         .zip(&lens)
         .zip(starts.iter().skip(1))
         .all(|((start, len), next)| start + len == *next);
+    let omitted = (0..)
+        .zip(&counts.columns)
+        .filter_map(|(leaf, column)| column.is_none().then_some(leaf));
     Ok(VirtualLeafMetas {
+        omitted_leaves: VirtualLeafMetas::encode_omitted_leaves(omitted),
         first_offset: starts.first().copied().unwrap_or(0),
         offsets: (!contiguous).then_some(starts),
         lens,
-        non_null_counts: counts.non_null,
+        non_null_counts,
         json_null_only: counts.json_null_only,
         typed_stats: counts
             .typed_stats

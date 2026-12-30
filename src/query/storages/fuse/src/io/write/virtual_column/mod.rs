@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shredded Parquet Variant virtual columns (`virtual_column_format = 'variant'`).
+//! Shredded Parquet Variant virtual columns.
 //!
 //! Step 1 plans a segment-local [`VirtualLayout`] from the observed shapes and
 //! scalar types of the source Variant values, including the fields inside arrays.
@@ -38,7 +38,6 @@ pub use builder::VirtualColumnBuilder;
 pub use builder::VirtualSidecar;
 pub(crate) use builder::VirtualWritePlan;
 pub use planner::VirtualColumnLayoutPlanner;
-pub use policy::VirtualColumnFormat;
 pub use policy::VirtualLayoutPolicy;
 /// The sidecar schema pieces that readers rebuild the read leaves with.
 pub(crate) use schema::ELEMENT;

@@ -41,13 +41,6 @@ pub const DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS: usize = 1024;
 pub const MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS: usize = 10000;
 pub const DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS: usize = 10000;
 pub const MAX_VIRTUAL_COLUMN_PATH_STATISTICS: usize = 50000;
-/// Storage format of virtual columns: unset for the legacy sidecars, or
-/// `variant` for shredded Parquet Variant sidecars.
-pub const FUSE_OPT_KEY_VIRTUAL_COLUMN_FORMAT: &str = "virtual_column_format";
-pub const VIRTUAL_COLUMN_FORMAT_VARIANT: &str = "variant";
-/// Default and hard upper bound of the Parquet leaves of one shredded sidecar.
-pub const DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES: usize = 512;
-pub const MAX_VIRTUAL_COLUMN_LEAVES: usize = 2048;
 pub const FUSE_OPT_KEY_AUTO_COMPACTION_IMPERFECT_BLOCKS_THRESHOLD: &str =
     "auto_compaction_imperfect_blocks_threshold";
 pub const FUSE_OPT_KEY_ATTACH_COLUMN_IDS: &str = "attach_column_ids";
@@ -79,12 +72,13 @@ pub const FUSE_TBL_SEGMENT_STATISTICS_PREFIX: &str = "_hs";
 pub const FUSE_TBL_SEGMENT_ZONE_MAP_PREFIX: &str = "_zm";
 pub const FUSE_TBL_LAST_SNAPSHOT_HINT: &str = "last_snapshot_location_hint";
 pub const FUSE_TBL_LAST_SNAPSHOT_HINT_V2: &str = "last_snapshot_location_hint_v2";
-/// Legacy sidecars of direct and shared columns. `v2` is the second generation
+/// Legacy sidecars of direct and shared columns, which are only read. `v2` is the second generation
 /// of their path, not the shredded format.
 pub const FUSE_TBL_VIRTUAL_BLOCK_PREFIX: &str = "_vb_v2";
 pub const FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1: &str = "_vb";
-/// Shredded Parquet Variant sidecars (`virtual_column_format = 'variant'`).
-pub const FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX: &str = "_vb_variant";
+/// Shredded Parquet Variant sidecars. They have their own prefix because older versions vacuum
+/// `_vb_v2` without knowing the metadata that references them.
+pub const FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX: &str = "_vb_v3";
 pub const FUSE_TBL_AGG_INDEX_PREFIX: &str = "_i_a";
 /// Legacy inverted-index container prefix.
 pub const FUSE_TBL_INVERTED_INDEX_PREFIX: &str = "_i_i";

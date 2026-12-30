@@ -71,7 +71,6 @@ pub(super) fn plan_virtual_block<'a>(
             );
         })
         .ok()?;
-    let children = &projection.children;
     let mut virtual_column_stats = std::collections::HashMap::new();
     // Values of a source that could not be shredded are stored whole at its root.
     let unshredded = meta.unshredded_rows.is_none_or(|rows| rows > 0);
@@ -136,7 +135,7 @@ pub(super) fn plan_virtual_block<'a>(
                 {
                     // The typed leaf is already NULL on every JSON-null row.
                     // If empty, only ancestor fallbacks can produce a value.
-                    if meta.leaves.non_null_counts[leaf as usize] > 0 {
+                    if meta.leaves.non_null_count(leaf) > 0 {
                         typed_only[id] = true;
                         reads = true;
                     }
@@ -201,16 +200,17 @@ pub(super) fn plan_virtual_block<'a>(
         };
         let read_typed = typed_only[id]
             || (read_subtree[id] && matches!(node.shape, VirtualNodeShape::Scalar(_)));
-        // A `value` leaf without a value in the block is not read, unless the
-        // node would then read no leaf.
-        let reads_below = read_typed || children[id].iter().any(|child| included[*child as usize]);
-        let node_read_value = (read_value[id] || read_subtree[id])
-            && (meta.leaves.non_null_counts[node.value_leaf as usize] > 0 || !reads_below);
+        // A `value` leaf without a value in the block is not read, and may not
+        // be in the sidecar. The node then reads its typed leaf or a node
+        // below it: `read_value` is only set if the leaf has values.
+        let node_read_value =
+            (read_value[id] || read_subtree[id]) && meta.leaves.non_null_count(node.value_leaf) > 0;
+        let range = |leaf| ranges.get(meta.leaves.written_index(leaf)?).cloned();
         if node_read_value {
-            leaves.push(ranges.get(node.value_leaf as usize)?.clone());
+            leaves.push(range(node.value_leaf)?);
         }
         if read_typed {
-            leaves.push(ranges.get(node.typed_value_leaf? as usize)?.clone());
+            leaves.push(range(node.typed_value_leaf?)?);
         }
         plan_index[id] = Some(nodes.len() as u32);
         nodes.push(VirtualReadNode {
@@ -372,7 +372,7 @@ fn value_may_hold(
 ) -> bool {
     let layout_node = &layout.nodes[node as usize];
     // A `value` leaf without a value in the block holds nothing.
-    if meta.leaves.non_null_counts[layout_node.value_leaf as usize] == 0 {
+    if meta.leaves.non_null_count(layout_node.value_leaf) == 0 {
         return false;
     }
     let OwnedKeyPath::Name(key) = step else {

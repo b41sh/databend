@@ -17,7 +17,6 @@ use std::sync::Arc;
 
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
-use databend_common_expression::Column;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -28,8 +27,8 @@ use databend_common_expression::TableField;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::StringType;
-use databend_common_expression::types::UInt32Type;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_storages_common_cache::CachePolicy;
@@ -44,6 +43,9 @@ use crate::table_functions::TableMetaFuncTemplate;
 use crate::table_functions::function_template::TableMetaFunc;
 use crate::table_functions::fuse_block_statistics::build_variant;
 use crate::table_functions::fuse_virtual_column_parquet_meta::build_source_column_name_map;
+use crate::table_functions::virtual_column_diagnostics::NodeNames;
+use crate::table_functions::virtual_column_diagnostics::layout_columns;
+use crate::table_functions::virtual_column_diagnostics::variant_array;
 
 pub struct FuseVirtualColumnSegmentSchema;
 pub type FuseVirtualColumnSegmentSchemaFunc = TableMetaFuncTemplate<FuseVirtualColumnSegmentSchema>;
@@ -77,6 +79,10 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
         let source_column_names = build_source_column_name_map(tbl.schema().as_ref());
         // An ATTACH table with a column list shows only the listed columns.
         let listed_only = FuseTable::has_attached_column_list(&tbl.schema());
+        let names = NodeNames {
+            source_column_names: &source_column_names,
+            listed_only,
+        };
         let func_ctx = ctx.get_function_context()?;
         let segments_io = SegmentsIO::create(ctx.clone(), tbl.operator.clone(), tbl.schema());
         let capacity = limit.min(snapshot.segments.len());
@@ -94,19 +100,19 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
                 .await?;
             for (location, segment) in chunk.iter().zip(segments) {
                 let segment = segment?;
-                let virtual_schema =
-                    segment
-                        .summary
-                        .legacy_virtual_segment_schema
-                        .as_ref()
-                        .map(|schema| {
-                            build_segment_schema(
-                                schema,
-                                &source_column_names,
-                                listed_only,
-                                &func_ctx,
-                            )
-                        });
+                // A segment has both while its blocks are being migrated.
+                let legacy_schema = &segment.summary.legacy_virtual_segment_schema;
+                let layouts = &segment.summary.virtual_layouts;
+                let virtual_schema = (legacy_schema.is_some() || layouts.is_some()).then(|| {
+                    let mut columns = legacy_schema.as_ref().map_or_else(Vec::new, |schema| {
+                        legacy_schema_columns(schema, &source_column_names, listed_only, &func_ctx)
+                    });
+                    let layouts = layouts.iter().flat_map(|layouts| &layouts.layouts);
+                    for (index, layout) in layouts.enumerate() {
+                        columns.extend(layout_columns(index, layout, &names, &func_ctx));
+                    }
+                    variant_array(columns, &func_ctx)
+                });
 
                 segment_locations.push(location.0.clone());
                 block_counts.push(segment.summary.block_count);
@@ -131,14 +137,20 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
     }
 }
 
-fn build_segment_schema(
+fn legacy_schema_columns(
     schema: &LegacyVirtualSegmentSchema,
     source_column_names: &HashMap<ColumnId, String>,
     listed_only: bool,
     func_ctx: &FunctionContext,
-) -> Vec<u8> {
-    let mut column_ids = Vec::new();
-    let mut path_names = Vec::new();
+) -> Vec<Vec<u8>> {
+    let data_type = TableDataType::Tuple {
+        fields_name: vec!["column_id".to_string(), "path".to_string()],
+        fields_type: vec![
+            TableDataType::Number(NumberDataType::UInt32),
+            TableDataType::String,
+        ],
+    };
+    let mut columns = Vec::new();
     for column_paths in &schema.column_paths {
         // Only the columns of `source_column_names` when `listed_only`.
         if listed_only && !source_column_names.contains_key(&column_paths.source_column_id) {
@@ -149,22 +161,12 @@ fn build_segment_schema(
             .cloned()
             .unwrap_or_else(|| column_paths.source_column_id.to_string());
         for path in &column_paths.paths {
-            column_ids.push(path.column_id);
-            let path_name = format!("{}.{}", source_name, path.path);
-            path_names.push(path_name);
+            let column = Scalar::Tuple(vec![
+                Scalar::Number(NumberScalar::UInt32(path.column_id)),
+                Scalar::String(format!("{}.{}", source_name, path.path)),
+            ]);
+            columns.push(build_variant(column, &data_type, func_ctx));
         }
     }
-    let virtual_fields = Scalar::Array(Column::Tuple(vec![
-        UInt32Type::from_data(column_ids),
-        StringType::from_data(path_names),
-    ]));
-    let data_type = TableDataType::Array(Box::new(TableDataType::Tuple {
-        fields_name: vec!["column_id".to_string(), "path".to_string()],
-        fields_type: vec![
-            TableDataType::Number(NumberDataType::UInt32),
-            TableDataType::String,
-        ],
-    }));
-
-    build_variant(virtual_fields, &data_type, func_ctx)
+    columns
 }

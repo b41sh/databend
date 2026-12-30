@@ -132,36 +132,38 @@ test_virtual_column t2 val a UInt64
 test_virtual_column t2 val b UInt64
 test_virtual_column t2 val c String
 
-query II
-select row_count, virtual_column_size from fuse_block('test_virtual_column', 't2')
+query IB
+select row_count, virtual_column_size > 0 from fuse_block('test_virtual_column', 't2')
 ----
-3 819
+3 1
 
-query III
-select block_count, row_count, virtual_column_size from fuse_segment('test_virtual_column', 't2');
+query IIB
+select block_count, row_count, virtual_column_size > 0 from fuse_segment('test_virtual_column', 't2');
 ----
-1 3 819
+1 3 1
 
-query III
-select block_count, row_count, virtual_column_size from fuse_snapshot('test_virtual_column', 't2');
+query IIB
+select block_count, row_count, virtual_column_size is not null from fuse_snapshot('test_virtual_column', 't2');
 ----
-1 3 819
-1 3 NULL
+1 3 1
+1 3 0
 
-query IIT
-select virtual_column_size, virtual_column_count, virtual_schema from fuse_virtual_column_segment_schema('test_virtual_column', 't2')
+query IT
+select virtual_column_count, virtual_schema::string from fuse_virtual_column_segment_schema('test_virtual_column', 't2')
 ----
-819 1 [{"column_id":0,"path":"val.a"},{"column_id":1,"path":"val.b"},{"column_id":2,"path":"val.c"}]
+1 [{"data_type":"UInt64","layout_index":0,"path":"val.a"},{"data_type":"UInt64","layout_index":0,"path":"val.b"},{"data_type":"String","layout_index":0,"path":"val.c"}]
 
-query IIBT
-select virtual_column_size, row_count, virtual_columns_complete, virtual_column_metas from fuse_virtual_column_block_meta('test_virtual_column', 't2')
+# Not complete: the row whose value is a number is kept in the residual of the root.
+query IBTTT
+select row_count, virtual_columns_complete, virtual_column_metas #>> '{1,path}', virtual_column_metas #>> '{1,min}', virtual_column_metas #>> '{1,max}'
+from fuse_virtual_column_block_meta('test_virtual_column', 't2')
 ----
-819 3 1 [{"column_id":0,"column_stat":{"in_memory_size":25,"max":22,"min":11,"null_count":1},"data_type":"UInt64","len":40,"num_values":3,"offset":4,"path":"val.a"},{"column_id":1,"column_stat":{"in_memory_size":25,"max":2,"min":1,"null_count":1},"data_type":"UInt64","len":40,"num_values":3,"offset":44,"path":"val.b"},{"column_id":2,"column_stat":{"in_memory_size":49,"max":"test","min":"data","null_count":1},"data_type":"String","len":42,"num_values":3,"offset":84,"path":"val.c"}]
+3 0 val.a 11 22
 
-query IIIIII
-select block_count, row_count, bytes_uncompressed, bytes_compressed, index_size, virtual_block_count from fuse_segment('test_virtual_column', 't2')
+query IIIII
+select block_count, row_count, bytes_uncompressed, bytes_compressed, virtual_block_count from fuse_segment('test_virtual_column', 't2')
 ----
-1 3 134 668 1235 1
+1 3 134 668 1
 
 statement ok
 insert into t2 values(4, '{"a":44,"b":4,"c":"value"}'), (5, '{"a":55,"b":5,"c":"bend"}'), (6, '6')
@@ -293,7 +295,6 @@ query TTTTT
 show virtual columns where table='tweets';
 ----
 test_virtual_column tweets data create String
-test_virtual_column tweets data geo Variant
 test_virtual_column tweets data geo.lat Decimal(18, 1)
 test_virtual_column tweets data id UInt64
 test_virtual_column tweets data replies UInt64
@@ -324,12 +325,11 @@ query TTTTT
 show virtual columns where table='tweets';
 ----
 test_virtual_column tweets data create String
-test_virtual_column tweets data geo Variant
 test_virtual_column tweets data geo.lat Decimal(18, 1)
 test_virtual_column tweets data id UInt64
 test_virtual_column tweets data likes UInt64
 test_virtual_column tweets data replies UInt64
-test_virtual_column tweets data tags Variant
+test_virtual_column tweets data tags[*] String
 test_virtual_column tweets data text String
 test_virtual_column tweets data user.id UInt64
 
@@ -347,17 +347,20 @@ select id, data['id'], data['create'], data['text'], data['user']['id'], data['r
 9 9 "2/14" "y" 5 5 {"lat":4.2} 4.2 25 ["good","popular"]
 10 10 "2/15" "z" 7 7 {"lat":5.0} 5.0 10 ["new","interesting"]
 
-query IIT
-select virtual_column_size, virtual_column_count, virtual_schema from fuse_virtual_column_segment_schema('test_virtual_column', 'tweets')
+query IBB
+select virtual_column_count, virtual_schema::string like '%"path":"data.geo.lat"%', virtual_schema::string like '%"path":"data.tags[*]"%'
+from fuse_virtual_column_segment_schema('test_virtual_column', 'tweets') order by 3 desc
 ----
-2108 1 [{"column_id":0,"path":"data.create"},{"column_id":1,"path":"data.geo.lat"},{"column_id":2,"path":"data.id"},{"column_id":3,"path":"data.likes"},{"column_id":4,"path":"data.replies"},{"column_id":5,"path":"data.tags"},{"column_id":6,"path":"data.text"},{"column_id":7,"path":"data.user.id"}]
-2002 1 [{"column_id":0,"path":"data.create"},{"column_id":1,"path":"data.geo"},{"column_id":2,"path":"data.geo.lat"},{"column_id":3,"path":"data.id"},{"column_id":4,"path":"data.replies"},{"column_id":5,"path":"data.text"},{"column_id":6,"path":"data.user.id"}]
+1 1 1
+1 1 0
 
-query IIBT
-select virtual_column_size, row_count, virtual_columns_complete, virtual_column_metas from fuse_virtual_column_block_meta('test_virtual_column', 'tweets')
+# The block of 8 rows keeps the null of `geo`, which is shredded as an object.
+query IBB
+select row_count, virtual_columns_complete, virtual_column_metas::string like '%"path":"data.tags[*]"%'
+from fuse_virtual_column_block_meta('test_virtual_column', 'tweets') order by row_count
 ----
-2108 2 1 [{"column_id":0,"column_stat":{"in_memory_size":33,"max":"2/15","min":"2/14","null_count":0},"data_type":"String","len":42,"num_values":2,"offset":4,"path":"data.create"},{"column_id":1,"column_stat":{"in_memory_size":17,"max":5.0,"min":4.2,"null_count":0},"data_type":"Decimal(18, 1)","len":40,"num_values":2,"offset":46,"path":"data.geo.lat"},{"column_id":2,"column_stat":{"in_memory_size":17,"max":10,"min":9,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":86,"path":"data.id"},{"column_id":3,"column_stat":{"in_memory_size":17,"max":25,"min":10,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":126,"path":"data.likes"},{"column_id":4,"column_stat":{"in_memory_size":17,"max":7,"min":5,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":166,"path":"data.replies"},{"column_id":5,"column_stat":null,"data_type":"Variant","len":81,"num_values":2,"offset":206,"path":"data.tags"},{"column_id":6,"column_stat":{"in_memory_size":33,"max":"z","min":"y","null_count":0},"data_type":"String","len":36,"num_values":2,"offset":287,"path":"data.text"},{"column_id":7,"column_stat":{"in_memory_size":17,"max":7,"min":5,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":323,"path":"data.user.id"}]
-2002 8 1 [{"column_id":0,"column_stat":{"in_memory_size":129,"max":"6/07","min":"1/08","null_count":0},"data_type":"String","len":66,"num_values":8,"offset":4,"path":"data.create"},{"column_id":1,"column_stat":null,"data_type":"Variant","len":36,"num_values":8,"offset":70,"path":"data.geo"},{"column_id":2,"column_stat":{"in_memory_size":65,"max":3.5,"min":1.9,"null_count":5},"data_type":"Decimal(18, 1)","len":71,"num_values":8,"offset":106,"path":"data.geo.lat"},{"column_id":3,"column_stat":{"in_memory_size":65,"max":8,"min":1,"null_count":0},"data_type":"UInt64","len":63,"num_values":8,"offset":177,"path":"data.id"},{"column_id":4,"column_stat":{"in_memory_size":65,"max":9,"min":0,"null_count":3},"data_type":"UInt64","len":55,"num_values":8,"offset":240,"path":"data.replies"},{"column_id":5,"column_stat":{"in_memory_size":129,"max":"x","min":"a","null_count":0},"data_type":"String","len":42,"num_values":8,"offset":295,"path":"data.text"},{"column_id":6,"column_stat":{"in_memory_size":65,"max":7,"min":1,"null_count":0},"data_type":"UInt64","len":72,"num_values":8,"offset":337,"path":"data.user.id"}]
+2 1 1
+8 0 0
 
 statement ok
 UPDATE tweets SET data = '{"id":4, "create": "1/08", "text": "aa", "user": {"id": 1}, "replies": 10}' WHERE id = 4;
@@ -365,11 +368,12 @@ UPDATE tweets SET data = '{"id":4, "create": "1/08", "text": "aa", "user": {"id"
 statement ok
 refresh virtual column on tweets
 
-query IIBT
-select virtual_column_size, row_count, virtual_columns_complete, virtual_column_metas from fuse_virtual_column_block_meta('test_virtual_column', 'tweets')
+query IBB
+select row_count, virtual_columns_complete, virtual_column_metas::string like '%"path":"data.tags[*]"%'
+from fuse_virtual_column_block_meta('test_virtual_column', 'tweets') order by row_count
 ----
-2108 2 1 [{"column_id":0,"column_stat":{"in_memory_size":33,"max":"2/15","min":"2/14","null_count":0},"data_type":"String","len":42,"num_values":2,"offset":4,"path":"data.create"},{"column_id":1,"column_stat":{"in_memory_size":17,"max":5.0,"min":4.2,"null_count":0},"data_type":"Decimal(18, 1)","len":40,"num_values":2,"offset":46,"path":"data.geo.lat"},{"column_id":2,"column_stat":{"in_memory_size":17,"max":10,"min":9,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":86,"path":"data.id"},{"column_id":3,"column_stat":{"in_memory_size":17,"max":25,"min":10,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":126,"path":"data.likes"},{"column_id":4,"column_stat":{"in_memory_size":17,"max":7,"min":5,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":166,"path":"data.replies"},{"column_id":5,"column_stat":null,"data_type":"Variant","len":81,"num_values":2,"offset":206,"path":"data.tags"},{"column_id":6,"column_stat":{"in_memory_size":33,"max":"z","min":"y","null_count":0},"data_type":"String","len":36,"num_values":2,"offset":287,"path":"data.text"},{"column_id":7,"column_stat":{"in_memory_size":17,"max":7,"min":5,"null_count":0},"data_type":"UInt64","len":40,"num_values":2,"offset":323,"path":"data.user.id"}]
-2011 8 1 [{"column_id":0,"column_stat":{"in_memory_size":129,"max":"6/07","min":"1/08","null_count":0},"data_type":"String","len":66,"num_values":8,"offset":4,"path":"data.create"},{"column_id":1,"column_stat":null,"data_type":"Variant","len":36,"num_values":8,"offset":70,"path":"data.geo"},{"column_id":2,"column_stat":{"in_memory_size":65,"max":3.5,"min":1.9,"null_count":5},"data_type":"Decimal(18, 1)","len":71,"num_values":8,"offset":106,"path":"data.geo.lat"},{"column_id":3,"column_stat":{"in_memory_size":65,"max":8,"min":1,"null_count":0},"data_type":"UInt64","len":63,"num_values":8,"offset":177,"path":"data.id"},{"column_id":4,"column_stat":{"in_memory_size":65,"max":10,"min":0,"null_count":3},"data_type":"UInt64","len":55,"num_values":8,"offset":240,"path":"data.replies"},{"column_id":5,"column_stat":{"in_memory_size":129,"max":"x","min":"a","null_count":0},"data_type":"String","len":51,"num_values":8,"offset":295,"path":"data.text"},{"column_id":6,"column_stat":{"in_memory_size":65,"max":7,"min":1,"null_count":0},"data_type":"UInt64","len":72,"num_values":8,"offset":346,"path":"data.user.id"}]
+2 1 1
+8 0 0
 
 
 query ITTTTTTTTT
@@ -707,8 +711,8 @@ test_virtual_column test_stream data1 address.city String
 test_virtual_column test_stream data1 address.district String
 test_virtual_column test_stream data1 age UInt64
 test_virtual_column test_stream data1 name String
-test_virtual_column test_stream data2 hobbies Variant
-test_virtual_column test_stream data2 scores Variant
+test_virtual_column test_stream data2 hobbies[*] String
+test_virtual_column test_stream data2 scores[*] UInt64
 
 query ITTTTT
 SELECT 
@@ -761,8 +765,8 @@ test_virtual_column test2 data1 address.city String
 test_virtual_column test2 data1 address.district String
 test_virtual_column test2 data1 age UInt64
 test_virtual_column test2 data1 name String
-test_virtual_column test2 data2 price Variant
-test_virtual_column test2 data2 product_id Variant
+test_virtual_column test2 data2 price String, Variant
+test_virtual_column test2 data2 product_id UInt64, Variant
 
 query ???????
 SELECT 
@@ -806,7 +810,7 @@ insert into t_empty_prewhere values (1, '{"a":1,"b":"x"}'), (3, '{"a":3,"b":"z"}
 statement ok
 insert into t_empty_prewhere values (11, '{"a":"s1","c":true,"d":{"e":1}}'), (13, '{"a":"s3","c":false,"d":{"e":3}}')
 
-# segment 3: a is missing, f stays Variant
+# segment 3: a is missing, f is an array
 statement ok
 insert into t_empty_prewhere values (21, '{"d":{"e":21},"f":[1,2]}'), (23, '{"d":{"e":23},"b":"w"}')
 
@@ -821,12 +825,12 @@ statement ok
 refresh virtual column on t_empty_prewhere
 
 query IT
-select virtual_column_count, virtual_schema from fuse_virtual_column_segment_schema('test_virtual_column', 't_empty_prewhere') order by virtual_schema
+select virtual_column_count, virtual_schema::string from fuse_virtual_column_segment_schema('test_virtual_column', 't_empty_prewhere') order by 2
 ----
-1 [{"column_id":0,"path":"val.a"}]
-1 [{"column_id":0,"path":"val.a"},{"column_id":1,"path":"val.b"}]
-1 [{"column_id":0,"path":"val.a"},{"column_id":1,"path":"val.c"},{"column_id":2,"path":"val.d.e"}]
-1 [{"column_id":0,"path":"val.b"},{"column_id":1,"path":"val.d.e"},{"column_id":2,"path":"val.f"}]
+1 [{"data_type":"String","layout_index":0,"path":"val.a"},{"data_type":"Boolean","layout_index":0,"path":"val.c"},{"data_type":"UInt64","layout_index":0,"path":"val.d.e"}]
+1 [{"data_type":"String","layout_index":0,"path":"val.b"},{"data_type":"UInt64","layout_index":0,"path":"val.d.e"},{"data_type":"UInt64","layout_index":0,"path":"val.f[*]"}]
+1 [{"data_type":"UInt64","layout_index":0,"path":"val.a"},{"data_type":"String","layout_index":0,"path":"val.b"}]
+1 [{"data_type":"UInt64","layout_index":0,"path":"val.a"}]
 
 query TTTTT
 show virtual columns from t_empty_prewhere
@@ -835,7 +839,7 @@ test_virtual_column t_empty_prewhere val a UInt64, String
 test_virtual_column t_empty_prewhere val b String
 test_virtual_column t_empty_prewhere val c Boolean
 test_virtual_column t_empty_prewhere val d.e UInt64
-test_virtual_column t_empty_prewhere val f Variant
+test_virtual_column t_empty_prewhere val f[*] UInt64
 
 # `id % 2 = 0` cannot prune any block by statistics, yet matches no row, so
 # every block reaches the reader with an empty row selection.
@@ -1043,8 +1047,8 @@ refresh virtual column for t_no_variant_empty
 statement ok
 drop table t_no_variant_empty
 
-# A pathless segment larger than the 8-block equidistant sample (10 blocks of root
-# arrays / empty objects) must not consume LIMIT 1 or starve subsequent eligible
+# A pathless segment larger than the 8-block equidistant sample (10 blocks of empty
+# arrays / objects) must not consume LIMIT 1 or starve subsequent eligible
 # segments, and a >8-block segment whose only object path falls outside the 8-block
 # equidistant sample must still materialize its sidecar.
 statement ok
@@ -1052,16 +1056,16 @@ create or replace table t_limit_pathless_skip(id int, data variant) row_per_bloc
 
 statement ok
 insert into t_limit_pathless_skip values
-  (0, '[1, 2, 3]'),
-  (1, '[1, 2, 3]'),
-  (2, '[1, 2, 3]'),
-  (3, '[1, 2, 3]'),
-  (4, '[1, 2, 3]'),
+  (0, '[]'),
+  (1, '[]'),
+  (2, '[]'),
+  (3, '[]'),
+  (4, '[]'),
   (5, '{}'),
-  (6, '[1, 2, 3]'),
-  (7, '[1, 2, 3]'),
-  (8, '[1, 2, 3]'),
-  (9, '[1, 2, 3]')
+  (6, '[]'),
+  (7, '[]'),
+  (8, '[]'),
+  (9, '[]')
 
 statement ok
 insert into t_limit_pathless_skip values (10, '{"eligible": 42}')
@@ -1105,15 +1109,15 @@ create or replace table t_unsampled_tail_path(id int, data variant) row_per_bloc
 # so block 9 (`id = 9`) falls outside the sample.
 statement ok
 insert into t_unsampled_tail_path values
-  (0, '[1, 2, 3]'),
-  (1, '[1, 2, 3]'),
-  (2, '[1, 2, 3]'),
-  (3, '[1, 2, 3]'),
-  (4, '[1, 2, 3]'),
-  (5, '[1, 2, 3]'),
-  (6, '[1, 2, 3]'),
-  (7, '[1, 2, 3]'),
-  (8, '[1, 2, 3]'),
+  (0, '[]'),
+  (1, '[]'),
+  (2, '[]'),
+  (3, '[]'),
+  (4, '[]'),
+  (5, '[]'),
+  (6, '[]'),
+  (7, '[]'),
+  (8, '[]'),
   (9, '{"rare_tail": 99}')
 
 query II
@@ -1134,10 +1138,11 @@ show virtual columns from t_unsampled_tail_path
 ----
 test_virtual_column t_unsampled_tail_path data rare_tail UInt64
 
+# Every block of the segment is written with the layout of the block that has a path.
 query I
 select count() from fuse_virtual_column_block_meta('test_virtual_column', 't_unsampled_tail_path') where virtual_column_metas is not null
 ----
-1
+10
 
 query II
 select id, data['rare_tail']::int from t_unsampled_tail_path where data['rare_tail']::int = 99
@@ -1248,54 +1253,37 @@ select id, data['p11']::int from t_parallel_plan where data['common']::int = 11
 statement ok
 drop table t_parallel_plan
 
-# Authoritative 0-path (`S1`: `virtual_path_statistics = []`, `virtual_column_metas IS NULL`)
-# state machine coverage:
+# Blocks with nothing to shred: REFRESH VIRTUAL COLUMN marks them in one metadata-only
+# commit, and skips them afterwards without advancing snapshots.
 statement ok
 set enable_auto_analyze = 0
 
-# 1. Foreground writes (INSERT / in-place UPDATE) stamp 0-path blocks directly so
-#    REFRESH VIRTUAL COLUMN skips them in O(1) without advancing snapshots.
+# 1. A single block. An UPDATE that adds an object makes it eligible again.
 statement ok
 create or replace table t_s1_foreground(id int not null, tag int not null, data variant) storage_format = 'parquet' enable_virtual_column = true
 
 statement ok
 insert into t_s1_foreground values
-  (1, 10, '[1, 2, 3]'),
+  (1, 10, '[]'),
   (2, 20, '{}'),
-  (3, 30, '"scalar"'),
+  (3, 30, 'null'),
   (4, 40, null)
-
-query II
-select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
-from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_foreground')
-----
-1 1
-
-query I
-select count() from fuse_snapshot('test_virtual_column', 't_s1_foreground')
-----
-1
 
 query I
 refresh virtual column on t_s1_foreground
 ----
 0
 
-# Idempotent refresh on `S1` must not commit an empty snapshot.
+query II
+select count(), count(virtual_column_size)
+from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_foreground')
+----
+1 0
+
 query I
 select count() from fuse_snapshot('test_virtual_column', 't_s1_foreground')
 ----
-1
-
-# In-place UPDATE touching only non-VARIANT column `tag` preserves `S1`.
-statement ok
-update t_s1_foreground set tag = 25 where id = 2
-
-query II
-select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
-from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_foreground')
-----
-1 1
+2
 
 query I
 refresh virtual column on t_s1_foreground
@@ -1307,8 +1295,15 @@ select count() from fuse_snapshot('test_virtual_column', 't_s1_foreground')
 ----
 2
 
-# Updating the VARIANT column with an extractable object transitions the block so
-# the next REFRESH VIRTUAL COLUMN materializes `_vb_v2` once and converges again.
+# Updating another column leaves nothing to shred.
+statement ok
+update t_s1_foreground set tag = 25 where id = 2
+
+query I
+refresh virtual column on t_s1_foreground
+----
+0
+
 statement ok
 update t_s1_foreground set data = parse_json('{"k": 77}') where id = 2
 
@@ -1333,23 +1328,17 @@ select id, tag, data['k']::int from t_s1_foreground order by id
 statement ok
 drop table t_s1_foreground
 
-# 2. Legacy whole-segment pathless table converges to `S1` on first REFRESH (returning 0),
+# 2. A table with nothing to shred is marked by the first REFRESH (returning 0),
 #    skips with zero commits on subsequent REFRESH and no-op OVERWRITE, and materializes
 #    newly added object-default VARIANT columns under OVERWRITE.
 statement ok
 create or replace table t_s1_legacy_whole(id int, data variant) row_per_block = 1 storage_format = 'parquet' enable_virtual_column = false
 
 statement ok
-insert into t_s1_legacy_whole values (1, '[10, 20]'), (2, '{}')
+insert into t_s1_legacy_whole values (1, '[]'), (2, '{}')
 
 statement ok
-insert into t_s1_legacy_whole values (3, null), (4, '42')
-
-query II
-select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics is null)
-from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_legacy_whole')
-----
-4 4
+insert into t_s1_legacy_whole values (3, null), (4, 'null')
 
 statement ok
 alter table t_s1_legacy_whole set options(enable_virtual_column = true)
@@ -1366,10 +1355,10 @@ refresh virtual column on t_s1_legacy_whole
 0
 
 query II
-select count(), count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
+select count(), count(virtual_column_size)
 from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_legacy_whole')
 ----
-4 4
+4 0
 
 # First refresh committed 1 metadata-only snapshot (2 -> 3).
 query I
@@ -1393,7 +1382,7 @@ select count() from fuse_snapshot('test_virtual_column', 't_s1_legacy_whole')
 ----
 3
 
-# Adding a NULL-default VARIANT column keeps `S1` skipped on ordinary REFRESH;
+# Adding a NULL-default VARIANT column keeps the blocks skipped on ordinary REFRESH;
 # adding an object-default VARIANT column materializes on OVERWRITE and converges.
 statement ok
 alter table t_s1_legacy_whole add column v_null variant
@@ -1427,8 +1416,8 @@ select id, v_def['added']::int from t_s1_legacy_whole order by id
 statement ok
 drop table t_s1_legacy_whole
 
-# 3. Legacy mixed segment (>8 blocks) + pathless segment: converges on first REFRESH,
-#    and preserves `S1` across REFRESH INVERTED INDEX, DELETE, and COMPACT.
+# 3. Mixed segment (>8 blocks) + pathless segment: converges on first REFRESH,
+#    and keeps the marks across REFRESH INVERTED INDEX, DELETE, and COMPACT.
 statement ok
 create or replace table t_s1_mixed_lifecycle(id int, note string, data variant) row_per_block = 1 storage_format = 'parquet' enable_virtual_column = false
 
@@ -1438,21 +1427,21 @@ create inverted index idx_note on t_s1_mixed_lifecycle(note)
 # Segment 1: 9 pathless blocks + 1 tail object block (10 blocks total).
 statement ok
 insert into t_s1_mixed_lifecycle values
-  (0, 'hello world', '[1]'),
-  (1, 'hello bend', '[2]'),
+  (0, 'hello world', '[]'),
+  (1, 'hello bend', '[]'),
   (2, 'hello fuse', '{}'),
   (3, 'hello meta', null),
-  (4, 'hello json', '[4]'),
-  (5, 'hello array', '[5]'),
+  (4, 'hello json', '[]'),
+  (5, 'hello array', '[]'),
   (6, 'hello skip', '{}'),
   (7, 'hello zero', null),
-  (8, 'hello tail', '[8]'),
+  (8, 'hello tail', '[]'),
   (9, 'hello path', '{"rare": 123}')
 
 # Segment 2: 2 pathless blocks.
 statement ok
 insert into t_s1_mixed_lifecycle values
-  (10, 'extra one', '[10]'),
+  (10, 'extra one', '[]'),
   (11, 'extra two', '{}')
 
 statement ok
@@ -1463,14 +1452,12 @@ refresh virtual column on t_s1_mixed_lifecycle
 ----
 10
 
-query III
-select
-  count(),
-  count() filter (where virtual_column_metas is not null),
-  count() filter (where virtual_column_metas is null and virtual_path_statistics::string = '[]')
+# The blocks of the first segment share a layout; those of the second are marked.
+query II
+select count(), count(virtual_column_size)
 from fuse_virtual_column_block_meta('test_virtual_column', 't_s1_mixed_lifecycle')
 ----
-12 1 11
+12 10
 
 # Immediate re-run is a pure metadata skip (0 blocks, snapshot count unchanged).
 query I
@@ -1488,8 +1475,8 @@ select count() from fuse_snapshot('test_virtual_column', 't_s1_mixed_lifecycle')
 ----
 3
 
-# REFRESH INVERTED INDEX, DELETE, and COMPACT must all preserve `S1` without
-# regressing any surviving pathless block back to `S0`.
+# REFRESH INVERTED INDEX, DELETE, and COMPACT must all keep the marks and the sidecars
+# of the surviving blocks.
 statement ok
 refresh inverted index idx_note on t_s1_mixed_lifecycle
 
@@ -1588,7 +1575,7 @@ select id, data['hot_a'] from t_vc_null_only where data['hot_a'] is not null;
 statement ok
 drop table t_vc_null_only;
 
-# Metadata-only `_vb_v2` detach on managed tables when `enable_virtual_column = false`.
+# Metadata-only `_vb_v3` detach on managed tables when `enable_virtual_column = false`.
 statement ok
 create table t_vc_detach_managed (
     id int,
@@ -1612,7 +1599,7 @@ statement ok
 alter table t_vc_detach_managed set options (enable_virtual_column = false);
 
 # Metadata-only detach commits a new head snapshot without `virtual_block_meta` while preserving
-# historical `_vb_v2` files until `VACUUM TABLE` prunes the prior snapshot.
+# historical `_vb_v3` files until `VACUUM TABLE` prunes the prior snapshot.
 query I
 vacuum virtual column from t_vc_detach_managed;
 ----

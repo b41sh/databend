@@ -79,7 +79,6 @@ struct SourceRoot {
 /// A processor caches this plan, never a block's columns or pinned JSONB.
 pub(crate) struct VirtualWritePlan {
     layout: Arc<VirtualLayout>,
-    schema: SchemaRef,
     plan: Arc<ShredPlan>,
     offsets: Vec<usize>,
 }
@@ -91,7 +90,6 @@ pub(crate) struct VirtualWritePlan {
 /// processor, not on the IO runtime.
 pub struct VirtualColumnBuilder {
     layout: Arc<VirtualLayout>,
-    schema: SchemaRef,
     plan: Arc<ShredPlan>,
     columns: Vec<NodeColumns>,
     sources: Vec<SourceRoot>,
@@ -121,11 +119,9 @@ impl VirtualWritePlan {
                 Ok(offsets[index])
             })
             .collect::<Result<Vec<_>>>()?;
-        let schema = sidecar_schema(&layout)?;
         let plan = Arc::new(ShredPlan::new(&layout, node_children(&layout))?);
         Ok(Self {
             layout,
-            schema,
             plan,
             offsets,
         })
@@ -138,7 +134,6 @@ impl VirtualWritePlan {
     pub(crate) fn builder(&self) -> VirtualColumnBuilder {
         VirtualColumnBuilder {
             layout: self.layout.clone(),
-            schema: self.schema.clone(),
             plan: self.plan.clone(),
             columns: self
                 .layout
@@ -231,7 +226,6 @@ impl VirtualColumnBuilder {
         }
         let Self {
             layout,
-            schema,
             plan,
             mut columns,
             sources,
@@ -243,6 +237,7 @@ impl VirtualColumnBuilder {
 
         // Counted before the arrays take the buffers.
         let counts = leaf_counts(&layout, &columns);
+        let schema = sidecar_schema(&layout, &plan.children, &counts.columns)?;
         let list_max_lens = list_max_lens(&columns);
         let mut payload = Vec::new();
         let mut writer = parquet_writer(
@@ -297,7 +292,11 @@ impl VirtualColumnBuilder {
         let file_size = payload.len() as u64;
         info!(
             "Generated shredded virtual column sidecar {}: rows={}, unshredded_rows={}, leaves={}, bytes={}",
-            location, rows, fallback_rows, layout.leaf_count, file_size
+            location,
+            rows,
+            fallback_rows,
+            leaves.len(),
+            file_size
         );
         Ok(VirtualSidecar {
             data: opendal::Buffer::from(payload),
@@ -357,14 +356,18 @@ impl SourceRows<'_> {
 
 /// The non-null values of each leaf, and the min and max of the typed leaves
 /// whose `value` leaf holds nothing but JSON nulls, which are then exact for
-/// the values of the path that are not null.
+/// the values of the path that are not null. A `value` leaf without a value
+/// gets no Parquet column. A typed leaf always does, so that every group of
+/// the schema has a leaf.
 fn leaf_counts(layout: &VirtualLayout, columns: &[NodeColumns]) -> LeafCounts {
     let mut non_null = vec![0; layout.leaf_count as usize];
+    let mut omitted = vec![false; layout.leaf_count as usize];
     let mut typed_stats = Vec::new();
     let mut json_null_only = Vec::new();
     for (node, columns) in layout.nodes.iter().zip(columns) {
         let residual = columns.value.non_null();
         non_null[node.value_leaf as usize] = residual;
+        omitted[node.value_leaf as usize] = residual == 0;
         if let Some(leaf) = node.typed_value_leaf {
             non_null[leaf as usize] = columns.typed_non_null().unwrap_or(0);
             if columns.residual_non_json_null == 0 {
@@ -379,8 +382,14 @@ fn leaf_counts(layout: &VirtualLayout, columns: &[NodeColumns]) -> LeafCounts {
     }
     typed_stats.sort_by_key(|(leaf, ..)| *leaf);
     json_null_only.sort_unstable();
+    let mut written = 0..;
+    let columns = omitted
+        .into_iter()
+        .map(|omitted| if omitted { None } else { written.next() })
+        .collect();
     LeafCounts {
         non_null,
+        columns,
         typed_stats,
         json_null_only,
     }
@@ -425,8 +434,11 @@ fn parquet_writer<'a>(
     // The shredded layout version is independent of the Parquet page version.
     .set_writer_version(WriterVersion::PARQUET_1_0);
     for (node, column) in layout.nodes.iter().zip(columns) {
-        if settings.enable_parquet_dictionary && column.value.high_cardinality() {
-            let path = descriptor.column(node.value_leaf as usize).path().clone();
+        if settings.enable_parquet_dictionary
+            && column.value.high_cardinality()
+            && let Some(value) = counts.columns[node.value_leaf as usize]
+        {
+            let path = descriptor.column(value).path().clone();
             props = props.set_column_dictionary_enabled(path, false);
         }
         let (Some(leaf), VirtualNodeShape::Scalar(kind), TypedColumns::Scalar(values)) =
@@ -434,7 +446,10 @@ fn parquet_writer<'a>(
         else {
             continue;
         };
-        let path = descriptor.column(leaf as usize).path().clone();
+        let Some(typed) = counts.columns[leaf as usize] else {
+            continue;
+        };
+        let path = descriptor.column(typed).path().clone();
         if matches!(kind, VirtualTypedKind::String) {
             props =
                 parquet_string_encoding(props, path.clone(), settings.string_dictionary_page_size);

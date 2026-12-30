@@ -380,7 +380,6 @@ impl StreamBlockBuilder {
             if let Some(virtual_column_builder) = self.virtual_column_builder.take() {
                 virtual_column_builder.finalize_for_table(
                     &self.properties.write_settings,
-                    &block_location,
                     &self.properties.meta_locations,
                     Some(self.properties.table_meta_timestamps),
                 )?

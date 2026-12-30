@@ -88,7 +88,6 @@ use crate::operations::common::SnapshotChanges;
 use crate::operations::common::SnapshotMerged;
 use crate::operations::mutation::BlockIndex;
 use crate::operations::mutation::SegmentIndex;
-use crate::operations::virtual_column_source_fields;
 use crate::statistics::ColumnDefaults;
 use crate::statistics::cluster_stats_from_col_stats;
 use crate::statistics::prepare_cluster_key_exprs;
@@ -952,7 +951,6 @@ impl TableMutationAggregator {
                         &attached,
                         planned_layout.as_deref(),
                         segment_info.summary.virtual_layouts.as_ref(),
-                        &write_segment_ctx.schema,
                     );
 
                     if block_editor.is_empty() {
@@ -1334,16 +1332,7 @@ fn remap_virtual_blocks(
     attached: &HashSet<BlockIndex>,
     planned_layout: Option<&VirtualLayout>,
     origin_layouts: Option<&VirtualSegmentLayouts>,
-    schema: &TableSchemaRef,
 ) -> VirtualSegmentLayoutsBuilder {
-    // A limited leaf budget can exclude entire Variant sources.
-    let complete = planned_layout.is_some_and(|layout| {
-        let (sources, _) = virtual_column_source_fields(schema);
-        sources
-            .fields()
-            .iter()
-            .all(|f| layout.source(f.column_id()).is_some())
-    });
     let mut layouts = VirtualSegmentLayoutsBuilder::default();
     for (idx, block) in block_editor.iter_mut() {
         // A retained block may come from a different source segment.
@@ -1365,10 +1354,9 @@ fn remap_virtual_blocks(
             origin_layouts.and_then(|origin| origin.layout(layout_index))
         };
         layouts.remap_block(&mut block.block_meta, layout);
-        // Remapping can reject an invalid sidecar. Retire the legacy one only after success,
-        // keeping the old schema input for remapping path statistics.
-        if refreshed && complete && block.block_meta.virtual_block_meta.is_some() {
-            Arc::make_mut(&mut block.block_meta).legacy_virtual_block_meta = None;
+        // Remapping can reject an invalid sidecar. Retire the legacy one only after success.
+        if refreshed && block.block_meta.virtual_block_meta.is_some() {
+            Arc::make_mut(&mut block.block_meta).clear_legacy_virtual_metadata();
         }
     }
     layouts
