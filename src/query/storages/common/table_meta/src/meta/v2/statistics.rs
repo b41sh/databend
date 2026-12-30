@@ -520,8 +520,13 @@ pub struct Statistics {
 
     /// Segment-local layouts of shredded Variant virtual columns, referenced by
     /// `BlockMeta::virtual_block_meta`. Must be cleared when segment
-    /// statistics are merged into a snapshot summary.
-    #[serde(default, rename = "virtual_layouts_v2")]
+    /// statistics are merged into a snapshot summary. `None` if this version
+    /// cannot decode them; the blocks are then read from their source columns.
+    #[serde(
+        default,
+        rename = "encoded_virtual_layouts",
+        with = "crate::meta::v2::opaque_bytes"
+    )]
     pub virtual_layouts: Option<VirtualSegmentLayouts>,
 
     pub additional_stats_meta: Option<AdditionalStatsMeta>,

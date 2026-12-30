@@ -84,10 +84,7 @@ impl LegacyVirtualColumnLayoutPlanner {
             let Some(meta) = &block.virtual_block_meta else {
                 continue;
             };
-            let Some(layout) = layouts
-                .layout(meta.layout_index)
-                .filter(|layout| layout.schema_fingerprint == meta.layout_fingerprint)
-            else {
+            let Some(layout) = layouts.layout_of(meta) else {
                 continue;
             };
             match self

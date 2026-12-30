@@ -76,7 +76,7 @@ impl Statistics {
     pub fn virtual_layout_for_block(&self, block: &BlockMeta) -> Option<&VirtualLayout> {
         self.virtual_layouts
             .as_ref()?
-            .layout(block.virtual_block_meta.as_ref()?.layout_index)
+            .layout_of(block.virtual_block_meta.as_ref()?)
     }
 }
 

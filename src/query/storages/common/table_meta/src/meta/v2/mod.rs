@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod column_group;
+mod opaque_bytes;
 mod segment;
 mod segment_statistics;
 mod snapshot;
@@ -58,8 +59,6 @@ pub use statistics::pack_vector_statistics;
 pub use statistics::validate_segment_partition_statistics;
 pub use statistics::widen_decimal_scalar;
 pub use table_snapshot_statistics::TableSnapshotStatistics;
-pub use virtual_column::VIRTUAL_LAYOUT_FORMAT_VERSION;
-pub use virtual_column::VIRTUAL_RESIDUAL_ENCODING_JSONB;
 pub use virtual_column::VirtualBlockMeta;
 pub use virtual_column::VirtualLayout;
 pub use virtual_column::VirtualLayoutNode;

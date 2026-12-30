@@ -166,23 +166,37 @@ fn needs_legacy_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool
     }
 }
 
-/// Whether a block needs a shredded sidecar: it has none, and no refresh
-/// has found its segment to have nothing worth shredding.
+/// Whether a block needs a shredded sidecar: it has none with a layout in
+/// `layouts`, those of its segment, and no refresh has found its segment to
+/// have nothing worth shredding. A layout is missing if a newer version wrote
+/// it in a form that this one cannot decode.
 #[inline]
-fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
-    overwrite || (block_meta.virtual_block_meta.is_none() && !block_meta.virtual_layout_empty)
+fn needs_sidecar_refresh(
+    layouts: Option<&VirtualSegmentLayouts>,
+    block_meta: &BlockMeta,
+    overwrite: bool,
+) -> bool {
+    let readable = || {
+        block_meta
+            .virtual_block_meta
+            .as_ref()
+            .zip(layouts)
+            .is_some_and(|(meta, layouts)| layouts.layout_of(meta).is_some())
+    };
+    overwrite || !(block_meta.virtual_layout_empty || readable())
 }
 
 /// Whether a refresh builds the sidecar of a block, in the format of the table.
 #[inline]
 pub(crate) fn needs_virtual_refresh(
     format: VirtualColumnFormat,
+    layouts: Option<&VirtualSegmentLayouts>,
     block_meta: &BlockMeta,
     overwrite: bool,
 ) -> bool {
     match format {
         VirtualColumnFormat::Legacy => needs_legacy_sidecar_refresh(block_meta, overwrite),
-        VirtualColumnFormat::Variant => needs_sidecar_refresh(block_meta, overwrite),
+        VirtualColumnFormat::Variant => needs_sidecar_refresh(layouts, block_meta, overwrite),
     }
 }
 

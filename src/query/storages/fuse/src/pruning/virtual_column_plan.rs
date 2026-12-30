@@ -324,13 +324,11 @@ pub(super) fn print_segment_layouts(summary: &Statistics, layouts: &VirtualSegme
         }
     }
     println!(
-        "[VC_DIAG] v2_segment_layouts blocks={} rows={} encoded(summary={} layouts={}) format_version={} residual_encoding={} layouts={}\n{lines}",
+        "[VC_DIAG] v2_segment_layouts blocks={} rows={} encoded(summary={} layouts={}) layouts={}\n{lines}",
         summary.block_count,
         summary.row_count,
         vc_diag_encoded_len(summary),
         vc_diag_encoded_len(layouts),
-        layouts.format_version,
-        layouts.residual_encoding,
         layouts.layouts.len(),
     );
 }

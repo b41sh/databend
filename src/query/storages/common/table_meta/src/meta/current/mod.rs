@@ -42,8 +42,6 @@ pub use v2::PartitionStatistics;
 pub use v2::SegmentStatistics;
 pub use v2::SpatialStatistics;
 pub use v2::Statistics;
-pub use v2::VIRTUAL_LAYOUT_FORMAT_VERSION;
-pub use v2::VIRTUAL_RESIDUAL_ENCODING_JSONB;
 pub use v2::VectorColumnStatistics;
 pub use v2::VectorDistanceType;
 pub use v2::VirtualBlockMeta;

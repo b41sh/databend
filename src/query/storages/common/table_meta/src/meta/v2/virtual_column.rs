@@ -41,13 +41,8 @@ use crate::meta::Location;
 use crate::meta::v2::statistics::deserialize_index_scalar;
 use crate::meta::v2::statistics::serialize_index_scalar;
 
-/// Version of the layout and block metadata defined in this module.
-pub const VIRTUAL_LAYOUT_FORMAT_VERSION: u16 = 1;
-
-/// Residual `value` leaves hold Jsonb bytes as Databend stores them: the
-/// value that does not match its node, or an object of the fields that are
-/// not shredded. Rows a shredder cannot walk are kept verbatim at the root.
-pub const VIRTUAL_RESIDUAL_ENCODING_JSONB: u16 = 1;
+/// First input of [`VirtualLayout::fingerprint`]. Must not change.
+const LAYOUT_FINGERPRINT_VERSION: u32 = 1;
 
 /// Distinct layouts a segment that is written may hold. Each one is stored in
 /// the segment summary and projected by every query that reads the segment.
@@ -59,12 +54,12 @@ pub const VIRTUAL_LAYOUTS_MAX_PER_SEGMENT: usize = 64;
 ///
 /// Usually holds one layout. Compaction may keep blocks written with different
 /// layouts in one segment; each block selects its layout by index.
+///
+/// Residual `value` leaves hold Jsonb bytes as Databend stores them: the
+/// value that does not match its node, or an object of the fields that are
+/// not shredded. Rows a shredder cannot walk are kept verbatim at the root.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualSegmentLayouts {
-    pub format_version: u16,
-    /// Encoding of the residual `value` leaves, such as
-    /// [`VIRTUAL_RESIDUAL_ENCODING_JSONB`].
-    pub residual_encoding: u16,
     pub layouts: Vec<VirtualLayout>,
 }
 
@@ -320,7 +315,13 @@ pub struct VirtualLeafMetas {
     pub non_null_counts: Vec<u64>,
     /// Sorted by `leaf`. Only for `typed_value` leaves whose paired `value`
     /// leaf holds nothing but JSON nulls, if anything: other residual values
-    /// could match any predicate.
+    /// could match any predicate. Empty if this version cannot decode them,
+    /// which only prunes less.
+    #[serde(
+        default,
+        rename = "encoded_typed_stats",
+        with = "crate::meta::v2::opaque_bytes"
+    )]
     pub typed_stats: Vec<VirtualTypedLeafStats>,
     /// Sorted typed leaf ordinals without min/max whose nonempty residual
     /// contains only JSON null. Older blocks without proof must read `value`.
@@ -356,21 +357,16 @@ impl VirtualSegmentLayouts {
         self.layouts.get(index as usize)
     }
 
+    /// The layout that the sidecar of `meta` was written with, or `None` if
+    /// the table does not hold it, in which case the sidecar cannot be read.
+    pub fn layout_of(&self, meta: &VirtualBlockMeta) -> Option<&VirtualLayout> {
+        self.layout(meta.layout_index)
+            .filter(|layout| layout.schema_fingerprint == meta.layout_fingerprint)
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.format_version != VIRTUAL_LAYOUT_FORMAT_VERSION {
-            return Err(ErrorCode::Unimplemented(format!(
-                "Unsupported virtual column layout format version {}",
-                self.format_version
-            )));
-        }
         if self.layouts.len() > u16::MAX as usize + 1 {
             return Err(invalid_layout("too many layouts in a segment"));
-        }
-        if self.residual_encoding != VIRTUAL_RESIDUAL_ENCODING_JSONB {
-            return Err(ErrorCode::Unimplemented(format!(
-                "Unsupported virtual column residual encoding {}",
-                self.residual_encoding
-            )));
         }
         self.layouts.iter().try_for_each(VirtualLayout::validate)
     }
@@ -416,7 +412,7 @@ impl VirtualLayout {
             }
         }
         let hasher = &mut SipHasher24::new();
-        u32(hasher, VIRTUAL_LAYOUT_FORMAT_VERSION as u32);
+        u32(hasher, LAYOUT_FINGERPRINT_VERSION);
         u32(hasher, self.leaf_count);
         u32(hasher, self.names.len() as u32);
         for name in &self.names {
@@ -734,8 +730,6 @@ impl VirtualSegmentLayoutsBuilder {
     /// `None` if no block has a sidecar.
     pub fn build(self) -> Option<VirtualSegmentLayouts> {
         (!self.layouts.is_empty()).then(|| VirtualSegmentLayouts {
-            format_version: VIRTUAL_LAYOUT_FORMAT_VERSION,
-            residual_encoding: VIRTUAL_RESIDUAL_ENCODING_JSONB,
             layouts: self.layouts,
         })
     }

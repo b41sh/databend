@@ -359,6 +359,7 @@ async fn inspect_segment_batch(
             let needs_virtual_column = config.virtual_column_overwrite.is_some_and(|overwrite| {
                 virtual_column::needs_virtual_refresh(
                     config.virtual_format,
+                    seg.virtual_layouts.as_ref(),
                     block_meta,
                     overwrite || rewrote_variant,
                 )
