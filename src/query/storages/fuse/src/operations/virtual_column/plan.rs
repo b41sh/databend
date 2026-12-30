@@ -280,11 +280,36 @@ fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
     }
 }
 
-/// Whether a block needs a shredded sidecar. Shredded sidecars have no path
-/// statistics to inspect, so a block without one is always refreshed.
+/// Whether a block needs a shredded sidecar: it has none, and no refresh
+/// has found its segment to have nothing worth shredding.
 #[inline]
 fn needs_sidecar_refresh_v2(block_meta: &BlockMeta, overwrite: bool) -> bool {
-    overwrite || block_meta.virtual_block_meta_v2.is_none()
+    overwrite || (block_meta.virtual_block_meta_v2.is_none() && !block_meta.virtual_layout_v2_empty)
+}
+
+/// A metadata-only replacement that marks a block as having nothing worth
+/// shredding, so that later refreshes skip it. `None` if it is marked.
+#[inline]
+fn empty_layout_v2_mutation(
+    index: BlockMetaIndex,
+    block_meta: Arc<BlockMeta>,
+) -> Option<MutationLogEntry> {
+    if block_meta.virtual_layout_v2_empty {
+        return None;
+    }
+    let mut block_meta = Arc::unwrap_or_clone(block_meta);
+    block_meta.virtual_layout_v2_empty = true;
+    // Without a draft, a refresh keeps the virtual metadata, the HLLs and the
+    // Top-N of the block it replaces.
+    Some(MutationLogEntry::ReplacedBlock {
+        index,
+        block_meta: Arc::new(ExtendedBlockMeta {
+            block_meta,
+            draft_virtual_block_meta: None,
+            column_hlls: None,
+            column_top_n: None,
+        }),
+    })
 }
 
 #[inline]
@@ -487,6 +512,9 @@ struct PlannedSegmentV2 {
     selected: Vec<(usize, Arc<BlockMeta>)>,
     /// `None` when the samples have nothing worth shredding.
     layout: Option<VirtualLayoutV2>,
+    /// Whether rows were sampled. Without any, a missing layout says nothing
+    /// about the blocks.
+    sampled: bool,
 }
 
 /// A sampled segment of either sidecar format.
@@ -641,7 +669,21 @@ impl RefreshPlanCollector {
             segment_idx,
             selected,
             layout,
+            sampled,
         } = planned;
+        if layout.is_none() && sampled {
+            // The layout of a segment is planned from samples for all its
+            // blocks, and so is its absence: mark every selected block, as
+            // every one of them would have got the layout.
+            for (block_idx, bm) in &selected {
+                let index = BlockMetaIndex {
+                    segment_idx,
+                    block_idx: *block_idx,
+                };
+                self.empty_path_mutations
+                    .extend(empty_layout_v2_mutation(index, bm.clone()));
+            }
+        }
         if let Some(layout) = layout {
             self.segment_layouts_v2
                 .insert(segment_idx, Arc::new(layout));
@@ -877,12 +919,11 @@ impl SegmentPlanner {
                             .source_column_ids
                             .iter()
                             .all(|&id| layout.source(id).is_some())
-                        && layouts.validate().is_ok()
-                        && VirtualColumnLayoutPlannerV2::matches_fingerprint(layout))
+                        && layouts.validate().is_ok())
                     .then_some(layout)
                 });
-            let layout = if let Some(layout) = reusable {
-                Some(layout.clone())
+            let (layout, sampled) = if let Some(layout) = reusable {
+                (Some(layout.clone()), true)
             } else {
                 self.build_layout_v2(
                     segment.segment_idx,
@@ -896,6 +937,7 @@ impl SegmentPlanner {
                 segment_idx: segment.segment_idx,
                 selected,
                 layout,
+                sampled,
             }));
         }
         let (layout, sampled_empty) = self
@@ -923,7 +965,7 @@ impl SegmentPlanner {
         virtual_schema: Option<&VirtualSegmentSchema>,
         selected: &[(usize, Arc<BlockMeta>)],
         sample_workers: usize,
-    ) -> Result<Option<VirtualLayoutV2>> {
+    ) -> Result<(Option<VirtualLayoutV2>, bool)> {
         let mut planner = VirtualColumnLayoutPlannerV2::try_create(
             self.source_schema.clone(),
             self.layout_policy_v2,
@@ -990,7 +1032,8 @@ impl SegmentPlanner {
             );
             planner.apply_path_counts(&paths);
         }
-        planner.build()
+        let sampled = planner.total_rows() > 0;
+        Ok((planner.build()?, sampled))
     }
 
     async fn build_layout(

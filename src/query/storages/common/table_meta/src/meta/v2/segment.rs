@@ -502,6 +502,14 @@ pub struct BlockMeta {
     /// `virtual_layouts_v2`. Independent of `virtual_block_meta`.
     #[serde(default)]
     pub virtual_block_meta_v2: Option<VirtualBlockMetaV2>,
+    /// A `REFRESH VIRTUAL COLUMN` planned the shredded layout of the block
+    /// from samples of its segment and found nothing worth shredding, so the
+    /// block has no shredded sidecar. Later refreshes skip the block until
+    /// `OVERWRITE` plans again. Never set together with
+    /// `virtual_block_meta_v2`, and cleared when a Variant column of the
+    /// block is rewritten.
+    #[serde(default)]
+    pub virtual_layout_v2_empty: bool,
     /// Group files of a split block. Empty for a legacy block, whose columns all live in the
     /// file at `location`.
     ///
@@ -590,6 +598,7 @@ impl BlockMeta {
             packed_vector_stats: None,
             virtual_path_statistics: None,
             virtual_block_meta_v2: None,
+            virtual_layout_v2_empty: false,
             column_groups: Vec::new(),
             virtual_block_meta,
             compression,
@@ -721,6 +730,7 @@ impl BlockMeta {
             self.virtual_block_meta = None;
             self.virtual_path_statistics = None;
             self.virtual_block_meta_v2 = None;
+            self.virtual_layout_v2_empty = false;
         }
         touches_variant
     }
@@ -884,6 +894,7 @@ impl BlockMeta {
             packed_vector_stats: None,
             virtual_path_statistics: None,
             virtual_block_meta_v2: None,
+            virtual_layout_v2_empty: false,
             column_groups: Vec::new(),
             virtual_block_meta: None,
             create_on: None,
@@ -923,6 +934,7 @@ impl BlockMeta {
             packed_vector_stats: None,
             virtual_path_statistics: None,
             virtual_block_meta_v2: None,
+            virtual_layout_v2_empty: false,
             column_groups: Vec::new(),
             virtual_block_meta: None,
             create_on: None,

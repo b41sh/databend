@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use databend_common_expression::ColumnId;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 
 #[derive(
     Clone,
@@ -34,6 +37,11 @@ pub struct VirtualColumnPath {
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VirtualColumnLayout {
     pub direct_paths: Vec<VirtualColumnPath>,
+    /// The shredded layout that most rows of the rewritten blocks were
+    /// written with. A table of shredded sidecars writes the output blocks
+    /// with it, so that they share a layout and need no planning.
+    #[serde(default)]
+    pub shredded: Option<Arc<VirtualLayoutV2>>,
 }
 
 impl VirtualColumnLayout {

@@ -367,6 +367,7 @@ impl BlockBuilder {
             inverted_index_metas: Some(inverted_index_metas),
             virtual_path_statistics: None,
             virtual_block_meta_v2: None,
+            virtual_layout_v2_empty: false,
             column_groups: Vec::new(),
             virtual_block_meta: None,
             create_on: Some(Utc::now()),

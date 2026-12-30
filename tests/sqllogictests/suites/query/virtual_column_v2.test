@@ -1,0 +1,184 @@
+statement ok
+SET enable_experimental_virtual_column = 1
+
+statement ok
+CREATE OR REPLACE TABLE t_v2_string_path(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO t_v2_string_path VALUES
+    (1, '{"app":{"name":"alpha","tag":"blue"},"items":[{"k":"a"},{"k":"b"}]}'),
+    (2, '{"app":{"name":"雪","tag":"red"},"items":[{"k":"c"}]}'),
+    (3, '{"app":{"tag":42},"items":[]}'),
+    (4, '{"app":17,"items":{"0":{"k":"d"}}}'),
+    (5, NULL)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_v2_string_path OVERWRITE
+
+# A nullable string leaf, a mixed scalar, and an array with an object fallback.
+query ITTT
+SELECT id, v #>> '{app,name}', v #>> '{app,tag}', v #>> '{items,0,k}'
+FROM t_v2_string_path ORDER BY id
+----
+1 alpha blue a
+2 雪 red c
+3 NULL 42 NULL
+4 NULL NULL d
+5 NULL NULL NULL
+
+query ITT
+SELECT id, v['app']['name'], v #>> '{items,-1,k}' FROM t_v2_string_path ORDER BY id
+----
+1 "alpha" b
+2 "雪" c
+3 NULL NULL
+4 NULL NULL
+5 NULL NULL
+
+statement ok
+DROP TABLE t_v2_string_path
+
+statement ok
+CREATE OR REPLACE TABLE t_v2_typed_path(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO t_v2_typed_path VALUES
+    (1, '{"n":-17,"time_us":1700000000123456,"ok":true,"s":"a long string stored outside the view"}'),
+    (2, '{"n":21,"time_us":0,"ok":false,"s":"short"}'),
+    (3, '{}'),
+    (4, NULL)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_v2_typed_path OVERWRITE
+
+query IIIT
+SELECT id, v['n']::BIGINT, v['time_us']::UInt64, v['ok']::BOOLEAN
+FROM t_v2_typed_path ORDER BY id
+----
+1 -17 1700000000123456 true
+2 21 0 false
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+query ITTT
+SELECT id, v #>> '{n}', v #>> '{time_us}', v #>> '{ok}'
+FROM t_v2_typed_path ORDER BY id
+----
+1 -17 1700000000123456 true
+2 21 0 false
+3 NULL NULL NULL
+4 NULL NULL NULL
+
+# A signed leaf must not be reinterpreted as unsigned when a negative row exists.
+query IIT
+SELECT id, TRY_CAST(v['n'] AS UInt64), v['s']
+FROM t_v2_typed_path ORDER BY id
+----
+1 NULL "a long string stored outside the view"
+2 21 "short"
+3 NULL NULL
+4 NULL NULL
+
+statement ok
+DROP TABLE t_v2_typed_path
+
+statement ok
+CREATE OR REPLACE TABLE t_v2_json_null(id INT, v VARIANT NULL) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO t_v2_json_null VALUES
+    (1, '{"a":{"s":"abc","n":42}}'),
+    (2, '{"a":{"s":null,"n":null}}'),
+    (3, '{"a":{"s":"null","n":-1}}'),
+    (4, '{"a":{}}'),
+    (5, NULL)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_v2_json_null OVERWRITE
+
+# String has no min/max; the numeric leaf can use its typed stats.
+query ITI
+SELECT id, v #>> '{a,s}', v['a']['n']::BIGINT FROM t_v2_json_null ORDER BY id
+----
+1 abc 42
+2 NULL NULL
+3 null -1
+4 NULL NULL
+5 NULL NULL
+
+# A raw projection still distinguishes JSON null from a missing field.
+query IIII
+SELECT id, (TRY_CAST(v['a']['n'] AS BIGINT) IS NULL)::INT,
+       is_null_value(v['a']['n'])::INT, (v['a']['s'] IS NULL)::INT
+FROM t_v2_json_null ORDER BY id
+----
+1 0 0 0
+2 1 1 0
+3 0 0 0
+4 1 NULL 1
+5 1 NULL 1
+
+query TTI
+SELECT v['a'], v #>> '{a,s}', v['a']['n']::BIGINT
+FROM t_v2_json_null WHERE id = 2
+----
+{"n":null,"s":null} NULL NULL
+
+statement ok
+DROP TABLE t_v2_json_null
+
+# Each block has the same paths but different byte views, bounds and residuals.
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE OR REPLACE TABLE t_v2_bounds(v VARIANT) storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO t_v2_bounds VALUES
+    ('{"a":{"n":1,"s":"abcdefghijklmnop雪-0000000000000000000000000001"}}'),
+    ('{"a":{"n":2,"s":"abcdefghijklmnop雪-0000000000000000000000000002"}}'),
+    ('{"a":{"n":null,"s":null}}'), ('{}')
+
+statement ok
+INSERT INTO t_v2_bounds VALUES
+    ('{"a":{"n":3,"s":"abc"}}'), ('{"a":{"n":4,"s":""}}'),
+    ('{"a":{"n":"9999","s":"abcdefghijklmnop雪-0000000000000000000000000009"}}')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t_v2_bounds OVERWRITE
+
+query I
+SELECT count(*) FROM t_v2_bounds WHERE v['a']['n']::BIGINT > 1000
+----
+1
+
+query I
+SELECT count(*) FROM t_v2_bounds WHERE v['a']['n']::BIGINT IS NULL
+----
+2
+
+query I
+SELECT count(*) FROM t_v2_bounds WHERE v['a']['n'] IS NULL
+----
+1
+
+query I
+SELECT count(*) FROM t_v2_bounds WHERE v #>> '{a,s}' = 'abcdefghijklmnop雪-0000000000000000000000000002'
+----
+1
+
+query T
+SELECT v #>> '{a,s}' AS s FROM t_v2_bounds ORDER BY s DESC NULLS LAST LIMIT 2
+----
+abcdefghijklmnop雪-0000000000000000000000000009
+abcdefghijklmnop雪-0000000000000000000000000002
+
+statement ok
+DROP TABLE t_v2_bounds
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET enable_experimental_virtual_column

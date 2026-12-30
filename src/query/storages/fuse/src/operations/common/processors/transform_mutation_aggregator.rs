@@ -1309,8 +1309,9 @@ fn attach_virtual_blocks_v2(
     for (idx, block_location, virtual_block_meta) in attached {
         match block_editor.get_mut(&idx) {
             Some(block) if block.block_meta.location.0 == block_location => {
-                Arc::make_mut(&mut block.block_meta).virtual_block_meta_v2 =
-                    Some(*virtual_block_meta);
+                let block_meta = Arc::make_mut(&mut block.block_meta);
+                block_meta.virtual_block_meta_v2 = Some(*virtual_block_meta);
+                block_meta.virtual_layout_v2_empty = false;
                 attached_blocks.insert(idx);
             }
             _ => warn!(

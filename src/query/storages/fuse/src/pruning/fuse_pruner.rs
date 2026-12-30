@@ -195,10 +195,6 @@ impl PruningContext {
             .unwrap_or_default();
         if let Some(layouts) = layouts_v2
             && layouts.validate().is_ok()
-            && layouts
-                .layouts
-                .iter()
-                .all(crate::io::VirtualColumnLayoutPlannerV2::matches_fingerprint)
         {
             projected.project_v2(layouts, requested_paths);
         }

@@ -75,6 +75,7 @@ impl From<BlockMeta> for crate::meta::BlockMeta {
             packed_vector_stats: None,
             virtual_path_statistics: None,
             virtual_block_meta_v2: None,
+            virtual_layout_v2_empty: false,
             column_groups: Vec::new(),
             virtual_block_meta: None,
             compression: value.compression.into(),

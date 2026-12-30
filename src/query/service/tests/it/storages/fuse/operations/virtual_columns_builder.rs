@@ -560,6 +560,7 @@ async fn test_rebuild_uses_new_virtual_column_location() -> anyhow::Result<()> {
                     path: path.to_string(),
                 })
                 .collect(),
+            shredded: None,
         });
         let mut builder =
             VirtualColumnBuilder::try_create(schema.clone(), VirtualColumnLayoutPolicy::default())?
@@ -617,6 +618,7 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
                 path: "b".to_string(),
             },
         ],
+        shredded: None,
     });
     let block = DataBlock::new(
         vec![
@@ -786,6 +788,7 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
             source_column_id,
             path: "a".to_string(),
         }],
+        shredded: None,
     });
     let block = DataBlock::new(
         vec![
@@ -841,6 +844,7 @@ async fn test_adaptive_direct_column_preserves_explicit_json_nulls() -> anyhow::
             source_column_id,
             path: "id".to_string(),
         }],
+        shredded: None,
     });
     let mut builder =
         VirtualColumnBuilder::try_create(schema, VirtualColumnLayoutPolicy::default())?

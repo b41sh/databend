@@ -1236,6 +1236,10 @@ impl ReclusterScanner {
                     seg_info.summary.virtual_segment_schema.as_ref(),
                     bidxs.iter().map(|&bi| seg_info.blocks[bi].as_ref()),
                 );
+                vc_planner.add_layouts_v2(
+                    seg_info.summary.virtual_layouts_v2.as_ref(),
+                    bidxs.iter().map(|&bi| seg_info.blocks[bi].as_ref()),
+                );
             }
             merge_statistics_mut(
                 &mut removed_summary,
@@ -1318,12 +1322,13 @@ impl ReclusterScanner {
                     let meta = window.blocks_by_seg[bi.segment_idx][bi.block_idx]
                         .meta
                         .clone();
+                    let summary = &window.segments[bi.segment_idx].info.summary;
                     task_vc.add_blocks(
-                        window.segments[bi.segment_idx]
-                            .info
-                            .summary
-                            .virtual_segment_schema
-                            .as_ref(),
+                        summary.virtual_segment_schema.as_ref(),
+                        std::iter::once(meta.as_ref()),
+                    );
+                    task_vc.add_layouts_v2(
+                        summary.virtual_layouts_v2.as_ref(),
                         std::iter::once(meta.as_ref()),
                     );
                     total_rows = total_rows.saturating_add(meta.row_count as usize);

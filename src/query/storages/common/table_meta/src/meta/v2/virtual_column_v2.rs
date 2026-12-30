@@ -32,6 +32,8 @@ use databend_common_frozen_api::FrozenAPI;
 use serde::Deserialize;
 use serde::Serialize;
 use siphasher::sip::SipHasher13;
+use siphasher::sip128::Hasher128;
+use siphasher::sip128::SipHasher24;
 
 use crate::meta::BlockMeta;
 use crate::meta::Compression;
@@ -46,6 +48,12 @@ pub const VIRTUAL_LAYOUT_V2_FORMAT_VERSION: u16 = 1;
 /// value that does not match its node, or an object of the fields that are
 /// not shredded. Rows a shredder cannot walk are kept verbatim at the root.
 pub const VIRTUAL_RESIDUAL_ENCODING_JSONB: u16 = 1;
+
+/// Distinct layouts a segment that is written may hold. Each one is stored in
+/// the segment summary and projected by every query that reads the segment.
+/// A sidecar whose layout does not fit is dropped from its block, which then
+/// reads its source columns. Readers accept segments with more layouts.
+pub const VIRTUAL_LAYOUTS_V2_MAX_PER_SEGMENT: usize = 64;
 
 /// Segment-local table of shredded Variant layouts.
 ///
@@ -63,10 +71,10 @@ pub struct VirtualSegmentLayoutsV2 {
 /// Shredded shape of all source Variant columns in one sidecar.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
 pub struct VirtualLayoutV2 {
-    /// SipHash-2-4 of a canonical encoding of the other fields of the layout.
-    /// The sidecar Parquet schema is derived from the layout alone, so equal
-    /// fingerprints mean equal schemas; it keys schema caches and tells
-    /// whether blocks share a layout.
+    /// [`Self::fingerprint`] of the other fields of the layout. The sidecar
+    /// Parquet schema is derived from the layout alone, so equal fingerprints
+    /// mean equal schemas; it keys schema caches, tells whether blocks share
+    /// a layout, and binds a block to the layout its sidecar was written with.
     pub schema_fingerprint: [u8; 16],
     /// Number of Parquet leaves in the sidecar. Leaf ordinals follow the
     /// depth-first order of the Parquet schema.
@@ -166,6 +174,14 @@ pub enum VirtualTypedKindV2 {
 pub struct VirtualBlockMetaV2 {
     /// Index into `VirtualSegmentLayoutsV2::layouts` of the owning segment.
     pub layout_index: u16,
+    /// `VirtualLayoutV2::schema_fingerprint` of the layout the sidecar was
+    /// written with. The index is local to a segment and is rewritten when
+    /// the block moves; the fingerprint is not, so a block that ends up
+    /// pointing at another layout fails validation and reads its source
+    /// columns. All zero in metadata written before it was recorded, which
+    /// matches no layout.
+    #[serde(default)]
+    pub layout_fingerprint: [u8; 16],
     pub location: Location,
     pub file_size: u64,
     pub compression: Compression,
@@ -379,9 +395,86 @@ impl VirtualLayoutV2 {
         }
     }
 
-    /// Checks the node tree and that every leaf ordinal is used exactly once.
-    /// The match with the physical Parquet schema is checked by fingerprint.
+    /// The fingerprint of every field of the layout but `schema_fingerprint`:
+    /// the 128-bit SipHash-2-4, with zero keys, of the encoding below, with
+    /// integers in little endian. Persisted in layouts and in block metadata
+    /// and checked when they are read, so neither the hash nor the encoding
+    /// may change: a different result makes every stored sidecar unreadable.
+    /// A new node shape or typed kind takes a new tag and leaves the encoding
+    /// of the existing ones as it is.
+    pub fn fingerprint(&self) -> [u8; 16] {
+        fn u32(hasher: &mut SipHasher24, value: u32) {
+            hasher.write(&value.to_le_bytes());
+        }
+        fn option(hasher: &mut SipHasher24, value: Option<u32>) {
+            match value {
+                Some(value) => {
+                    hasher.write(&[1]);
+                    u32(hasher, value);
+                }
+                None => hasher.write(&[0]),
+            }
+        }
+        let hasher = &mut SipHasher24::new();
+        u32(hasher, VIRTUAL_LAYOUT_V2_FORMAT_VERSION as u32);
+        u32(hasher, self.leaf_count);
+        u32(hasher, self.names.len() as u32);
+        for name in &self.names {
+            u32(hasher, name.len() as u32);
+            hasher.write(name.as_bytes());
+        }
+        u32(hasher, self.sources.len() as u32);
+        for source in &self.sources {
+            u32(hasher, source.source_column_id);
+            u32(hasher, source.root_node);
+        }
+        u32(hasher, self.nodes.len() as u32);
+        for node in &self.nodes {
+            option(hasher, node.parent);
+            match node.step {
+                VirtualPathStepV2::Root => hasher.write(&[0]),
+                VirtualPathStepV2::Field(name) => {
+                    hasher.write(&[1]);
+                    u32(hasher, name);
+                }
+                VirtualPathStepV2::ListElement => hasher.write(&[2]),
+            }
+            match &node.shape {
+                VirtualNodeShapeV2::Object => hasher.write(&[0]),
+                VirtualNodeShapeV2::List => hasher.write(&[1]),
+                VirtualNodeShapeV2::Scalar(kind) => {
+                    let (tag, param) = match kind {
+                        VirtualTypedKindV2::Boolean => (0, 0),
+                        VirtualTypedKindV2::String => (1, 0),
+                        VirtualTypedKindV2::Binary => (2, 0),
+                        VirtualTypedKindV2::Integer => (3, 0),
+                        VirtualTypedKindV2::Int64 => (4, 0),
+                        VirtualTypedKindV2::UInt64 => (5, 0),
+                        VirtualTypedKindV2::Float64 => (6, 0),
+                        VirtualTypedKindV2::Decimal64 { scale } => (7, *scale as u32),
+                        VirtualTypedKindV2::Decimal128 { scale } => (8, *scale as u32),
+                        VirtualTypedKindV2::Date => (9, 0),
+                        VirtualTypedKindV2::Timestamp => (10, 0),
+                        VirtualTypedKindV2::TimestampNtz => (11, 0),
+                        VirtualTypedKindV2::TimestampTz { offset } => (12, *offset as u32),
+                    };
+                    hasher.write(&[2, tag]);
+                    u32(hasher, param);
+                }
+            }
+            u32(hasher, node.value_leaf);
+            option(hasher, node.typed_value_leaf);
+        }
+        hasher.finish128().as_bytes()
+    }
+
+    /// Checks the fingerprint, the node tree and that every leaf ordinal is
+    /// used exactly once. The physical Parquet schema is derived from the
+    /// layout, so the fingerprint covers it too.
     pub fn validate(&self) -> Result<()> {
+        if self.schema_fingerprint != self.fingerprint() {
+            return Err(invalid_layout("the fingerprint does not match"));
+        }
         let mut leaves = vec![false; self.leaf_count as usize];
         let mut use_leaf = |leaf: u32| match leaves.get_mut(leaf as usize) {
             Some(used) if !*used => {
@@ -479,6 +572,11 @@ impl VirtualBlockMetaV2 {
     ) -> Result<Vec<Range<u64>>> {
         if self.row_count != block_row_count {
             return Err(invalid_block_meta("row count differs from the block"));
+        }
+        if self.layout_fingerprint != layout.schema_fingerprint {
+            return Err(invalid_block_meta(
+                "the sidecar was written with another layout",
+            ));
         }
         let leaves = &self.leaves;
         let leaf_count = layout.leaf_count as usize;
@@ -624,6 +722,9 @@ impl VirtualSegmentLayoutsBuilderV2 {
             existing.schema_fingerprint == layout.schema_fingerprint && existing == layout
         }) {
             return u16::try_from(index).ok();
+        }
+        if self.layouts.len() >= VIRTUAL_LAYOUTS_V2_MAX_PER_SEGMENT {
+            return None;
         }
         let index = u16::try_from(self.layouts.len()).ok()?;
         self.layouts.push(layout.clone());

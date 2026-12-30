@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::plan::VirtualColumnPath;
@@ -20,6 +21,8 @@ use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
+use databend_storages_common_table_meta::meta::VirtualLayoutV2;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
 use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::debug;
 
@@ -51,6 +54,9 @@ pub struct VirtualColumnLayoutPlanner {
     counts: HashMap<ColumnId, HashMap<String, u64>>,
     total_rows: u64,
     statistics_complete: bool,
+    /// The shredded layouts of the blocks added, in the order they were
+    /// first seen, with the rows of the blocks written with each.
+    shredded: Vec<(Arc<VirtualLayoutV2>, u64)>,
 }
 
 impl VirtualColumnLayoutPlanner {
@@ -60,6 +66,40 @@ impl VirtualColumnLayoutPlanner {
             counts: HashMap::new(),
             total_rows: 0,
             statistics_complete: true,
+            shredded: Vec::new(),
+        }
+    }
+
+    /// Adds the shredded sidecars of blocks of one segment, whose layouts
+    /// are `layouts`. A block without a sidecar of a known layout adds none.
+    pub fn add_layouts_v2<'a>(
+        &mut self,
+        layouts: Option<&VirtualSegmentLayoutsV2>,
+        blocks: impl IntoIterator<Item = &'a BlockMeta>,
+    ) {
+        let Some(layouts) = layouts else {
+            return;
+        };
+        for block in blocks {
+            let Some(meta) = &block.virtual_block_meta_v2 else {
+                continue;
+            };
+            let Some(layout) = layouts
+                .layout(meta.layout_index)
+                .filter(|layout| layout.schema_fingerprint == meta.layout_fingerprint)
+            else {
+                continue;
+            };
+            match self
+                .shredded
+                .iter_mut()
+                .find(|(seen, _)| seen.schema_fingerprint == layout.schema_fingerprint)
+            {
+                Some((_, rows)) => *rows += block.row_count,
+                None => self
+                    .shredded
+                    .push((Arc::new(layout.clone()), block.row_count)),
+            }
         }
     }
 
@@ -239,12 +279,30 @@ impl VirtualColumnLayoutPlanner {
     }
 
     pub fn build(self) -> Option<VirtualColumnLayout> {
+        // The layout with the most rows; the first one seen breaks a tie.
+        let shredded = self
+            .shredded
+            .iter()
+            .rev()
+            .max_by_key(|(_, rows)| *rows)
+            .map(|(layout, _)| layout.clone());
+        let direct_paths = self.direct_paths();
+        if direct_paths.is_empty() && shredded.is_none() {
+            return None;
+        }
+        Some(VirtualColumnLayout {
+            direct_paths,
+            shredded,
+        })
+    }
+
+    fn direct_paths(self) -> Vec<VirtualColumnPath> {
         if self.total_rows == 0 || self.counts.is_empty() {
             debug!(
                 "virtual column layout not planned: total_rows={}, statistics_complete={}",
                 self.total_rows, self.statistics_complete
             );
-            return None;
+            return Vec::new();
         }
 
         let observed_path_count = self.counts.values().map(HashMap::len).sum::<usize>();
@@ -273,9 +331,8 @@ impl VirtualColumnLayoutPlanner {
                 "virtual column layout not planned: no direct paths selected from {} observed paths",
                 observed_path_count
             );
-            return None;
         }
-        Some(VirtualColumnLayout { direct_paths })
+        direct_paths
     }
 }
 

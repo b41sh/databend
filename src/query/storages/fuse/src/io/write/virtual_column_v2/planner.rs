@@ -57,10 +57,6 @@ pub struct VirtualColumnLayoutPlannerV2 {
 }
 
 impl VirtualColumnLayoutPlannerV2 {
-    pub(crate) fn matches_fingerprint(layout: &VirtualLayoutV2) -> bool {
-        layout.schema_fingerprint == super::layout::layout_fingerprint(layout)
-    }
-
     /// `schema` is the schema of the blocks given to [`Self::add_block`]; its
     /// Variant columns are the sources.
     pub fn try_create(schema: TableSchemaRef, policy: VirtualLayoutPolicyV2) -> Result<Self> {

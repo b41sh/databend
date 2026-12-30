@@ -381,7 +381,10 @@ impl VirtualColumnBuilder {
             ));
         }
         direct_paths.sort();
-        VirtualColumnLayout { direct_paths }
+        VirtualColumnLayout {
+            direct_paths,
+            shredded: None,
+        }
     }
 
     #[async_backtrace::framed]
@@ -746,6 +749,7 @@ mod tests {
                     path: "missing_in_block".to_string(),
                 },
             ],
+            shredded: None,
         });
         let mut adaptive = VirtualColumnBuilder::try_create(single_schema.clone(), policy)
             .unwrap()
@@ -928,6 +932,7 @@ mod tests {
                 path: p.to_string(),
             })
             .collect(),
+            shredded: None,
         });
         let mut builder = VirtualColumnBuilder::try_create(schema, policy)
             .unwrap()

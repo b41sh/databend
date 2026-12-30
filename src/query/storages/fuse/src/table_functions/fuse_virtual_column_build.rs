@@ -256,7 +256,10 @@ async fn build_segment_virtual_columns(
         );
     }
     direct_paths.sort();
-    let layout = Arc::new(VirtualColumnLayout { direct_paths });
+    let layout = Arc::new(VirtualColumnLayout {
+        direct_paths,
+        shredded: None,
+    });
     let mut output = Vec::with_capacity(blocks.len());
     for (block_location, block) in blocks {
         let builder = VirtualColumnBuilder::try_create(source_schema.clone(), policy)?

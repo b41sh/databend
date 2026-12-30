@@ -1,0 +1,129 @@
+statement ok
+SET enable_experimental_virtual_column = 1
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE OR REPLACE DATABASE test_vc_variant_storage
+
+statement ok
+USE test_vc_variant_storage
+
+statement ok
+CREATE TABLE t (v VARIANT) storage_format = 'parquet' enable_virtual_column = true
+
+statement ok
+INSERT INTO t SELECT parse_json('{"app":{"name":"alpha"}}') FROM numbers(1000)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t OVERWRITE
+
+query TI
+SELECT count(virtual_column_v1_size) = count(*), count(virtual_column_v2_size)
+FROM fuse_block('test_vc_variant_storage', 't')
+----
+true 0
+
+statement ok
+ALTER TABLE t SET OPTIONS(virtual_column_format = 'variant')
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR t OVERWRITE
+
+# Refresh replaces V1. The current snapshot counts each live file exactly once.
+query ITTT
+SELECT count(virtual_column_v1_size), count(virtual_column_v2_size) = count(*),
+       sum(virtual_column_size) = sum(virtual_column_v2_size), sum(virtual_column_size) > 0
+FROM fuse_block('test_vc_variant_storage', 't')
+----
+0 true true true
+
+query TT
+SELECT virtual_column_size = (SELECT sum(virtual_column_v2_size) FROM fuse_block('test_vc_variant_storage', 't')),
+       index_size >= virtual_column_size
+FROM system.tables WHERE database = 'test_vc_variant_storage' AND name = 't'
+----
+true true
+
+statement ok
+INSERT INTO t SELECT parse_json('{"app":{"name":"beta"}}') FROM numbers(1000)
+
+statement ok
+OPTIMIZE TABLE t COMPACT
+
+# No REFRESH between rewriting the blocks and reading their new sidecars.
+query ITT
+SELECT count(virtual_column_v1_size), count(virtual_column_v2_size) = count(*),
+       sum(virtual_column_v2_size) > 0 FROM fuse_block('test_vc_variant_storage', 't')
+----
+0 true true
+
+query TI
+SELECT v #>> '{app,name}', count(*) FROM t GROUP BY 1 ORDER BY 1
+----
+alpha 1000
+beta 1000
+
+query TT
+SELECT sum(virtual_block_count) = sum(block_count),
+       sum(virtual_column_size) = (SELECT sum(virtual_column_v2_size) FROM fuse_block('test_vc_variant_storage', 't'))
+FROM fuse_segment('test_vc_variant_storage', 't')
+----
+true true
+
+statement ok
+ALTER TABLE t SET OPTIONS(enable_virtual_column = false)
+
+statement ok
+VACUUM VIRTUAL COLUMN FROM t
+
+query II
+SELECT count(virtual_column_size), count(virtual_column_v2_size)
+FROM fuse_block('test_vc_variant_storage', 't')
+----
+0 0
+
+query TI
+SELECT v #>> '{app,name}', count(*) FROM t GROUP BY 1 ORDER BY 1
+----
+alpha 1000
+beta 1000
+
+# Overlapping cluster ranges force a rewrite; the second Variant source and
+# nested lists exercise leaf ordering, empty arrays and definition levels.
+statement ok
+CREATE TABLE tc (id INT, v VARIANT, w VARIANT NULL) CLUSTER BY (id)
+    storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO tc SELECT number, parse_json('{"a":[{"x":1},{"x":2}]}'), parse_json('{"s":"one"}') FROM numbers(10000)
+
+statement ok
+INSERT INTO tc SELECT number, parse_json('{"a":[]}'), NULL FROM numbers(10000)
+
+statement ok
+ALTER TABLE tc RECLUSTER FINAL
+
+query ITT
+SELECT count(virtual_column_v1_size), count(virtual_column_v2_size) = count(*),
+       sum(virtual_column_v2_size) > 0 FROM fuse_block('test_vc_variant_storage', 'tc')
+----
+0 true true
+
+query IIII
+SELECT count(*), count(v #>> '{a,0,x}'), sum((v #>> '{a,-1,x}')::BIGINT), count(w #>> '{s}') FROM tc
+----
+20000 10000 20000 10000
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET enable_experimental_virtual_column
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_vc_variant_storage

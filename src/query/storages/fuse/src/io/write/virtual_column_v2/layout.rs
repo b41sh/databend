@@ -12,18 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::hash::Hasher;
-
 use ahash::AHashMap;
-use databend_storages_common_table_meta::meta::VIRTUAL_LAYOUT_V2_FORMAT_VERSION;
 use databend_storages_common_table_meta::meta::VirtualLayoutNodeV2;
 use databend_storages_common_table_meta::meta::VirtualLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
 use databend_storages_common_table_meta::meta::VirtualPathStepV2;
 use databend_storages_common_table_meta::meta::VirtualSourceLayoutV2;
 use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
-use siphasher::sip128::Hasher128;
-use siphasher::sip128::SipHasher24;
 
 use super::statistics::ROOT;
 use super::statistics::SourceStats;
@@ -64,7 +59,7 @@ pub(super) fn build_layout(
         sources: layout_sources,
         nodes: builder.nodes,
     };
-    layout.schema_fingerprint = layout_fingerprint(&layout);
+    layout.schema_fingerprint = layout.fingerprint();
     layout
 }
 
@@ -143,92 +138,5 @@ impl LayoutBuilder {
             SelectedShape::Scalar(_) => (),
         }
         id
-    }
-}
-
-/// SipHash-2-4 of a canonical encoding of everything in `layout` but the
-/// fingerprint itself. Equal layouts have equal fingerprints, so the
-/// fingerprint can tell whether blocks share a layout and key caches of the
-/// sidecar schema, which is derived from the layout alone.
-pub(super) fn layout_fingerprint(layout: &VirtualLayoutV2) -> [u8; 16] {
-    let mut hasher = Encoder(SipHasher24::new());
-    hasher.u32(VIRTUAL_LAYOUT_V2_FORMAT_VERSION as u32);
-    hasher.u32(layout.leaf_count);
-    hasher.u32(layout.names.len() as u32);
-    for name in &layout.names {
-        hasher.u32(name.len() as u32);
-        hasher.0.write(name.as_bytes());
-    }
-    hasher.u32(layout.sources.len() as u32);
-    for source in &layout.sources {
-        hasher.u32(source.source_column_id);
-        hasher.u32(source.root_node);
-    }
-    hasher.u32(layout.nodes.len() as u32);
-    for node in &layout.nodes {
-        hasher.option(node.parent);
-        match node.step {
-            VirtualPathStepV2::Root => hasher.u8(0),
-            VirtualPathStepV2::Field(name) => {
-                hasher.u8(1);
-                hasher.u32(name);
-            }
-            VirtualPathStepV2::ListElement => hasher.u8(2),
-        }
-        match &node.shape {
-            VirtualNodeShapeV2::Object => hasher.u8(0),
-            VirtualNodeShapeV2::List => hasher.u8(1),
-            VirtualNodeShapeV2::Scalar(kind) => {
-                hasher.u8(2);
-                hasher.kind(kind);
-            }
-        }
-        hasher.u32(node.value_leaf);
-        hasher.option(node.typed_value_leaf);
-    }
-    hasher.0.finish128().as_bytes()
-}
-
-/// Writes integers in little endian, so that the hash does not depend on
-/// the platform.
-struct Encoder(SipHasher24);
-
-impl Encoder {
-    fn u8(&mut self, value: u8) {
-        self.0.write(&[value]);
-    }
-
-    fn u32(&mut self, value: u32) {
-        self.0.write(&value.to_le_bytes());
-    }
-
-    fn option(&mut self, value: Option<u32>) {
-        match value {
-            Some(value) => {
-                self.u8(1);
-                self.u32(value);
-            }
-            None => self.u8(0),
-        }
-    }
-
-    fn kind(&mut self, kind: &VirtualTypedKindV2) {
-        let (tag, param) = match kind {
-            VirtualTypedKindV2::Boolean => (0, 0),
-            VirtualTypedKindV2::String => (1, 0),
-            VirtualTypedKindV2::Binary => (2, 0),
-            VirtualTypedKindV2::Integer => (3, 0),
-            VirtualTypedKindV2::Int64 => (4, 0),
-            VirtualTypedKindV2::UInt64 => (5, 0),
-            VirtualTypedKindV2::Float64 => (6, 0),
-            VirtualTypedKindV2::Decimal64 { scale } => (7, *scale as u32),
-            VirtualTypedKindV2::Decimal128 { scale } => (8, *scale as u32),
-            VirtualTypedKindV2::Date => (9, 0),
-            VirtualTypedKindV2::Timestamp => (10, 0),
-            VirtualTypedKindV2::TimestampNtz => (11, 0),
-            VirtualTypedKindV2::TimestampTz { offset } => (12, *offset as u32),
-        };
-        self.u8(tag);
-        self.u32(param);
     }
 }

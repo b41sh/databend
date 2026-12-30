@@ -93,13 +93,13 @@ impl VirtualBlockInput {
             Self::Draft(draft) => {
                 if let Some(shredded) = draft.shredded.take() {
                     let (meta, layout) = *shredded;
+                    // A sidecar that was just written matches its layout.
+                    meta.validate_layout(&layout, block.row_count)?;
                     Arc::make_mut(block).virtual_block_meta_v2 = Some(meta);
+                    // Dropped only if the layout table of the segment is
+                    // full: the block then reads its source columns, and
+                    // vacuum removes the sidecar that nothing refers to.
                     layouts.remap_block(block, Some(&layout));
-                    if block.virtual_block_meta_v2.is_none() {
-                        return Err(ErrorCode::Internal(
-                            "Cannot register new shredded block layout",
-                        ));
-                    }
                 }
             }
             Self::Retained { layout, .. } => layouts.remap_block(block, layout.as_deref()),

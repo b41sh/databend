@@ -1,0 +1,227 @@
+statement ok
+SET enable_experimental_virtual_column = 1
+
+statement ok
+SET enable_compact_after_write = 0
+
+statement ok
+CREATE OR REPLACE DATABASE test_vc_v2_mixed
+
+statement ok
+USE test_vc_v2_mixed
+
+# raw is a String: parse_json(raw) cannot use the sidecar. Keep the dominant
+# type and exceptions in the same INSERT, not in homogeneous blocks.
+statement ok
+CREATE TABLE mixed (id INT, raw STRING NULL, v VARIANT NULL)
+    storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO mixed
+SELECT id, raw, parse_json(raw) FROM (VALUES
+    (1, '{"app":1}'), (2, '{"app":2}'), (3, '{"app":3}'), (4, '{"app":4}'),
+    (5, '{"app":5}'), (6, '{"app":6}'), (7, '{"app":7}'), (8, '{"app":8}'),
+    (9, '{"app":"9999"}'), (10, '{"app":true}'), (11, '{"app":1.25}'),
+    (12, '{"app":{"k":42}}'), (13, '{"app":[1,{"k":43},null]}'),
+    (14, '{"app":null}'), (15, '{}'), (16, NULL)
+) AS src(id, raw)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR mixed OVERWRITE
+
+query T
+SELECT count(*) > 0 AND count_if(virtual_column_v2_size > 0) = count(*)
+FROM fuse_block('test_vc_v2_mixed', 'mixed')
+----
+true
+
+# Keep scalar-only, descendant-only and parent+child projections separate:
+# reading a whole parent can otherwise hide a missing residual in the plan.
+query I
+SELECT count(*) FROM mixed
+WHERE v['app'] IS DISTINCT FROM parse_json(raw)['app']
+   OR json_typeof(v['app']) IS DISTINCT FROM json_typeof(parse_json(raw)['app'])
+----
+0
+
+query I
+SELECT count(*) FROM mixed
+WHERE v['app']['k'] IS DISTINCT FROM parse_json(raw)['app']['k']
+   OR v['app'][1]['k'] IS DISTINCT FROM parse_json(raw)['app'][1]['k']
+   OR (v #>> '{app,-2,k}') IS DISTINCT FROM (parse_json(raw) #>> '{app,-2,k}')
+----
+0
+
+query ITII
+SELECT id, v['app'], v['app']['k']::INT, v['app'][1]['k']::INT
+FROM mixed WHERE id IN (12, 13) ORDER BY id
+----
+12 {"k":42} 42 NULL
+13 [1,{"k":43},null] NULL 43
+
+query III
+SELECT id, (v['app'] IS NULL)::INT, is_null_value(v['app'])::INT
+FROM mixed WHERE id >= 14 ORDER BY id
+----
+14 0 1
+15 1 NULL
+16 1 NULL
+
+# The only match is a residual string outside the integer leaf's [1,8].
+query I
+SELECT id FROM mixed WHERE try_cast(v['app'] AS BIGINT) > 9000
+----
+9
+
+query I
+SELECT count(*) FROM mixed
+WHERE try_cast(v['app'] AS BIGINT) IS DISTINCT FROM try_cast(parse_json(raw)['app'] AS BIGINT)
+----
+0
+
+# Root list with variable lengths, empty containers, heterogeneous elements,
+# nested lists, negative subscripts and non-list root exceptions.
+statement ok
+CREATE TABLE roots (id INT, raw STRING NULL, v VARIANT NULL)
+    storage_format = 'parquet' enable_virtual_column = true virtual_column_format = 'variant'
+
+statement ok
+INSERT INTO roots
+SELECT id, raw, parse_json(raw) FROM (VALUES
+    (1, '[{"k":1,"tags":[10,11]},{"k":2,"tags":[]}]'),
+    (2, '[]'), (3, '[null]'), (4, '[{}]'),
+    (5, '[{"k":null},null,{"k":"5"}]'),
+    (6, '[{"k":6,"tags":[null,61]},7,"s",false,[8,9]]'),
+    (7, '[{"k":7},{"k":8},{"k":9}]'),
+    (8, '[{"k":10,"tags":[101]},{"k":11}]'),
+    (9, '{"0":{"k":90},"-1":{"k":91},"7":{"k":97,"tags":[98]}}'),
+    (10, '42'), (11, 'null'), (12, NULL)
+) AS src(id, raw)
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR roots OVERWRITE
+
+query T
+SELECT count(*) > 0 AND count_if(virtual_column_v2_size > 0) = count(*)
+FROM fuse_block('test_vc_v2_mixed', 'roots')
+----
+true
+
+query I
+SELECT count(*) FROM roots
+WHERE v[0] IS DISTINCT FROM parse_json(raw)[0]
+   OR v[1] IS DISTINCT FROM parse_json(raw)[1]
+   OR v[99] IS DISTINCT FROM parse_json(raw)[99]
+   OR (v #>> '{-1,k}') IS DISTINCT FROM (parse_json(raw) #>> '{-1,k}')
+   OR (v #>> '{-99,k}') IS DISTINCT FROM (parse_json(raw) #>> '{-99,k}')
+----
+0
+
+# The longest root array has 5 elements and the longest `tags` has 2: indexes
+# at and past the end, from either side, and a root object keyed by an index
+# that no array has.
+query I
+SELECT count(*) FROM roots
+WHERE v[4] IS DISTINCT FROM parse_json(raw)[4]
+   OR v[5] IS DISTINCT FROM parse_json(raw)[5]
+   OR v[7] IS DISTINCT FROM parse_json(raw)[7]
+   OR v[7]['k'] IS DISTINCT FROM parse_json(raw)[7]['k']
+   OR v[7]['tags'][0] IS DISTINCT FROM parse_json(raw)[7]['tags'][0]
+   OR try_cast(v[7]['k'] AS BIGINT) IS DISTINCT FROM try_cast(parse_json(raw)[7]['k'] AS BIGINT)
+   OR v[0]['tags'][2] IS DISTINCT FROM parse_json(raw)[0]['tags'][2]
+   OR v[5]['tags'][0] IS DISTINCT FROM parse_json(raw)[5]['tags'][0]
+   OR (v #>> '{-5}') IS DISTINCT FROM (parse_json(raw) #>> '{-5}')
+   OR (v #>> '{-6}') IS DISTINCT FROM (parse_json(raw) #>> '{-6}')
+   OR (v #>> '{0,tags,-2}') IS DISTINCT FROM (parse_json(raw) #>> '{0,tags,-2}')
+   OR (v #>> '{0,tags,-3}') IS DISTINCT FROM (parse_json(raw) #>> '{0,tags,-3}')
+----
+0
+
+query I
+SELECT count(*) FROM roots
+WHERE v[0]['k'] IS DISTINCT FROM parse_json(raw)[0]['k']
+   OR v[1]['k'] IS DISTINCT FROM parse_json(raw)[1]['k']
+   OR v[0]['tags'][1] IS DISTINCT FROM parse_json(raw)[0]['tags'][1]
+   OR v[4][0] IS DISTINCT FROM parse_json(raw)[4][0]
+   OR (v #>> '{0,tags,-1}') IS DISTINCT FROM (parse_json(raw) #>> '{0,tags,-1}')
+----
+0
+
+query IIII
+SELECT id, (v[0] IS NULL)::INT, is_null_value(v[0])::INT, is_null_value(v[0]['k'])::INT
+FROM roots WHERE id IN (2,3,4,5,11,12) ORDER BY id
+----
+2 1 NULL NULL
+3 0 1 NULL
+4 0 0 NULL
+5 0 0 1
+11 1 NULL NULL
+12 1 NULL NULL
+
+query ITT
+SELECT id, v[0], v #>> '{0,tags,-1}' FROM roots WHERE id IN (1,4,6) ORDER BY id
+----
+1 {"k":1,"tags":[10,11]} 11
+4 {} NULL
+6 {"k":6,"tags":[null,61]} 61
+
+# Mix refreshed blocks with a new block whose root elements are mostly scalars.
+statement ok
+INSERT INTO roots SELECT id, raw, parse_json(raw) FROM (VALUES
+    (13, '[13,14]'), (14, '[15,null,16]'), (15, '[[17,18],19]'),
+    (16, '[20,21]'), (17, '[22,23]'), (18, '[{"k":24}]')
+) AS src(id, raw)
+
+query II
+SELECT count(*), count_if(v[0] IS DISTINCT FROM parse_json(raw)[0]
+    OR v #>> '{-1}' IS DISTINCT FROM parse_json(raw) #>> '{-1}'
+    OR v[0]['k'] IS DISTINCT FROM parse_json(raw)[0]['k']) FROM roots
+----
+18 0
+
+statement ok
+REFRESH VIRTUAL COLUMN FOR roots
+
+query II
+SELECT count(*), count_if(v[0] IS DISTINCT FROM parse_json(raw)[0]
+    OR v #>> '{-1}' IS DISTINCT FROM parse_json(raw) #>> '{-1}'
+    OR v[0]['k'] IS DISTINCT FROM parse_json(raw)[0]['k']) FROM roots
+----
+18 0
+
+statement ok
+OPTIMIZE TABLE roots COMPACT
+
+query T
+SELECT count(*) > 0 AND count_if(virtual_column_v2_size > 0) = count(*)
+FROM fuse_block('test_vc_v2_mixed', 'roots')
+----
+true
+
+query II
+SELECT count(*), count_if(v[0] IS DISTINCT FROM parse_json(raw)[0]
+    OR v #>> '{-1}' IS DISTINCT FROM parse_json(raw) #>> '{-1}'
+    OR v[0]['k'] IS DISTINCT FROM parse_json(raw)[0]['k']) FROM roots
+----
+18 0
+
+query II
+SELECT id, try_cast(v[0]['k'] AS BIGINT) AS k FROM roots
+WHERE id <> 9 AND try_cast(v[0]['k'] AS BIGINT) IS NOT NULL
+ORDER BY k DESC, id LIMIT 3
+----
+18 24
+8 10
+7 7
+
+statement ok
+USE default
+
+statement ok
+DROP DATABASE test_vc_v2_mixed
+
+statement ok
+UNSET enable_compact_after_write
+
+statement ok
+UNSET enable_experimental_virtual_column

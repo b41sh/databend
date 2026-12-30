@@ -580,6 +580,7 @@ mod tests {
                     source_column_id: 2,
                     path: "price".to_string(),
                 }],
+                shredded: None,
             }),
         )]);
         let plan = PhysicalPlan::new(RefreshSource {

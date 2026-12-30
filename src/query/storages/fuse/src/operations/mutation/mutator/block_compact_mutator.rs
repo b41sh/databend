@@ -1118,6 +1118,10 @@ impl UnitPlanner {
                 grouped.entry(seg).or_default().push(block.as_ref());
             }
             for (seg, blocks) in grouped {
+                planner.add_layouts_v2(
+                    segments[seg].info.summary.virtual_layouts_v2.as_ref(),
+                    blocks.iter().copied(),
+                );
                 planner.add_blocks(virtual_schemas[seg].as_deref(), blocks);
             }
             parts.push(Arc::new(Box::new(CompactBlockPartInfo::CompactTaskInfo(

@@ -419,6 +419,7 @@ mod tests {
                     source_column_id: col_id,
                     path: "cold".to_string(),
                 }],
+                shredded: None,
             }),
         )]);
         let block = DataBlock::new_from_columns(vec![VariantType::from_data(vec![

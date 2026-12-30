@@ -48,7 +48,6 @@ use super::columns::drain_leaves;
 use super::columns::finish_nulls;
 use super::leaf_meta::LeafCounts;
 use super::leaf_meta::leaf_metas;
-use super::planner::VirtualColumnLayoutPlannerV2;
 use super::schema::node_children;
 use super::schema::sidecar_schema;
 use super::shredder::ShredPlan;
@@ -108,11 +107,6 @@ impl VirtualWritePlanV2 {
         layout: Arc<VirtualLayoutV2>,
     ) -> Result<Self> {
         layout.validate()?;
-        if !VirtualColumnLayoutPlannerV2::matches_fingerprint(&layout) {
-            return Err(ErrorCode::StorageOther(
-                "Invalid virtual column layout: the fingerprint does not match",
-            ));
-        }
         let (fields, offsets) = extract_variant_fields(schema);
         let offsets = layout
             .sources
@@ -312,6 +306,7 @@ impl VirtualColumnBuilderV2 {
             data: opendal::Buffer::from(payload),
             meta: VirtualBlockMetaV2 {
                 layout_index: 0,
+                layout_fingerprint: layout.schema_fingerprint,
                 location: (location, 0),
                 file_size,
                 compression: write_settings.table_compression.into(),
