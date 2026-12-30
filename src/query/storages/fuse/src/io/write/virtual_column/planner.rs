@@ -24,8 +24,6 @@ use databend_common_expression::ScalarRef;
 use databend_common_expression::TableSchemaRef;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 use databend_storages_common_table_meta::meta::VirtualTypedKind;
-use jsonb::keypath::OwnedKeyPath;
-use jsonb::keypath::OwnedKeyPaths;
 
 use super::layout::SelectedShape;
 use super::layout::build_layout;
@@ -35,9 +33,8 @@ use super::statistics::ScalarSlot;
 use super::statistics::SourceStats;
 use super::statistics::StatsNode;
 use super::statistics::StatsStep;
-use crate::io::LegacyVirtualColumnLayoutPlanner;
-use crate::io::write::legacy_virtual_column::extract_variant_fields;
-use crate::io::write::legacy_virtual_column::fast_variant_column;
+use crate::io::write::variant_source::extract_variant_fields;
+use crate::io::write::variant_source::fast_variant_column;
 
 /// Plans the shredded layout of a segment from samples of its blocks.
 ///
@@ -122,41 +119,6 @@ impl VirtualColumnLayoutPlanner {
             }
         }
         Ok(())
-    }
-
-    /// Only rank sampled object leaves with persisted frequencies. The legacy
-    /// path counter doesn't describe kinds, arrays, or root scalars. Scale into
-    /// the sample's row domain so those candidates remain comparable.
-    pub(crate) fn apply_path_counts(&mut self, paths: &LegacyVirtualColumnLayoutPlanner) {
-        let Some((counts, rows)) = paths.complete_counts() else {
-            return;
-        };
-        for source in &mut self.sources {
-            let Some(counts) = counts.get(&source.source_column_id) else {
-                continue;
-            };
-            for (path, &count) in counts {
-                let Ok(path) = OwnedKeyPaths::from_canonical_path(path) else {
-                    continue;
-                };
-                let node = path.paths.iter().try_fold(ROOT, |node, step| {
-                    let OwnedKeyPath::Name(key) = step else {
-                        return None;
-                    };
-                    source.nodes[node as usize]
-                        .fields
-                        .get(key.as_str())
-                        .copied()
-                });
-                if let Some(node) = node.filter(|&id| id != ROOT) {
-                    let stats = &mut source.nodes[node as usize];
-                    if stats.lists == 0 && stats.objects == 0 && count <= rows {
-                        stats.rows = ((count as u128 * self.total_rows as u128)
-                            .div_ceil(rows as u128)) as u64;
-                    }
-                }
-            }
-        }
     }
 
     /// The layout of the selected paths, or `None` if no path is worth

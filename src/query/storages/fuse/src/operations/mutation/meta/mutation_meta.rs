@@ -14,12 +14,12 @@
 
 use std::sync::Arc;
 
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_expression::BlockMetaInfo;
 use databend_common_expression::BlockMetaInfoDowncast;
 use databend_common_expression::local_block_meta_serde;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 
 use crate::BlockReadResult;
 use crate::operations::common::BlockMetaIndex;
@@ -56,7 +56,7 @@ pub struct SerializeBlock {
     pub index: BlockMetaIndex,
     pub stats_type: ClusterStatsGenType,
     #[serde(default)]
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
+    pub virtual_column_layout: Option<Arc<VirtualLayout>>,
     /// Rows affected by the logical UPDATE operation.
     #[serde(default)]
     pub logical_updated_rows: u64,
@@ -85,7 +85,7 @@ impl SerializeBlock {
         stats_type: ClusterStatsGenType,
         logical_updated_rows: u64,
         logical_deleted_rows: u64,
-        virtual_column_layout: Option<VirtualColumnLayout>,
+        virtual_column_layout: Option<Arc<VirtualLayout>>,
     ) -> Self {
         SerializeBlock {
             index,
@@ -102,7 +102,7 @@ pub enum CompactSourceMeta {
         read_res: Vec<BlockReadResult>,
         metas: Vec<Arc<BlockMeta>>,
         outputs: Vec<BlockMetaIndex>,
-        virtual_column_layout: Option<VirtualColumnLayout>,
+        virtual_column_layout: Option<Arc<VirtualLayout>>,
     },
     Extras(CompactExtraInfo),
 }

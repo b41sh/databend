@@ -51,8 +51,6 @@ use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ColumnMeta;
-use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnPathStatistics;
-use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -65,7 +63,6 @@ use crate::FuseStorageFormat;
 use crate::io::BlockStatsBuilder;
 use crate::io::BloomIndexState;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::write::JsonPathStatisticsBuilder;
 use crate::io::write::SpatialIndexState;
 use crate::io::write::VirtualBlockBuilder;
 use crate::io::write::VirtualColumnState;
@@ -135,7 +132,6 @@ pub struct BlockSerialization {
     pub block_meta: BlockMeta,
     pub block_indexes: PendingBlockIndexOutput,
     pub virtual_column_state: Option<VirtualColumnState>,
-    pub path_statistics: Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>>,
     pub column_hlls: Option<BlockHLLState>,
     pub column_top_n: Option<BlockTopN>,
 }
@@ -158,7 +154,6 @@ pub struct BlockBuilder {
     pub top_n: Option<(BTreeMap<FieldIndex, TableField>, usize)>,
     pub block_index_specs: Vec<Arc<dyn BlockIndexSpec>>,
     pub virtual_column_builder: Option<VirtualBlockBuilder>,
-    pub json_path_statistics_builder: Option<JsonPathStatisticsBuilder>,
     pub table_meta_timestamps: TableMetaTimestamps,
     /// Indicates whether column_hlls should be serialized into RawBlockHLL
     /// - true: Output as BlockHLLState::Serialized(RawBlockHLL)
@@ -260,14 +255,6 @@ impl BlockBuilder {
                     &self.meta_locations,
                     Some(self.table_meta_timestamps),
                 )?
-            } else {
-                None
-            };
-        let path_statistics =
-            if let Some(ref statistics_builder) = self.json_path_statistics_builder {
-                let mut statistics_builder = statistics_builder.clone();
-                statistics_builder.add_block(&data_block)?;
-                Some(statistics_builder.finalize())
             } else {
                 None
             };
@@ -383,7 +370,6 @@ impl BlockBuilder {
             block_meta,
             block_indexes,
             virtual_column_state,
-            path_statistics,
             column_hlls,
             column_top_n,
         };
@@ -399,20 +385,11 @@ impl BlockWriter {
         column_hlls: Option<BlockHLLState>,
         column_top_n: Option<BlockTopN>,
         virtual_column_state: Option<&VirtualColumnState>,
-        path_statistics: Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>>,
     ) -> ExtendedBlockMeta {
-        let draft_virtual_block_meta = virtual_column_state
-            .map(|state| state.draft_virtual_block_meta.clone())
-            .or_else(|| {
-                path_statistics.map(|stats| DraftVirtualBlockMeta {
-                    shredded: None,
-                    virtual_columns: None,
-                    path_statistics: Some(stats),
-                })
-            });
         ExtendedBlockMeta {
             block_meta,
-            draft_virtual_block_meta,
+            draft_virtual_block_meta: virtual_column_state
+                .map(|state| state.draft_virtual_block_meta.clone()),
             column_hlls,
             column_top_n,
         }
@@ -428,7 +405,6 @@ impl BlockWriter {
             serialized.column_hlls,
             serialized.column_top_n,
             serialized.virtual_column_state.as_ref(),
-            serialized.path_statistics,
         );
 
         Self::write_down_data_block(dal, serialized.block_raw_data, &block_location).await?;
@@ -450,7 +426,6 @@ impl BlockWriter {
             serialized.column_hlls,
             serialized.column_top_n,
             serialized.virtual_column_state.as_ref(),
-            serialized.path_statistics,
         );
 
         tokio::try_join!(
@@ -565,19 +540,11 @@ impl BlockWriter {
         virtual_column_state: Option<VirtualColumnState>,
     ) -> Result<()> {
         if let Some(virtual_column_state) = virtual_column_state {
-            let Some((location, index_size)) =
-                virtual_column_state.draft_virtual_block_meta.sidecar()
-            else {
-                return Ok(());
-            };
-            if index_size == 0 {
-                return Ok(());
-            }
             let start = Instant::now();
-
-            write_data(virtual_column_state.data, dal, &location.0).await?;
+            let meta = &virtual_column_state.draft_virtual_block_meta.meta;
+            write_data(virtual_column_state.data, dal, &meta.location.0).await?;
             metrics_inc_block_virtual_column_write_nums(1);
-            metrics_inc_block_virtual_column_write_bytes(index_size);
+            metrics_inc_block_virtual_column_write_bytes(meta.file_size);
             metrics_inc_block_virtual_column_write_milliseconds(start.elapsed().as_millis() as u64);
         }
         Ok(())

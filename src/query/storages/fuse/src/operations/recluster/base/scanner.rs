@@ -31,7 +31,6 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::RetainedBlockMeta;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -61,6 +60,7 @@ use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use databend_storages_common_table_meta::table::ClusterType;
 use fastrace::Span;
 use fastrace::func_path;
@@ -79,9 +79,8 @@ use crate::FuseTable;
 use crate::MAX_RECLUSTER_DEPTH;
 use crate::MIN_RECLUSTER_DEPTH;
 use crate::SegmentLocation;
+use crate::io::DominantVirtualLayout;
 use crate::io::FuseCaches;
-use crate::io::LegacyVirtualColumnLayoutPlanner;
-use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::SegmentStatsReader;
 use crate::io::TableFileOwner;
 use crate::operations::DeletedSegmentInfo;
@@ -417,7 +416,7 @@ impl ReclusterCarry {
 /// Shared commit sidecar metadata produced by every recluster planner (`Range`, `Hilbert`, `Vector`).
 #[derive(Clone)]
 pub struct ReclusterCommitMeta {
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
+    pub virtual_column_layout: Option<Arc<VirtualLayout>>,
     pub remained_blocks: Vec<RetainedBlockMeta>,
     pub virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
@@ -437,7 +436,7 @@ pub struct NodeTaskPlan {
     pub level: i32,
     #[serde(default)]
     pub input_level_stats: Vec<ClusterLevelLogStats>,
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
+    pub virtual_column_layout: Option<Arc<VirtualLayout>>,
     pub ttl_filter: bool,
 }
 
@@ -517,7 +516,6 @@ pub struct ReclusterScanner {
     pub operator: Operator,
     pub schema: TableSchemaRef,
     pub column_defaults: Arc<ColumnDefaults>,
-    pub legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
     pub properties: ReclusterProperties,
     pub ttl: Option<Arc<TtlDrop>>,
 }
@@ -581,7 +579,6 @@ impl ReclusterScanner {
             mode,
         )?;
         s.column_defaults = column_defaults;
-        s.legacy_virtual_column_layout_policy = table.legacy_virtual_column_layout_policy();
         Ok(s)
     }
 
@@ -653,10 +650,6 @@ impl ReclusterScanner {
             ctx,
             operator,
             column_defaults: Arc::new(ColumnDefaults::default()),
-            legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy {
-                max_direct_columns: 0,
-                max_path_statistics: 0,
-            },
             schema,
             properties: ReclusterProperties {
                 block_thresholds,
@@ -1211,8 +1204,7 @@ impl ReclusterScanner {
         repack_all_in_window: bool,
         expired_segments: Vec<DeletedSegmentInfo>,
     ) -> Result<ReclusterCommitMeta> {
-        let mut vc_planner =
-            LegacyVirtualColumnLayoutPlanner::create(self.legacy_virtual_column_layout_policy);
+        let mut virtual_layouts = DominantVirtualLayout::default();
         let mut removed_idxs = Vec::new();
         let mut removed_summary = Statistics::default();
         let mut vc_schemas = Vec::new();
@@ -1233,14 +1225,12 @@ impl ReclusterScanner {
                 summary: info.summary.clone(),
             });
             if let Some(bidxs) = selected_by_win_seg.get(&wpos) {
-                vc_planner.add_blocks(
-                    seg_info.summary.legacy_virtual_segment_schema.as_ref(),
-                    bidxs.iter().map(|&bi| seg_info.blocks[bi].as_ref()),
-                );
-                vc_planner.add_shredded_layouts(
-                    seg_info.summary.virtual_layouts.as_ref(),
-                    bidxs.iter().map(|&bi| seg_info.blocks[bi].as_ref()),
-                );
+                for &bi in bidxs {
+                    virtual_layouts.add_block(
+                        seg_info.summary.virtual_layouts.as_ref(),
+                        &seg_info.blocks[bi],
+                    );
+                }
             }
             merge_statistics_mut(
                 &mut removed_summary,
@@ -1272,7 +1262,7 @@ impl ReclusterScanner {
             self.drop_expired_segments(expired_segments, &mut removed_idxs, &mut removed_summary);
         let remained_blocks = self.gather_retained_blocks(retained).await?;
         Ok(ReclusterCommitMeta {
-            virtual_column_layout: vc_planner.build(),
+            virtual_column_layout: virtual_layouts.build(),
             remained_blocks,
             virtual_schemas: vc_schemas,
             removed_segment_indexes: removed_idxs,
@@ -1310,9 +1300,7 @@ impl ReclusterScanner {
                 if sel.is_repack_only() {
                     continue;
                 }
-                let mut task_vc = LegacyVirtualColumnLayoutPlanner::create(
-                    self.legacy_virtual_column_layout_policy,
-                );
+                let mut virtual_layouts = DominantVirtualLayout::default();
                 let mut metas = Vec::with_capacity(sel.block_indices.len());
                 let (mut total_rows, mut total_bytes, mut total_compressed) =
                     (0usize, 0usize, 0usize);
@@ -1325,14 +1313,7 @@ impl ReclusterScanner {
                         .meta
                         .clone();
                     let summary = &window.segments[bi.segment_idx].info.summary;
-                    task_vc.add_blocks(
-                        summary.legacy_virtual_segment_schema.as_ref(),
-                        std::iter::once(meta.as_ref()),
-                    );
-                    task_vc.add_shredded_layouts(
-                        summary.virtual_layouts.as_ref(),
-                        std::iter::once(meta.as_ref()),
-                    );
+                    virtual_layouts.add_block(summary.virtual_layouts.as_ref(), &meta);
                     total_rows = total_rows.saturating_add(meta.row_count as usize);
                     total_bytes = total_bytes.saturating_add(meta.block_size as usize);
                     total_compressed = total_compressed.saturating_add(meta.file_size as usize);
@@ -1350,7 +1331,7 @@ impl ReclusterScanner {
                     total_compressed,
                     level: sel.level,
                     input_level_stats: sel.input_level_stats.clone(),
-                    virtual_column_layout: task_vc.build(),
+                    virtual_column_layout: virtual_layouts.build(),
                     ttl_filter,
                 });
             }
@@ -1788,7 +1769,7 @@ pub fn split_windows_by_block_limit(
     out
 }
 
-/// Appends the shared `TransformSerializeBlock` (with optional `VirtualColumnLayout` and
+/// Appends the shared `TransformSerializeBlock` (with optional `VirtualLayout` and
 /// `upstream_deleted_rows`) and optional `TransformReclusterIndexMerge` tail onto `pipeline`.
 #[allow(clippy::too_many_arguments)]
 pub fn append_recluster_serialize_and_index_merge(
@@ -1796,7 +1777,7 @@ pub fn append_recluster_serialize_and_index_merge(
     pipeline: &mut Pipeline,
     table: &FuseTable,
     stats_gen: crate::statistics::ClusterStatsGenerator,
-    virtual_column_layout: Option<VirtualColumnLayout>,
+    virtual_column_layout: Option<Arc<VirtualLayout>>,
     table_meta_timestamps: TableMetaTimestamps,
     index_merge: Option<Arc<ReclusterIndexMergeState>>,
     upstream_deleted_rows: Option<Arc<AtomicU64>>,
@@ -1810,7 +1791,7 @@ pub fn append_recluster_serialize_and_index_merge(
                 table,
                 stats_gen.clone(),
                 MutationKind::Recluster,
-                Arc::new(layout.clone()),
+                layout.clone(),
                 table_meta_timestamps,
             )?,
             None => TransformSerializeBlock::try_create(

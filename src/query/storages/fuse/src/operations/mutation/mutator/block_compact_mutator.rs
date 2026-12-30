@@ -53,8 +53,7 @@ use super::compact_planner::PlanSlot;
 use super::compact_planner::UnitPlan;
 use super::compact_planner::plan_unit;
 use crate::TableContext;
-use crate::io::LegacyVirtualColumnLayoutPlanner;
-use crate::io::LegacyVirtualColumnLayoutPolicy;
+use crate::io::DominantVirtualLayout;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
 use crate::io::read::read_segment_stats;
@@ -116,7 +115,6 @@ pub struct BlockCompactMutator {
     pub cluster_key_info: Option<ClusterKeyInfo>,
     pub partition_key_count: usize,
     pub partition_key_id: Option<u32>,
-    pub legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
     pub ttl: Option<Arc<TtlDrop>>,
@@ -141,7 +139,6 @@ impl BlockCompactMutator {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
-            legacy_virtual_column_layout_policy: Default::default(),
             file_owner,
             ttl: None,
             claimed_segments: HashSet::new(),
@@ -273,7 +270,6 @@ impl BlockCompactMutator {
                     self.partition_key_count,
                     self.partition_key_id,
                     self.thresholds,
-                    self.legacy_virtual_column_layout_policy,
                     units,
                     column_defaults,
                     self.ttl.clone(),
@@ -303,7 +299,6 @@ impl BlockCompactMutator {
         partition_key_count: usize,
         partition_key_id: Option<u32>,
         thresholds: BlockThresholds,
-        legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
         units: Vec<CompactLazyPartInfo>,
         column_defaults: Arc<ColumnDefaults>,
         ttl: Option<Arc<TtlDrop>>,
@@ -333,7 +328,6 @@ impl BlockCompactMutator {
             partition_key_count,
             partition_key_id,
             thresholds,
-            legacy_virtual_column_layout_policy,
             column_defaults,
             newest_data_wait_secs,
             ttl,
@@ -800,7 +794,6 @@ struct UnitPlanner {
     partition_key_count: usize,
     partition_key_id: Option<u32>,
     thresholds: BlockThresholds,
-    legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
     column_defaults: Arc<ColumnDefaults>,
     /// Age window for a trailing run to wait instead of absorbing a full block; 0 disables it.
     newest_data_wait_secs: u64,
@@ -1165,28 +1158,20 @@ impl UnitPlanner {
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| ErrorCode::Internal("compact task output without a segment"))?;
             let mut blocks = Vec::with_capacity(task.inputs.len());
-            // The virtual column layout of the output, from the schemas of its inputs.
-            let mut planner =
-                LegacyVirtualColumnLayoutPlanner::create(self.legacy_virtual_column_layout_policy);
-            let mut grouped = HashMap::<usize, Vec<&BlockMeta>>::new();
+            // The virtual column layout of the output, from those of its inputs.
+            let mut virtual_layouts = DominantVirtualLayout::default();
             for &pos in &task.inputs {
                 let (seg, blk) = layout[pos];
                 let block = &segments[seg].blocks[blk];
+                virtual_layouts
+                    .add_block(segments[seg].info.summary.virtual_layouts.as_ref(), block);
                 blocks.push(block.clone());
-                grouped.entry(seg).or_default().push(block.as_ref());
-            }
-            for (seg, blocks) in grouped {
-                planner.add_shredded_layouts(
-                    segments[seg].info.summary.virtual_layouts.as_ref(),
-                    blocks.iter().copied(),
-                );
-                planner.add_blocks(virtual_schemas[seg].as_deref(), blocks);
             }
             parts.push(Arc::new(Box::new(CompactBlockPartInfo::CompactTaskInfo(
                 CompactTaskInfo {
                     blocks,
                     outputs,
-                    virtual_column_layout: planner.build(),
+                    virtual_column_layout: virtual_layouts.build(),
                 },
             ))));
         }
@@ -1253,7 +1238,6 @@ mod tests {
             partition_key_count: 0,
             partition_key_id: None,
             thresholds: BlockThresholds::new(100, 1 << 40, 1 << 40, 4),
-            legacy_virtual_column_layout_policy: Default::default(),
             column_defaults: Arc::new(ColumnDefaults::default()),
             newest_data_wait_secs: 0,
             ttl: None,

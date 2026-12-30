@@ -65,8 +65,8 @@ use crate::meta::validate_segment_partition_statistics;
 pub enum VirtualBlockInput {
     /// The block has no virtual metadata to register.
     None,
-    /// A newly written block whose canonical paths have not received
-    /// segment-local indexes or direct column ids yet.
+    /// A newly written block whose sidecar layout has no segment-local index
+    /// yet.
     Draft(DraftVirtualBlockMeta),
     /// A compact/recluster survivor whose old layout index is segment-local.
     Retained {
@@ -89,21 +89,22 @@ impl VirtualBlockInput {
         block: &mut Arc<BlockMeta>,
         layouts: &mut VirtualSegmentLayoutsBuilder,
     ) -> Result<()> {
-        match self {
-            Self::Draft(draft) => {
-                if let Some(shredded) = draft.shredded.take() {
-                    let (meta, layout) = *shredded;
-                    // A sidecar that was just written matches its layout.
-                    meta.validate_layout(&layout, block.row_count)?;
-                    Arc::make_mut(block).virtual_block_meta = Some(meta);
-                    // Dropped only if the layout table of the segment is
-                    // full: the block then reads its source columns, and
-                    // vacuum removes the sidecar that nothing refers to.
-                    layouts.remap_block(block, Some(&layout));
-                }
+        match std::mem::replace(self, Self::None) {
+            Self::Draft(DraftVirtualBlockMeta { meta, layout }) => {
+                // A sidecar that was just written matches its layout.
+                meta.validate_layout(&layout, block.row_count)?;
+                Arc::make_mut(block).virtual_block_meta = Some(*meta);
+                // Dropped only if the layout table of the segment is
+                // full: the block then reads its source columns, and
+                // vacuum removes the sidecar that nothing refers to.
+                layouts.remap_block(block, Some(&layout));
             }
-            Self::Retained { layout, .. } => layouts.remap_block(block, layout.as_deref()),
-            _ => {}
+            Self::Retained { schema, layout } => {
+                layouts.remap_block(block, layout.as_deref());
+                // Its legacy metadata is still to be rewritten.
+                *self = Self::Existing { schema };
+            }
+            input => *self = input,
         }
         Ok(())
     }

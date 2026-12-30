@@ -259,21 +259,9 @@ impl AsyncAccumulatingTransform for TransformBlockWriter {
             if let Some(serialized) = BlockSerialization::downcast_from(ptr) {
                 let extended_block_meta = BlockWriter::write_down(&self.dal, serialized).await?;
 
-                let bytes = if let Some(draft_virtual_block_meta) =
-                    &extended_block_meta.draft_virtual_block_meta
-                {
-                    (extended_block_meta.block_meta.block_size
-                        + draft_virtual_block_meta
-                            .sidecar()
-                            .map(|(_, size)| size)
-                            .unwrap_or_default()) as usize
-                } else {
-                    extended_block_meta.block_meta.block_size as usize
-                };
-
                 self.ctx.get_write_progress().incr(&ProgressValues {
                     rows: extended_block_meta.block_meta.row_count as usize,
-                    bytes,
+                    bytes: extended_block_meta.written_bytes(),
                 });
 
                 // appending new data block

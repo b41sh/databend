@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use databend_common_expression::ColumnId;
-use databend_storages_common_table_meta::meta::VirtualLayout;
 
 #[derive(
     Clone,
@@ -34,17 +31,13 @@ pub struct LegacyVirtualColumnPath {
     pub path: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct VirtualColumnLayout {
+/// The paths of a legacy sidecar that are stored as direct columns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyVirtualColumnLayout {
     pub direct_paths: Vec<LegacyVirtualColumnPath>,
-    /// The shredded layout that most rows of the rewritten blocks were
-    /// written with. A table of shredded sidecars writes the output blocks
-    /// with it, so that they share a layout and need no planning.
-    #[serde(default)]
-    pub shredded: Option<Arc<VirtualLayout>>,
 }
 
-impl VirtualColumnLayout {
+impl LegacyVirtualColumnLayout {
     pub fn contains(&self, source_column_id: ColumnId, path: &str) -> bool {
         self.direct_paths
             .iter()

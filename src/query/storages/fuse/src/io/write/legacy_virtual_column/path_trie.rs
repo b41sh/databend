@@ -27,6 +27,8 @@ use jsonb::keypath::KeyPath;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 
+use crate::io::write::variant_source::canonicalize_noncanonical_jsonb;
+
 pub(super) const ROOT_NODE_ID: u32 = 0;
 
 #[derive(Clone, Debug, Default)]
@@ -165,15 +167,6 @@ impl JsonbPathTrie {
     pub(super) fn canonical_path(&self, path_id: u32) -> String {
         self.owned_key_paths(path_id).to_canonical_path()
     }
-}
-
-/// Canonicalizes non-canonical but readable JSONB bytes (such as objects or
-/// nested array elements with unsorted or duplicate keys) via `jsonb::from_slice`.
-/// Returns `None` when the input is genuinely unreadable/corrupt JSONB.
-pub(in crate::io::write) fn canonicalize_noncanonical_jsonb(row_bytes: &[u8]) -> Option<Vec<u8>> {
-    jsonb::from_slice(row_bytes)
-        .ok()
-        .and_then(|v| v.to_vec().ok())
 }
 
 /// Interns the path of every leaf in the trie and hands each validated leaf to `on_leaf`.

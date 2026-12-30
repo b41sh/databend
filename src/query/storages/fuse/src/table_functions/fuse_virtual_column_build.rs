@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::LegacyVirtualColumnLayout;
 use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_args::i64_value;
@@ -256,14 +256,11 @@ async fn build_segment_virtual_columns(
         );
     }
     direct_paths.sort();
-    let layout = Arc::new(VirtualColumnLayout {
-        direct_paths,
-        shredded: None,
-    });
+    let layout = Arc::new(LegacyVirtualColumnLayout { direct_paths });
     let mut output = Vec::with_capacity(blocks.len());
     for (block_location, block) in blocks {
         let builder = LegacyVirtualColumnBuilder::try_create(source_schema.clone(), policy)?
-            .with_adaptive_layout(layout.clone());
+            .with_layout(layout.clone());
         output.push(build_block_virtual_columns(
             ctx,
             table,
@@ -283,11 +280,9 @@ fn build_block_virtual_columns(
     block: DataBlock,
 ) -> Result<DataBlock> {
     builder.add_block(&block)?;
-    let state = builder.finalize_for_table(
+    let state = builder.finalize(
         &table.get_write_settings(),
         &(block_location.to_string(), 0),
-        table.meta_location_generator(),
-        None,
     )?;
     if state.data.is_empty() {
         return Ok(DataBlock::empty_with_schema(
@@ -295,7 +290,6 @@ fn build_block_virtual_columns(
         ));
     }
     let virtual_column_size = state
-        .draft_virtual_block_meta
         .virtual_columns
         .as_ref()
         .map(|columns| columns.virtual_column_size)

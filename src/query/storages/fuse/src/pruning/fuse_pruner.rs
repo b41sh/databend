@@ -53,7 +53,6 @@ use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_pruner::TopNPruner;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
-use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
@@ -487,7 +486,6 @@ pub struct FusePruner {
 
 pub(crate) struct PrunedRefreshSegment {
     pub segment_idx: usize,
-    pub legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
     /// The layouts of the shredded sidecars of the segment.
     pub virtual_layouts: Option<VirtualSegmentLayouts>,
     pub all_blocks: Arc<Vec<Arc<BlockMeta>>>,
@@ -638,7 +636,6 @@ impl FusePruner {
                             &pctx.pruning_cost,
                             None,
                         )?;
-                        let vschema = seg.summary.legacy_virtual_segment_schema.clone();
                         let vs = pctx.project_virtual_segment_schema(&seg.summary);
                         let mut surv = bp.pruning(loc.clone(), bms.clone(), vs).await?;
                         if !surv.is_empty() {
@@ -646,7 +643,6 @@ impl FusePruner {
                             let blks = surv.into_iter().map(|(i, bm)| (i.block_idx, bm)).collect();
                             res.push(PrunedRefreshSegment {
                                 segment_idx: loc.segment_idx,
-                                legacy_virtual_segment_schema: vschema,
                                 virtual_layouts: seg.summary.virtual_layouts.clone(),
                                 all_blocks: bms,
                                 surviving_blocks: blks,

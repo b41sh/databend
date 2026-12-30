@@ -362,42 +362,12 @@ pub struct DraftLegacyVirtualBlockMeta {
     pub virtual_location: Location,
 }
 
-/// Independent optional payloads produced while writing a block.
+/// The shredded sidecar written with a new block, until the segment that owns
+/// the block assigns its layout index.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DraftVirtualBlockMeta {
-    /// In-flight only: the destination segment assigns the final layout index.
-    pub shredded: Option<Box<(VirtualBlockMeta, Arc<VirtualLayout>)>>,
-    pub virtual_columns: Option<DraftLegacyVirtualBlockMeta>,
-    pub path_statistics: Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>>,
-}
-
-impl DraftVirtualBlockMeta {
-    pub fn sidecar(&self) -> Option<(&Location, u64)> {
-        if let Some(draft) = &self.shredded {
-            return Some((&draft.0.location, draft.0.file_size));
-        }
-        self.virtual_columns
-            .as_ref()
-            .map(|meta| (&meta.virtual_location, meta.virtual_column_size))
-    }
-
-    /// Authoritative draft stating every Variant source in the block was scanned
-    /// and yielded zero extractable JSON object paths (no `_vb_v2` file written).
-    #[inline]
-    pub fn empty_paths() -> Self {
-        Self {
-            shredded: None,
-            virtual_columns: None,
-            path_statistics: Some(HashMap::new()),
-        }
-    }
-
-    #[inline]
-    pub fn is_authoritative_empty(&self) -> bool {
-        self.shredded.is_none()
-            && self.virtual_columns.is_none()
-            && self.path_statistics.as_ref().is_some_and(HashMap::is_empty)
-    }
+    pub meta: Box<VirtualBlockMeta>,
+    pub layout: Arc<VirtualLayout>,
 }
 
 /// A per-block index file to read. Not tied to an index type: any index stored
@@ -727,16 +697,6 @@ impl BlockMeta {
         }
     }
 
-    /// Whether all Variant sources in this block have been authoritatively scanned
-    /// and confirmed to contain zero extractable JSON object paths (`S1`).
-    #[inline]
-    pub fn has_authoritative_empty_virtual_paths(&self) -> bool {
-        matches!(
-            self.legacy_virtual_state(),
-            LegacyBlockVirtualState::EmptyPaths
-        )
-    }
-
     /// Drops the legacy sidecar and path statistics (`S1`/`S2`/`S3` -> `S0`).
     pub fn clear_legacy_virtual_metadata(&mut self) {
         self.legacy_virtual_block_meta = None;
@@ -770,18 +730,6 @@ impl BlockMeta {
         }
         touches_variant
     }
-
-    /// Draft path statistics to carry over when a block is patched in place without
-    /// re-running `LegacyVirtualColumnBuilder` (preserves `S1` when no `Variant` column changed).
-    #[inline]
-    pub fn retained_empty_draft_path_statistics(
-        &self,
-        touches_variant: bool,
-        virtual_enabled: bool,
-    ) -> Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>> {
-        (virtual_enabled && !touches_variant && self.has_authoritative_empty_virtual_paths())
-            .then(HashMap::new)
-    }
 }
 
 /// Logical 4-state view over a block's persisted virtual-column metadata
@@ -808,6 +756,17 @@ pub struct ExtendedBlockMeta {
     pub column_hlls: Option<BlockHLLState>,
     #[serde(default)]
     pub column_top_n: Option<BlockTopN>,
+}
+
+impl ExtendedBlockMeta {
+    /// Bytes of the block and of the virtual column sidecar written with it.
+    pub fn written_bytes(&self) -> usize {
+        let sidecar = self
+            .draft_virtual_block_meta
+            .as_ref()
+            .map_or(0, |draft| draft.meta.file_size);
+        (self.block_meta.block_size + sidecar) as usize
+    }
 }
 
 #[typetag::serde(name = "extended_block_meta")]
@@ -1057,29 +1016,11 @@ mod tests {
             bm.legacy_virtual_state(),
             LegacyBlockVirtualState::Uninspected
         );
-        assert!(!bm.has_authoritative_empty_virtual_paths());
-        assert!(
-            bm.retained_empty_draft_path_statistics(false, true)
-                .is_none()
-        );
 
         bm.legacy_virtual_path_statistics = Some(HashMap::new());
         assert_eq!(
             bm.legacy_virtual_state(),
             LegacyBlockVirtualState::EmptyPaths
-        );
-        assert!(bm.has_authoritative_empty_virtual_paths());
-        assert_eq!(
-            bm.retained_empty_draft_path_statistics(false, true),
-            Some(HashMap::new())
-        );
-        assert!(
-            bm.retained_empty_draft_path_statistics(true, true)
-                .is_none()
-        );
-        assert!(
-            bm.retained_empty_draft_path_statistics(false, false)
-                .is_none()
         );
 
         let schema = TableSchema::new(vec![

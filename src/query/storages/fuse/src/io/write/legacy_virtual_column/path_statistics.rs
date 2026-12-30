@@ -27,16 +27,13 @@ use jsonb::keypath::KeyPath;
 
 use super::path_trie::JsonbPathTrie;
 use super::path_trie::visit_raw_jsonb_object_paths_bounded;
-use super::variant_column::clamp_policy_limit;
-use super::variant_column::extract_variant_fields;
-use super::variant_column::fast_variant_column;
+use super::policy::clamp_policy_limit;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
 use crate::io::LegacyVirtualColumnLayoutPolicy;
+use crate::io::write::variant_source::extract_variant_fields;
+use crate::io::write::variant_source::fast_variant_column;
 
-/// Collects block-local JSON path frequencies independently from virtual-column
-/// materialization. Used by insert/update/delete writers that do not generate
-/// virtual columns. Recluster/compact/refresh reuse the statistics already
-/// collected by [`super::LegacyVirtualColumnBuilder`].
+/// Counts the JSON paths of a block, to select the direct columns of a segment.
 #[derive(Clone)]
 pub struct JsonPathStatisticsBuilder {
     variant_fields: Vec<TableField>,

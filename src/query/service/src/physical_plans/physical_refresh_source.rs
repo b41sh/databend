@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use databend_common_ast::ast::FormatTreeNode;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -32,6 +31,7 @@ use databend_common_storages_fuse::operations::RefreshCommitReceipt;
 use databend_common_storages_fuse::operations::UnifiedRefreshPartInfo;
 use databend_common_storages_fuse::operations::UnifiedRefreshPipelineParams;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use parking_lot::Mutex;
 
 use crate::interpreters::common::segment_claim::SegmentClaimCoordinator;
@@ -64,7 +64,7 @@ pub(crate) struct RefreshExplainInfo {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RefreshSpec {
     pub index_names: Vec<String>,
-    pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+    pub segment_layouts: HashMap<usize, Arc<VirtualLayout>>,
     #[serde(skip, default)]
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
     pub table_meta_timestamps: TableMetaTimestamps,
@@ -130,11 +130,7 @@ pub fn build_refresh_physical_plan(
     };
 
     // The layouts of the shredded sidecars the refresh attaches, by segment.
-    let virtual_layouts = plan
-        .segment_layouts
-        .iter()
-        .filter_map(|(segment_idx, layout)| Some((*segment_idx, layout.shredded.clone()?)))
-        .collect();
+    let virtual_layouts = plan.segment_layouts.clone();
 
     let mut root = PhysicalPlan::new(RefreshSource {
         meta: PhysicalPlanMeta::new("RefreshSource"),
@@ -313,7 +309,6 @@ fn retain_local_presampled_blocks(
 
 #[cfg(test)]
 mod tests {
-    use databend_common_catalog::plan::LegacyVirtualColumnPath;
     use databend_common_catalog::plan::PartitionsShuffleKind;
     use databend_common_storages_fuse::operations::BlockMetaIndex;
     use databend_common_storages_fuse::operations::VirtualRefreshMode;
@@ -349,19 +344,16 @@ mod tests {
         retain_local_presampled_blocks(&pre, &parts);
         assert!(pre.lock().len() == 1 && pre.lock().contains_key("1/b0.parquet"));
 
-        let vp = LegacyVirtualColumnPath {
-            source_column_id: 2,
-            path: "price".into(),
-        };
+        let layout = Arc::new(VirtualLayout {
+            schema_fingerprint: [7; 16],
+            leaf_count: 0,
+            names: vec!["price".into()],
+            sources: Vec::new(),
+            nodes: Vec::new(),
+        });
         let spec = RefreshSpec {
             index_names: vec!["inv0".into()],
-            segment_layouts: HashMap::from([(
-                0,
-                Arc::new(VirtualColumnLayout {
-                    direct_paths: vec![vp],
-                    shredded: None,
-                }),
-            )]),
+            segment_layouts: HashMap::from([(0, layout.clone())]),
             presampled_blocks: pre,
             table_meta_timestamps: TableMetaTimestamps::new(None, chrono::Duration::hours(1)),
             explain: RefreshExplainInfo::default(),
@@ -376,7 +368,7 @@ mod tests {
         let p2: PhysicalPlan = serde_json::from_slice(&raw).unwrap();
         let dec = RefreshSource::from_physical_plan(&p2).unwrap();
         assert_eq!(dec.parts.len(), 1);
-        assert_eq!(dec.spec.segment_layouts[&0].direct_paths[0].path, "price");
+        assert_eq!(dec.spec.segment_layouts[&0], layout);
         assert!(dec.spec.presampled_blocks.lock().is_empty());
 
         assert!(should_distribute_refresh(true, 4, true));

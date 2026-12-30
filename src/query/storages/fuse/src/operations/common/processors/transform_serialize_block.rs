@@ -20,7 +20,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use databend_common_base::base::ProgressValues;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -45,6 +44,7 @@ use databend_storages_common_table_meta::meta::ColumnGroupBloomMeta;
 use databend_storages_common_table_meta::meta::ColumnGroupFileMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use opendal::Operator;
 
 use crate::FuseTable;
@@ -73,7 +73,7 @@ enum State {
         block: DataBlock,
         stats_type: ClusterStatsGenType,
         index: Option<BlockMetaIndex>,
-        virtual_column_layout: Option<VirtualColumnLayout>,
+        virtual_column_layout: Option<Arc<VirtualLayout>>,
     },
     Serialized {
         serialized: BlockSerialization,
@@ -172,7 +172,7 @@ impl TransformSerializeBlock {
         table: &FuseTable,
         cluster_stats_gen: ClusterStatsGenerator,
         kind: MutationKind,
-        virtual_column_layout: Arc<VirtualColumnLayout>,
+        virtual_column_layout: Arc<VirtualLayout>,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<Self> {
         Self::do_create(
@@ -264,7 +264,7 @@ impl TransformSerializeBlock {
         cluster_stats_gen: ClusterStatsGenerator,
         kind: MutationKind,
         with_tid: bool,
-        virtual_column_layout: Option<Arc<VirtualColumnLayout>>,
+        virtual_column_layout: Option<Arc<VirtualLayout>>,
         table_meta_timestamps: TableMetaTimestamps,
     ) -> Result<Self> {
         let schema = table.schema();
@@ -306,13 +306,13 @@ impl TransformSerializeBlock {
             !kind.builds_async_indexes(),
         )?;
 
-        let (virtual_column_builder, json_path_statistics_builder) =
-            VirtualBlockBuilder::for_block_write(table, source_schema.clone(), kind);
         let virtual_column_builder =
-            virtual_column_builder.map(|builder| match virtual_column_layout {
-                Some(layout) => builder.with_adaptive_layout(layout),
-                None => builder,
-            });
+            VirtualBlockBuilder::for_block_write(table, source_schema.clone(), kind).map(
+                |builder| match virtual_column_layout {
+                    Some(layout) => builder.with_adaptive_layout(layout),
+                    None => builder,
+                },
+            );
         let serialize_hll = if matches!(
             kind,
             MutationKind::Insert
@@ -338,7 +338,6 @@ impl TransformSerializeBlock {
             top_n,
             block_index_specs,
             virtual_column_builder,
-            json_path_statistics_builder,
             table_meta_timestamps,
             serialize_hll,
             column_group_file: false,
@@ -593,7 +592,7 @@ impl Processor for TransformSerializeBlock {
                     && let Some(builder) = block_builder.virtual_column_builder.take()
                 {
                     block_builder.virtual_column_builder =
-                        Some(builder.with_adaptive_layout(Arc::new(layout)));
+                        Some(builder.with_adaptive_layout(layout));
                 }
                 let gen_stats = |block, generator: &ClusterStatsGenerator| match &stats_type {
                     ClusterStatsGenType::Generally => generator.gen_stats_for_append(block),
@@ -647,20 +646,9 @@ impl Processor for TransformSerializeBlock {
                     None => BlockWriter::write_down(&self.dal, serialized).await?,
                 };
 
-                let bytes = if let Some(draft_virtual_block_meta) =
-                    &extended_block_meta.draft_virtual_block_meta
-                {
-                    (extended_block_meta.block_meta.block_size
-                        + draft_virtual_block_meta
-                            .sidecar()
-                            .map(|(_, size)| size)
-                            .unwrap_or_default()) as usize
-                } else {
-                    extended_block_meta.block_meta.block_size as usize
-                };
                 let progress_values = ProgressValues {
                     rows: extended_block_meta.block_meta.row_count as usize,
-                    bytes,
+                    bytes: extended_block_meta.written_bytes(),
                 };
                 self.block_builder
                     .ctx
@@ -790,7 +778,6 @@ pub(crate) fn create_column_group_block_builder(
         top_n: None,
         block_index_specs,
         virtual_column_builder: None,
-        json_path_statistics_builder: None,
         table_meta_timestamps,
         serialize_hll,
         column_group_file: true,
@@ -824,7 +811,6 @@ fn column_group_builder(
     builder.block_index_specs = create_column_group_index_specs(table, source_schema.clone())?;
     builder.top_n = None;
     builder.virtual_column_builder = None;
-    builder.json_path_statistics_builder = None;
     builder.source_schema = source_schema;
     builder.column_group_file = true;
     Ok(builder)

@@ -15,8 +15,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::LegacyVirtualColumnLayout;
 use databend_common_catalog::plan::LegacyVirtualColumnPath;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -33,12 +33,12 @@ use databend_common_expression::types::VariantType;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::LegacyVirtualColumnBuilder;
 use databend_common_storages_fuse::io::LegacyVirtualColumnLayoutPolicy;
+use databend_common_storages_fuse::io::LegacyVirtualColumnState;
 use databend_query::test_kits::*;
 use databend_storages_common_index::LegacyVirtualColumnFileMeta;
 use databend_storages_common_index::LegacyVirtualColumnNameIndex;
 use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
 use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use jsonb::OwnedJsonb;
 use parquet::file::metadata::ParquetMetaDataReader;
@@ -97,7 +97,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     assert!(!result.data.is_empty());
     assert_eq!(
         result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -108,7 +107,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // Check va
     let meta_a = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -127,7 +125,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // Check vb.c
     let meta_bc = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -143,7 +140,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // Check vb.d
     let meta_bd = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -159,7 +155,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // Check ve
     let meta_bd = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -227,7 +222,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // Expected direct columns: id, create, text, user.id, replies, geo, geo.lat.
     assert_eq!(
         result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -239,7 +233,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // Check types for good measure
     let meta_id = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -254,7 +247,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     );
     let meta_create = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -269,7 +261,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     );
     let meta_text = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -281,7 +272,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     assert_eq!(meta_text.data_type, LegacyVirtualColumnPhysicalType::String);
     let meta_user_id = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -296,7 +286,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     );
     let meta_replies = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -311,7 +300,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     );
     let meta_geo = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -324,7 +312,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
 
     let meta_geo_lat = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -403,7 +390,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // threshold, so all eight paths in this block are direct columns.
     assert!(!result.data.is_empty());
     let virtual_column_metas = &result
-        .draft_virtual_block_meta
         .virtual_columns
         .as_ref()
         .unwrap()
@@ -453,7 +439,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // We expect to find virtual columns from block1: product_id, price, category
     assert_eq!(
         result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -467,7 +452,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     for expected_column in expected_columns.into_iter() {
         let column_meta = find_virtual_col(
             &result
-                .draft_virtual_block_meta
                 .virtual_columns
                 .as_ref()
                 .unwrap()
@@ -504,7 +488,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     // We expect to find virtual columns from block2: user_id, email, active
     assert_eq!(
         result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -518,7 +501,6 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     for expected_column in expected_columns.into_iter() {
         let column_meta = find_virtual_col(
             &result
-                .draft_virtual_block_meta
                 .virtual_columns
                 .as_ref()
                 .unwrap()
@@ -555,8 +537,8 @@ async fn test_rebuild_uses_new_virtual_column_location() -> anyhow::Result<()> {
         2,
     );
 
-    let build = |direct_paths: Vec<&str>| -> anyhow::Result<DraftVirtualBlockMeta> {
-        let layout = Arc::new(VirtualColumnLayout {
+    let build = |direct_paths: Vec<&str>| -> anyhow::Result<LegacyVirtualColumnState> {
+        let layout = Arc::new(LegacyVirtualColumnLayout {
             direct_paths: direct_paths
                 .into_iter()
                 .map(|path| LegacyVirtualColumnPath {
@@ -564,17 +546,14 @@ async fn test_rebuild_uses_new_virtual_column_location() -> anyhow::Result<()> {
                     path: path.to_string(),
                 })
                 .collect(),
-            shredded: None,
         });
         let mut builder = LegacyVirtualColumnBuilder::try_create(
             schema.clone(),
             LegacyVirtualColumnLayoutPolicy::default(),
         )?
-        .with_adaptive_layout(layout);
+        .with_layout(layout);
         builder.add_block(&block)?;
-        Ok(builder
-            .finalize(&write_settings, &block_location)?
-            .draft_virtual_block_meta)
+        Ok(builder.finalize(&write_settings, &block_location)?)
     };
 
     let first = build(vec!["a", "b"])?;
@@ -613,7 +592,7 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
     ]));
     let v_id = schema.column_id_of("v")?;
     let v_a_id = schema.column_id_of("v.a")?;
-    let layout = Arc::new(VirtualColumnLayout {
+    let layout = Arc::new(LegacyVirtualColumnLayout {
         direct_paths: vec![
             LegacyVirtualColumnPath {
                 source_column_id: v_id,
@@ -624,7 +603,6 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
                 path: "b".to_string(),
             },
         ],
-        shredded: None,
     });
     let block = DataBlock::new(
         vec![
@@ -638,7 +616,7 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
     );
     let mut builder =
         LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
-            .with_adaptive_layout(layout);
+            .with_layout(layout);
     builder.add_block(&block)?;
     let result = builder.finalize(
         &write_settings,
@@ -651,11 +629,7 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
         .map(|meta| meta.column_path().parts()[0].as_str())
         .collect::<Vec<_>>();
     assert_eq!(physical_names, vec!["0_v.a.b", "1_v.a.b"]);
-    let virtual_columns = result
-        .draft_virtual_block_meta
-        .virtual_columns
-        .as_ref()
-        .unwrap();
+    let virtual_columns = result.virtual_columns.as_ref().unwrap();
     assert!(virtual_columns.virtual_columns_complete);
     let metas = &virtual_columns.virtual_column_metas;
 
@@ -745,7 +719,6 @@ async fn test_direct_and_shared_physical_names_are_disjoint_in_footer() -> anyho
     );
     let draft_direct_meta = &find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -791,12 +764,11 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
     let schema = table.get_table_info().meta.schema.clone();
     let source_column_id = schema.column_id_of("v")?;
     let write_settings = FuseTable::try_from_table(table.as_ref())?.get_write_settings();
-    let layout = Arc::new(VirtualColumnLayout {
+    let layout = Arc::new(LegacyVirtualColumnLayout {
         direct_paths: vec![LegacyVirtualColumnPath {
             source_column_id,
             path: "a".to_string(),
         }],
-        shredded: None,
     });
     let block = DataBlock::new(
         vec![
@@ -811,7 +783,7 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
     );
     let mut builder =
         LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
-            .with_adaptive_layout(layout);
+            .with_layout(layout);
     builder.add_block(&block)?;
 
     let result = builder.finalize(
@@ -820,7 +792,6 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
     )?;
     assert!(!result.data.is_empty());
     let metas = &result
-        .draft_virtual_block_meta
         .virtual_columns
         .as_ref()
         .unwrap()
@@ -847,16 +818,15 @@ async fn test_adaptive_direct_column_preserves_explicit_json_nulls() -> anyhow::
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
     let write_settings = fuse_table.get_write_settings();
     let location = ("_b/virtual_column_explicit_null.parquet".to_string(), 0);
-    let layout = Arc::new(VirtualColumnLayout {
+    let layout = Arc::new(LegacyVirtualColumnLayout {
         direct_paths: vec![LegacyVirtualColumnPath {
             source_column_id,
             path: "id".to_string(),
         }],
-        shredded: None,
     });
     let mut builder =
         LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
-            .with_adaptive_layout(layout);
+            .with_layout(layout);
     let block = DataBlock::new(
         vec![
             Int32Type::from_data(vec![1, 2, 3]).into(),
@@ -874,7 +844,6 @@ async fn test_adaptive_direct_column_preserves_explicit_json_nulls() -> anyhow::
     let result = builder.finalize(&write_settings, &location)?;
     let meta = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -900,7 +869,7 @@ async fn test_shared_column_preserves_explicit_json_nulls() -> anyhow::Result<()
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
     let mut builder =
         LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
-            .with_exact_layout(Arc::new(VirtualColumnLayout::default()));
+            .with_layout(Arc::new(LegacyVirtualColumnLayout::default()));
     let block = DataBlock::new(
         vec![
             Int32Type::from_data(vec![1, 2, 3]).into(),
@@ -920,7 +889,6 @@ async fn test_shared_column_preserves_explicit_json_nulls() -> anyhow::Result<()
         &("_b/virtual_column_shared_null.parquet".to_string(), 0),
     )?;
     let virtual_columns = result
-        .draft_virtual_block_meta
         .virtual_columns
         .as_ref()
         .expect("shared sidecar metadata");
@@ -1043,7 +1011,6 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     // We expect virtual columns for user.id, user.name, user.active, score, and tags[0]
     assert_eq!(
         result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -1055,7 +1022,6 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     // Check user.id column
     let meta_user_id = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -1074,7 +1040,6 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     // Check user.name column
     let meta_user_name = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -1093,7 +1058,6 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     // Check score column
     let meta_score = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -1112,7 +1076,6 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     // Check user.active column (only present in the third block)
     let meta_user_active = find_virtual_col(
         &result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -1179,7 +1142,6 @@ async fn test_virtual_column_builder_multi_schema_typed_paths() -> anyhow::Resul
     assert!(!result.data.is_empty());
     assert_eq!(
         result
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -1192,7 +1154,6 @@ async fn test_virtual_column_builder_multi_schema_typed_paths() -> anyhow::Resul
         let id_name = format!("event_{}_id", schema_id);
         let id_meta = find_virtual_col(
             &result
-                .draft_virtual_block_meta
                 .virtual_columns
                 .as_ref()
                 .unwrap()
@@ -1209,7 +1170,6 @@ async fn test_virtual_column_builder_multi_schema_typed_paths() -> anyhow::Resul
         let name_name = format!("event_{}_name", schema_id);
         let name_meta = find_virtual_col(
             &result
-                .draft_virtual_block_meta
                 .virtual_columns
                 .as_ref()
                 .unwrap()

@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::Result;
 use databend_common_expression::DataBlock;
@@ -25,15 +24,20 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 use parking_lot::Mutex;
 
-use super::JsonPathStatisticsBuilder;
 use super::VirtualColumnBuilder;
 use super::VirtualColumnLayoutPlanner;
-use super::VirtualColumnState;
 use super::VirtualLayoutPolicy;
 use super::WriteSettings;
 use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
 use crate::operations::virtual_column_source_fields;
+
+/// The sidecar of a block, to write with it.
+#[derive(Debug, Clone)]
+pub struct VirtualColumnState {
+    pub data: opendal::Buffer,
+    pub draft_virtual_block_meta: DraftVirtualBlockMeta,
+}
 
 /// Builds the shredded sidecars of the blocks that a compaction or a recluster
 /// writes. A maintenance writer owns one output block, not a whole segment.
@@ -54,31 +58,28 @@ pub struct VirtualBlockBuilder {
 }
 
 impl VirtualBlockBuilder {
+    /// `None` if the blocks of `kind` are written without sidecars, which
+    /// `REFRESH VIRTUAL COLUMN` adds.
     pub(crate) fn for_block_write(
         table: &FuseTable,
         schema: TableSchemaRef,
         kind: MutationKind,
-    ) -> (Option<Self>, Option<JsonPathStatisticsBuilder>) {
+    ) -> Option<Self> {
         // Column-oriented segments cannot persist virtual block metadata.
-        if !table.enable_virtual_column() || table.is_column_oriented() {
-            return (None, None);
-        }
-        if !matches!(kind, MutationKind::Compact | MutationKind::Recluster) {
-            let policy = table.legacy_virtual_column_layout_policy();
-            return (
-                None,
-                JsonPathStatisticsBuilder::try_create(schema, policy).ok(),
-            );
+        if !table.enable_virtual_column()
+            || table.is_column_oriented()
+            || !matches!(kind, MutationKind::Compact | MutationKind::Recluster)
+        {
+            return None;
         }
         let (schema, offsets) = virtual_column_source_fields(&schema);
-        let builder = (!offsets.is_empty()).then(|| Self {
+        (!offsets.is_empty()).then(|| Self {
             schema,
             offsets,
             policy: table.virtual_layout_policy(),
             batches: Vec::new(),
             layout: Arc::default(),
-        });
-        (builder, None)
+        })
     }
 
     /// Applies the layout planned for a rewrite task from the blocks it
@@ -86,20 +87,18 @@ impl VirtualBlockBuilder {
     /// most of their rows, if it still fits the table. A rewrite keeps the
     /// data, so the layout fits it as well as it did. With no such layout, the
     /// first output block plans one.
-    pub(crate) fn with_adaptive_layout(mut self, layout: Arc<VirtualColumnLayout>) -> Self {
-        let hinted = layout.shredded.as_ref().filter(|shredded| {
-            self.policy.allows(shredded)
-                && shredded.validate().is_ok()
-                && shredded.sources.iter().all(|source| {
-                    self.schema
-                        .fields()
-                        .iter()
-                        .any(|field| field.column_id() == source.source_column_id)
-                })
-        });
-        if let Some(shredded) = hinted {
+    pub(crate) fn with_adaptive_layout(mut self, layout: Arc<VirtualLayout>) -> Self {
+        let fits = self.policy.allows(&layout)
+            && layout.validate().is_ok()
+            && layout.sources.iter().all(|source| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .any(|field| field.column_id() == source.source_column_id)
+            });
+        if fits {
             // Not shared with the blocks of other tasks.
-            self.layout = Arc::new(Mutex::new(Some(shredded.clone())));
+            self.layout = Arc::new(Mutex::new(Some(layout)));
         }
         self
     }
@@ -149,9 +148,8 @@ impl VirtualBlockBuilder {
         Ok(Some(VirtualColumnState {
             data: state.data,
             draft_virtual_block_meta: DraftVirtualBlockMeta {
-                shredded: Some(Box::new((state.meta, layout))),
-                virtual_columns: None,
-                path_statistics: None,
+                meta: Box::new(state.meta),
+                layout,
             },
         }))
     }

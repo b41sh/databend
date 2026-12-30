@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use databend_common_catalog::plan::VirtualColumnLayout;
+use databend_common_catalog::plan::LegacyVirtualColumnLayout;
 use databend_common_column::buffer::Buffer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -111,7 +111,7 @@ pub(super) fn write_streaming_virtual_sidecar(
     mut source_tapes: Vec<Vec<PathTape>>,
     source_buffers: Vec<Buffer<u8>>,
     total_rows: usize,
-    effective_layout: &VirtualColumnLayout,
+    effective_layout: &LegacyVirtualColumnLayout,
     write_settings: &WriteSettings,
 ) -> Result<WrittenVirtualSidecar> {
     let plan = VirtualSidecarPlan::build(
@@ -219,7 +219,7 @@ impl VirtualSidecarPlan {
         variant_fields: &[TableField],
         source_tries: &[JsonbPathTrie],
         source_tapes: &[Vec<PathTape>],
-        effective_layout: &VirtualColumnLayout,
+        effective_layout: &LegacyVirtualColumnLayout,
     ) -> Result<Self> {
         let (mut mappings, mut virtual_fields, mut columns) = (Vec::new(), Vec::new(), Vec::new());
         let (mut string_table, mut string_table_index) = (Vec::new(), HashMap::new());

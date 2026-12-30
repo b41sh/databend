@@ -31,7 +31,7 @@ use jsonb::ObjectVisit;
 use jsonb::RawJsonb;
 
 use super::policy::VirtualLayoutPolicy;
-use crate::io::write::legacy_virtual_column::canonicalize_noncanonical_jsonb;
+use crate::io::write::variant_source::canonicalize_noncanonical_jsonb;
 
 pub(super) const ROOT: u32 = 0;
 /// The node of a value whose path is not tracked, because of a limit.

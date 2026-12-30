@@ -55,8 +55,8 @@ use super::shredder::WalkState;
 use super::shredder::append_typed_missing;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::WriteSettings;
-use crate::io::write::legacy_virtual_column::extract_variant_fields;
-use crate::io::write::legacy_virtual_column::fast_variant_column;
+use crate::io::write::variant_source::extract_variant_fields;
+use crate::io::write::variant_source::fast_variant_column;
 
 /// A serialized shredded sidecar and its block metadata.
 #[derive(Debug, Clone)]

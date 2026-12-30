@@ -1006,6 +1006,12 @@ pub(super) fn try_patch_turbo(
         bloom: spliced_bloom.pending,
         ..Default::default()
     };
+    let touches_variant = rebuild_columns.iter().any(|&pos| {
+        matches!(
+            shared.stored_types[pos].remove_nullable(),
+            DataType::Variant
+        )
+    });
     let new_block_meta = BlockMeta {
         row_count: origin_num_rows as u64,
         block_size: (block_meta.block_size as i64 + block_size_delta).max(1) as u64,
@@ -1041,20 +1047,9 @@ pub(super) fn try_patch_turbo(
         column_groups: Vec::new(),
         legacy_virtual_block_meta: None,
         virtual_block_meta: None,
-        virtual_layout_empty: false,
+        virtual_layout_empty: block_meta.virtual_layout_empty && !touches_variant,
         create_on: Some(Utc::now()),
     };
-
-    let touches_variant = rebuild_columns.iter().any(|&pos| {
-        matches!(
-            shared.stored_types[pos].remove_nullable(),
-            DataType::Variant
-        )
-    });
-    let path_statistics = block_meta.retained_empty_draft_path_statistics(
-        touches_variant,
-        shared.block_builder.json_path_statistics_builder.is_some(),
-    );
 
     shared
         .ctx
@@ -1074,7 +1069,6 @@ pub(super) fn try_patch_turbo(
                     block_meta: new_block_meta,
                     block_indexes,
                     virtual_column_state: None,
-                    path_statistics,
                     column_hlls,
                     column_top_n: None,
                 },

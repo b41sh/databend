@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::Result;
@@ -43,6 +42,7 @@ use databend_common_pipeline_transforms::processors::Transform;
 use databend_common_pipeline_transforms::sorts::TransformSortPartial;
 use databend_common_pipeline_transforms::sorts::core::SortKeyDescription;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 
 use super::bucket_sort::NodeBucketSortState;
 use super::bucket_sort::ReclusterBucketSortProcessor;
@@ -99,7 +99,7 @@ pub fn build_range_lineage_sink_pipeline(
     out_thresholds: BlockThresholds,
     bytes_per_block: usize,
     max_threads: usize,
-    virtual_column_layout: Option<VirtualColumnLayout>,
+    virtual_column_layout: Option<Arc<VirtualLayout>>,
     table_meta_timestamps: TableMetaTimestamps,
     ttl: Option<&RemoteExpr<String>>,
 ) -> Result<()> {
@@ -210,7 +210,7 @@ pub fn build_range_sort_sink_pipeline<C: ShuffleFrameCodec>(
     wave_total_bytes: usize,
     max_threads: usize,
     is_local: bool,
-    virtual_column_layout: Option<VirtualColumnLayout>,
+    virtual_column_layout: Option<Arc<VirtualLayout>>,
     table_meta_timestamps: TableMetaTimestamps,
     ttl: Option<&RemoteExpr<String>>,
     sorter: &dyn ReclusterSortRunner,

@@ -22,13 +22,13 @@ use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::RetainedBlockMeta;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_storages_common_cache::BlockMeta;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::Statistics;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 
 use crate::operations::common::BlockMetaIndex;
 use crate::operations::mutation::BlockIndex;
@@ -136,7 +136,7 @@ impl CompactExtraInfo {
 pub struct CompactTaskInfo {
     pub blocks: Vec<Arc<BlockMeta>>,
     pub outputs: Vec<BlockMetaIndex>,
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
+    pub virtual_column_layout: Option<Arc<VirtualLayout>>,
 }
 
 impl CompactTaskInfo {

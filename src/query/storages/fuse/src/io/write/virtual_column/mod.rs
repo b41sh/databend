@@ -24,6 +24,7 @@
 
 mod builder;
 mod columns;
+mod dominant_layout;
 mod layout;
 mod leaf_meta;
 mod leaf_tape;
@@ -37,6 +38,7 @@ mod statistics;
 pub use builder::VirtualColumnBuilder;
 pub use builder::VirtualSidecar;
 pub(crate) use builder::VirtualWritePlan;
+pub(crate) use dominant_layout::DominantVirtualLayout;
 pub use planner::VirtualColumnLayoutPlanner;
 pub use policy::VirtualLayoutPolicy;
 /// The sidecar schema pieces that readers rebuild the read leaves with.

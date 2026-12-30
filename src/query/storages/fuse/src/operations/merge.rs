@@ -30,7 +30,6 @@ use super::merge_into::MatchedAggregatorConfig;
 use super::mutation::SegmentIndex;
 use crate::FuseTable;
 use crate::io::BlockBuilder;
-use crate::io::JsonPathStatisticsBuilder;
 use crate::operations::table_index::create_block_index_specs;
 use crate::statistics::ClusterStatsGenerator;
 
@@ -102,16 +101,6 @@ impl FuseTable {
         let block_index_specs =
             create_block_index_specs(self, new_schema.clone(), vector_build_threshold, true)?;
 
-        let json_path_statistics_builder = if self.enable_virtual_column() {
-            JsonPathStatisticsBuilder::try_create(
-                new_schema.clone(),
-                self.legacy_virtual_column_layout_policy(),
-            )
-            .ok()
-        } else {
-            None
-        };
-
         Ok(BlockBuilder {
             ctx,
             operator: self.get_operator(),
@@ -124,7 +113,6 @@ impl FuseTable {
             top_n: None,
             block_index_specs,
             virtual_column_builder: None,
-            json_path_statistics_builder,
             table_meta_timestamps,
             serialize_hll,
             column_group_file: false,

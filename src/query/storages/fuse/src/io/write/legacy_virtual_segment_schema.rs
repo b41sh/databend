@@ -21,9 +21,7 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::LegacyBlockVirtualState;
-use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
@@ -75,34 +73,6 @@ impl LegacyVirtualSegmentSchemaBuilder {
                         if !source_paths.paths.contains(path.path.as_str()) {
                             source_paths.paths.insert(path.path.clone());
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Registers canonical direct paths and path-frequency entries produced for
-    /// one new block. Draft metadata has no segment-local ids yet.
-    pub fn add_draft_block(&mut self, draft: &DraftVirtualBlockMeta) {
-        if let Some(columns) = &draft.virtual_columns {
-            for column in &columns.virtual_column_metas {
-                let paths = &mut self
-                    .sources
-                    .entry(column.source_column_id)
-                    .or_default()
-                    .paths;
-                if !paths.contains(column.name.as_str()) {
-                    paths.insert(column.name.clone());
-                }
-            }
-        }
-
-        if let Some(statistics) = &draft.path_statistics {
-            for (source_column_id, statistics) in statistics {
-                let source_paths = self.sources.entry(*source_column_id).or_default();
-                for (path, _) in &statistics.path_counts {
-                    if !source_paths.paths.contains(path.as_str()) {
-                        source_paths.paths.insert(path.clone());
                     }
                 }
             }
@@ -166,61 +136,44 @@ pub fn build_legacy_virtual_segment_schema(
     }
 
     if virtual_inputs.iter().all(|input| match input {
-        VirtualBlockInput::None => true,
+        VirtualBlockInput::None | VirtualBlockInput::Draft(_) => true,
         VirtualBlockInput::Existing { schema } | VirtualBlockInput::Retained { schema, .. } => {
             schema.is_none()
         }
-        VirtualBlockInput::Draft(_) => false,
     }) {
         virtual_inputs.fill(VirtualBlockInput::None);
         return Ok(None);
     }
 
-    // 1. Consume each input descriptor and retain either the existing segment
-    // schema needed to decode old ids or the draft metadata for a new block.
-    let mut input_schemas = Vec::with_capacity(virtual_inputs.len());
-    let mut drafts = Vec::with_capacity(virtual_inputs.len());
-    for input in virtual_inputs.iter_mut() {
-        match std::mem::replace(input, VirtualBlockInput::None) {
-            VirtualBlockInput::None => {
-                input_schemas.push(None);
-                drafts.push(None);
-            }
-            VirtualBlockInput::Draft(draft) => {
-                input_schemas.push(None);
-                drafts.push(Some(draft));
-            }
-            VirtualBlockInput::Existing { schema } | VirtualBlockInput::Retained { schema, .. } => {
-                input_schemas.push(schema);
-                drafts.push(None);
-            }
-        }
-    }
+    // 1. Consume each input descriptor and retain the existing segment schema
+    // needed to decode old ids. New blocks have no legacy metadata.
+    let input_schemas = virtual_inputs
+        .iter_mut()
+        .map(
+            |input| match std::mem::replace(input, VirtualBlockInput::None) {
+                VirtualBlockInput::None | VirtualBlockInput::Draft(_) => None,
+                VirtualBlockInput::Existing { schema }
+                | VirtualBlockInput::Retained { schema, .. } => schema,
+            },
+        )
+        .collect::<Vec<_>>();
 
-    // 2. Collect only paths referenced by surviving existing blocks, then add
-    // all draft paths. The builder assigns fresh deterministic ids afterward.
+    // 2. Collect only paths referenced by surviving existing blocks. The
+    // builder assigns fresh deterministic ids afterward.
     let mut builder = LegacyVirtualSegmentSchemaBuilder::default();
     for (block, schema) in blocks.iter().zip(&input_schemas) {
         if let Some(schema) = schema {
             builder.add_existing_block(block, schema);
         }
     }
-    for draft in drafts.iter().flatten() {
-        builder.add_draft_block(draft);
-    }
 
     let output_schema = builder.build();
     let output_column_ids = output_schema.as_ref().map(build_output_column_id_map);
 
-    // 3. Materialize draft blocks and rewrite surviving existing blocks to use
-    // newly assigned segment-local ids while preserving authoritative empty-path
-    // markers (`Some({})`).
-    for ((block, draft), input_schema) in blocks.iter_mut().zip(drafts).zip(input_schemas) {
-        if let Some(draft) = draft {
-            apply_draft_to_block(block, draft, output_column_ids.as_ref());
-        } else {
-            rewrite_existing_block(block, input_schema.as_deref(), output_column_ids.as_ref());
-        }
+    // 3. Rewrite surviving existing blocks to use newly assigned segment-local
+    // ids while preserving authoritative empty-path markers (`Some({})`).
+    for (block, input_schema) in blocks.iter_mut().zip(input_schemas) {
+        rewrite_existing_block(block, input_schema.as_deref(), output_column_ids.as_ref());
     }
 
     Ok(output_schema)
@@ -239,64 +192,6 @@ fn build_output_column_id_map(
                 .map(move |path| ((source.source_column_id, path.path.clone()), path.column_id))
         })
         .collect()
-}
-
-fn apply_draft_to_block(
-    block: &mut Arc<BlockMeta>,
-    draft: DraftVirtualBlockMeta,
-    output_column_ids: Option<&HashMap<(ColumnId, String), ColumnId>>,
-) {
-    let had_path_statistics = draft.path_statistics.is_some();
-    let mut path_statistics = HashMap::new();
-    if let (Some(draft_stats), Some(output_column_ids)) = (draft.path_statistics, output_column_ids)
-    {
-        for (source_column_id, source) in draft_stats {
-            let mut path_counts = source
-                .path_counts
-                .into_iter()
-                .filter_map(|(path, value_count)| {
-                    output_column_ids
-                        .get(&(source_column_id, path))
-                        .copied()
-                        .map(|column_id| (column_id, value_count))
-                })
-                .collect::<Vec<_>>();
-            if !path_counts.is_empty() {
-                path_counts.sort_by_key(|(column_id, _)| *column_id);
-                path_statistics.insert(source_column_id, LegacyVirtualColumnPathStatistics {
-                    path_counts,
-                    path_statistics_complete: source.path_statistics_complete,
-                });
-            }
-        }
-    }
-
-    let block = Arc::make_mut(block);
-    if let Some(virtual_columns) = draft.virtual_columns {
-        let mut virtual_column_metas = HashMap::new();
-        if let Some(output_column_ids) = output_column_ids {
-            for column in virtual_columns.virtual_column_metas {
-                if let Some(column_id) = output_column_ids
-                    .get(&(column.source_column_id, column.name))
-                    .copied()
-                {
-                    virtual_column_metas.insert(column_id, column.column_meta);
-                }
-            }
-        }
-        block.legacy_virtual_block_meta = Some(LegacyVirtualBlockMeta {
-            virtual_column_metas,
-            virtual_column_size: virtual_columns.virtual_column_size,
-            virtual_location: virtual_columns.virtual_location,
-            virtual_columns_complete: output_column_ids.is_some()
-                && virtual_columns.virtual_columns_complete,
-        });
-        block.legacy_virtual_path_statistics =
-            (!path_statistics.is_empty()).then_some(path_statistics);
-    } else {
-        block.legacy_virtual_block_meta = None;
-        block.legacy_virtual_path_statistics = had_path_statistics.then_some(path_statistics);
-    }
 }
 
 fn rewrite_existing_block(
@@ -387,10 +282,6 @@ mod tests {
 
     use databend_common_expression::VIRTUAL_COLUMN_ID_START;
     use databend_storages_common_table_meta::meta::Compression;
-    use databend_storages_common_table_meta::meta::DraftLegacyVirtualBlockMeta;
-    use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnMeta;
-    use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnPathStatistics;
-    use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
     use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
     use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
     use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
@@ -719,59 +610,6 @@ mod tests {
     }
 
     #[test]
-    fn draft_block_materializes_direct_and_shared_paths() {
-        let draft = DraftVirtualBlockMeta {
-            shredded: None,
-            virtual_columns: Some(DraftLegacyVirtualBlockMeta {
-                virtual_column_metas: vec![DraftLegacyVirtualColumnMeta {
-                    source_column_id: 1,
-                    name: "a".to_string(),
-                    data_type: LegacyVirtualColumnPhysicalType::String,
-                    column_meta: dummy_column_meta_with_offset(11),
-                }],
-                virtual_columns_complete: false,
-                virtual_column_size: 8,
-                virtual_location: ("draft".to_string(), 0),
-            }),
-            path_statistics: Some(HashMap::from([(
-                1,
-                DraftLegacyVirtualColumnPathStatistics {
-                    // LegacyVirtualColumnBuilder removes direct path `a` before handing
-                    // draft statistics to segment schema materialization.
-                    path_counts: vec![("b".to_string(), 3)],
-                    path_statistics_complete: true,
-                },
-            )])),
-        };
-        let mut blocks = vec![empty_block()];
-        let mut inputs = vec![VirtualBlockInput::Draft(draft)];
-
-        let output = build_legacy_virtual_segment_schema(&mut blocks, &mut inputs)
-            .unwrap()
-            .unwrap();
-
-        let paths = &output.column_paths[0].paths;
-        assert_eq!(paths[0].path, "a");
-        assert_eq!(paths[0].column_id, 0);
-        assert_eq!(paths[1].path, "b");
-        assert_eq!(paths[1].column_id, 1);
-        assert_eq!(
-            blocks[0]
-                .legacy_virtual_block_meta
-                .as_ref()
-                .unwrap()
-                .virtual_column_metas[&0]
-                .offset,
-            11
-        );
-        assert_eq!(
-            blocks[0].legacy_virtual_path_statistics.as_ref().unwrap()[&1].path_counts,
-            vec![(1, 3)]
-        );
-        assert!(matches!(inputs[0], VirtualBlockInput::None));
-    }
-
-    #[test]
     fn conflicting_existing_column_ids_are_reassigned_by_path() {
         let old_id = VIRTUAL_COLUMN_ID_START + 5;
         let schemas = [
@@ -852,38 +690,23 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_empty_paths_survive_rewrites_and_clear_stale_sidecars() {
-        // 1. Whole-segment pathless assembly (`output_schema == None`) stamps new empty
-        //    drafts with `Some({})`, clears stale v1/corrupt sidecars, preserves existing
-        //    `S1` blocks, and drops non-empty stale id-based stats.
-        let mut stale_sidecar = block_with_virtual(LegacyVirtualBlockMeta {
-            virtual_column_metas: HashMap::new(),
-            virtual_column_size: 128,
-            virtual_location: ("1/_vb/legacy.parquet".to_string(), 0),
-            virtual_columns_complete: true,
-        });
-        let mut existing_s1 = empty_block();
-        Arc::make_mut(&mut existing_s1).legacy_virtual_path_statistics = Some(HashMap::new());
-        let mut existing_corrupt_ids = empty_block();
-        Arc::make_mut(&mut existing_corrupt_ids).legacy_virtual_path_statistics =
+    fn authoritative_empty_paths_survive_rewrites() {
+        let mut empty_paths = empty_block();
+        Arc::make_mut(&mut empty_paths).legacy_virtual_path_statistics = Some(HashMap::new());
+        let mut unknown_ids = empty_block();
+        Arc::make_mut(&mut unknown_ids).legacy_virtual_path_statistics =
             Some(path_stats(1, &[(999, 3)]));
-
-        let old_schema = Arc::new(schema_from_paths(1, vec![LegacyVirtualSegmentPath {
-            path: "gone".to_string(),
+        let schema = Arc::new(schema_from_paths(1, vec![LegacyVirtualSegmentPath {
+            path: "k".to_string(),
             column_id: 0,
         }]));
-        let mut blocks = vec![
-            empty_block(),
-            stale_sidecar.clone(),
-            existing_s1.clone(),
-            existing_corrupt_ids,
-        ];
+
+        // 1. No path is left: statistics with stale ids are dropped.
+        let mut blocks = vec![empty_paths.clone(), unknown_ids];
         let mut inputs = vec![
-            VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
-            VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
             VirtualBlockInput::Existing { schema: None },
             VirtualBlockInput::Existing {
-                schema: Some(old_schema.clone()),
+                schema: Some(schema.clone()),
             },
         ];
         assert!(
@@ -891,53 +714,39 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(blocks[0].has_authoritative_empty_virtual_paths());
-        assert!(blocks[1].has_authoritative_empty_virtual_paths());
-        assert!(blocks[2].has_authoritative_empty_virtual_paths());
-        assert!(blocks[3].legacy_virtual_path_statistics.is_none());
+        assert_eq!(
+            blocks[0].legacy_virtual_state(),
+            LegacyBlockVirtualState::EmptyPaths
+        );
+        assert!(blocks[1].legacy_virtual_path_statistics.is_none());
 
-        // 2. Mixed-segment assembly (`output_schema == Some(...)`) preserves `S1` across
-        //    both `input_schema == None` (compacted from a pathless segment) and
-        //    `input_schema == Some(...)`, and clears stale sidecars on empty drafts.
-        let active_draft = DraftVirtualBlockMeta {
-            shredded: None,
-            virtual_columns: Some(DraftLegacyVirtualBlockMeta {
-                virtual_column_metas: vec![DraftLegacyVirtualColumnMeta {
-                    source_column_id: 1,
-                    name: "k".to_string(),
-                    data_type: LegacyVirtualColumnPhysicalType::String,
-                    column_meta: dummy_column_meta(),
-                }],
-                virtual_columns_complete: true,
-                virtual_column_size: 64,
-                virtual_location: ("1/_vb_v2/k.parquet".to_string(), 0),
-            }),
-            path_statistics: None,
-        };
-        Arc::make_mut(&mut stale_sidecar).legacy_virtual_path_statistics =
-            Some(path_stats(1, &[(0, 2)]));
-        let mut mixed_blocks = vec![
-            empty_block(),
-            stale_sidecar,
-            existing_s1.clone(),
-            existing_s1,
-        ];
-        let mut mixed_inputs = vec![
-            VirtualBlockInput::Draft(active_draft),
-            VirtualBlockInput::Draft(DraftVirtualBlockMeta::empty_paths()),
+        // 2. Next to a block with paths, whether or not its own segment had a schema.
+        let sidecar = block_with_virtual(LegacyVirtualBlockMeta {
+            virtual_column_metas: HashMap::from([(0, dummy_column_meta())]),
+            virtual_column_size: 64,
+            virtual_location: ("1/_vb_v2/k.parquet".to_string(), 0),
+            virtual_columns_complete: true,
+        });
+        let mut blocks = vec![sidecar, empty_paths.clone(), empty_paths];
+        let mut inputs = vec![
+            VirtualBlockInput::Existing {
+                schema: Some(schema.clone()),
+            },
             VirtualBlockInput::Existing { schema: None },
             VirtualBlockInput::Existing {
-                schema: Some(old_schema),
+                schema: Some(schema),
             },
         ];
-        let schema = build_legacy_virtual_segment_schema(&mut mixed_blocks, &mut mixed_inputs)
+        let output = build_legacy_virtual_segment_schema(&mut blocks, &mut inputs)
             .unwrap()
             .unwrap();
-        assert_eq!(schema.column_paths[0].paths[0].path, "k");
-        assert!(mixed_blocks[0].legacy_virtual_block_meta.is_some());
-        assert!(mixed_blocks[0].legacy_virtual_path_statistics.is_none());
-        assert!(mixed_blocks[1].has_authoritative_empty_virtual_paths());
-        assert!(mixed_blocks[2].has_authoritative_empty_virtual_paths());
-        assert!(mixed_blocks[3].has_authoritative_empty_virtual_paths());
+        assert_eq!(output.column_paths[0].paths[0].path, "k");
+        assert!(blocks[0].legacy_virtual_block_meta.is_some());
+        for block in &blocks[1..] {
+            assert_eq!(
+                block.legacy_virtual_state(),
+                LegacyBlockVirtualState::EmptyPaths
+            );
+        }
     }
 }

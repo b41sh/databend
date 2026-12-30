@@ -348,20 +348,9 @@ impl MatchedBlockUploadTask {
                 if let Some(write_progress) = write_progress
                     && upd > 0
                 {
-                    let bytes =
-                        if let Some(draft_virtual_block_meta) = &meta.draft_virtual_block_meta {
-                            (meta.block_meta.block_size
-                                + draft_virtual_block_meta
-                                    .virtual_columns
-                                    .as_ref()
-                                    .map(|vc| vc.virtual_column_size)
-                                    .unwrap_or_default()) as usize
-                        } else {
-                            meta.block_meta.block_size as usize
-                        };
                     write_progress.incr(&ProgressValues {
                         rows: upd as usize,
-                        bytes,
+                        bytes: meta.written_bytes(),
                     });
                 }
                 metrics_inc_merge_into_replace_blocks_counter(1);
@@ -459,7 +448,6 @@ mod tests {
                 ..Default::default()
             },
             virtual_column_state: None,
-            path_statistics: None,
             column_hlls: None,
             column_top_n: None,
         }

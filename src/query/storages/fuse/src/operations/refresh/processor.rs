@@ -23,7 +23,6 @@ use std::sync::atomic::Ordering;
 use databend_common_base::base::ProgressValues;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::plan::gen_mutation_stream_meta;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table::TableExt;
@@ -48,6 +47,7 @@ use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use log::info;
 use parking_lot::Mutex;
 
@@ -80,7 +80,7 @@ use crate::statistics::ClusterStatsState;
 
 pub struct UnifiedRefreshPipelineParams {
     pub index_names: Vec<String>,
-    pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+    pub segment_layouts: HashMap<usize, Arc<VirtualLayout>>,
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
     pub table_meta_timestamps: TableMetaTimestamps,
     pub total_blocks: usize,

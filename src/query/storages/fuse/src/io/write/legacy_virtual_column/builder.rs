@@ -17,27 +17,21 @@
 //! statistics computation, and Parquet serialization.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::LegacyVirtualColumnLayout;
 use databend_common_catalog::plan::LegacyVirtualColumnPath;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_column::buffer::Buffer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockEntry;
-use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::Scalar;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_storages_common_table_meta::meta::DraftLegacyVirtualBlockMeta;
-use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnPathStatistics;
-use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
-use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use jsonb::LeafSpan;
 use log::debug;
 use log::info;
@@ -45,43 +39,23 @@ use log::info;
 use super::columnar_tape::PathTape;
 use super::parquet_sink::write_streaming_virtual_sidecar;
 use super::path_trie::JsonbPathTrie;
-use super::path_trie::canonicalize_noncanonical_jsonb;
 use super::path_trie::visit_raw_jsonb_object_leaves;
-use super::variant_column::clamp_policy_limit;
-use super::variant_column::extract_variant_fields;
-use super::variant_column::fast_variant_column;
+use super::policy::clamp_policy_limit;
 use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
-use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
 use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::write::WriteSettings;
+use crate::io::write::variant_source::canonicalize_noncanonical_jsonb;
+use crate::io::write::variant_source::extract_variant_fields;
+use crate::io::write::variant_source::fast_variant_column;
 
 const DEFAULT_VIRTUAL_COLUMN_NUMBER: usize = 32;
 
 #[derive(Debug, Clone)]
-pub struct VirtualColumnState {
+pub struct LegacyVirtualColumnState {
     pub data: opendal::Buffer,
-    pub draft_virtual_block_meta: DraftVirtualBlockMeta,
-}
-
-#[derive(Clone, Default)]
-pub enum LegacyVirtualColumnBuildMode {
-    /// Classify paths from the data collected for each output block.
-    #[default]
-    Auto,
-    /// Reproduce a prescribed layout, for example during repair/refresh.
-    Exact(Arc<VirtualColumnLayout>),
-    /// Use a layout selected from multiple input blocks during compaction/recluster.
-    Adaptive(Arc<VirtualColumnLayout>),
-}
-
-impl LegacyVirtualColumnBuildMode {
-    fn layout(&self) -> Option<&VirtualColumnLayout> {
-        match self {
-            Self::Auto => None,
-            Self::Exact(layout) | Self::Adaptive(layout) => Some(layout),
-        }
-    }
+    /// `None` if the block has no path to extract.
+    pub virtual_columns: Option<DraftLegacyVirtualBlockMeta>,
 }
 
 #[derive(Clone)]
@@ -94,8 +68,7 @@ pub struct LegacyVirtualColumnBuilder {
     /// calls (`O(1)` `Arc` increment, zero byte copy).
     source_buffers: Vec<Buffer<u8>>,
     total_rows: usize,
-    mode: LegacyVirtualColumnBuildMode,
-    max_path_statistics: usize,
+    layout: Option<Arc<LegacyVirtualColumnLayout>>,
     max_direct_columns: usize,
 }
 
@@ -122,11 +95,7 @@ impl LegacyVirtualColumnBuilder {
                 .collect(),
             source_buffers: Vec::new(),
             total_rows: 0,
-            mode: LegacyVirtualColumnBuildMode::Auto,
-            max_path_statistics: clamp_policy_limit(
-                policy.max_path_statistics,
-                MAX_VIRTUAL_COLUMN_PATH_STATISTICS,
-            ),
+            layout: None,
             max_direct_columns: clamp_policy_limit(
                 policy.max_direct_columns,
                 MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS,
@@ -134,13 +103,9 @@ impl LegacyVirtualColumnBuilder {
         })
     }
 
-    pub fn with_exact_layout(mut self, layout: Arc<VirtualColumnLayout>) -> Self {
-        self.mode = LegacyVirtualColumnBuildMode::Exact(layout);
-        self
-    }
-
-    pub fn with_adaptive_layout(mut self, layout: Arc<VirtualColumnLayout>) -> Self {
-        self.mode = LegacyVirtualColumnBuildMode::Adaptive(layout);
+    /// Builds the sidecar with `layout`, instead of one planned from its own block.
+    pub fn with_layout(mut self, layout: Arc<LegacyVirtualColumnLayout>) -> Self {
+        self.layout = Some(layout);
         self
     }
 
@@ -322,47 +287,12 @@ impl LegacyVirtualColumnBuilder {
         }
     }
 
-    fn build_path_statistics(
-        variant_fields: &[TableField],
-        source_tries: &[JsonbPathTrie],
-        source_tapes: &[Vec<PathTape>],
-        direct_paths: &HashSet<(ColumnId, String)>,
-        max_path_statistics: usize,
-    ) -> HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics> {
-        let mut statistics = HashMap::new();
-        for (source_idx, field) in variant_fields.iter().enumerate() {
-            let trie = &source_tries[source_idx];
-            let mut path_counts: Vec<(String, u32)> = source_tapes[source_idx]
-                .iter()
-                .enumerate()
-                .filter(|(_, tape)| !tape.is_empty())
-                .filter_map(|(pid, tape)| {
-                    let path = trie.canonical_path(pid as u32);
-                    (!direct_paths.contains(&(field.column_id, path.clone())))
-                        .then_some((path, tape.len().min(u32::MAX as usize) as u32))
-                })
-                .collect();
-            if path_counts.is_empty() {
-                continue;
-            }
-            let complete = path_counts.len() <= max_path_statistics;
-            path_counts.sort_by(|l, r| r.1.cmp(&l.1).then_with(|| l.0.cmp(&r.0)));
-            path_counts.truncate(max_path_statistics);
-            path_counts.sort_by(|l, r| l.0.cmp(&r.0));
-            statistics.insert(field.column_id, DraftLegacyVirtualColumnPathStatistics {
-                path_statistics_complete: complete,
-                path_counts,
-            });
-        }
-        statistics
-    }
-
     fn build_block_local_layout(
         variant_fields: &[TableField],
         source_tries: &[JsonbPathTrie],
         source_tapes: &[Vec<PathTape>],
         max_direct_columns: usize,
-    ) -> VirtualColumnLayout {
+    ) -> LegacyVirtualColumnLayout {
         let mut direct_paths = Vec::new();
         for (source_idx, field) in variant_fields.iter().enumerate() {
             let trie = &source_tries[source_idx];
@@ -381,45 +311,14 @@ impl LegacyVirtualColumnBuilder {
             ));
         }
         direct_paths.sort();
-        VirtualColumnLayout {
-            direct_paths,
-            shredded: None,
-        }
+        LegacyVirtualColumnLayout { direct_paths }
     }
 
-    #[async_backtrace::framed]
     pub fn finalize(
         &mut self,
         write_settings: &WriteSettings,
         location: &Location,
-    ) -> Result<VirtualColumnState> {
-        self.finalize_inner(write_settings, location, None, None)
-    }
-
-    #[async_backtrace::framed]
-    pub fn finalize_for_table(
-        &mut self,
-        write_settings: &WriteSettings,
-        location: &Location,
-        location_generator: &TableMetaLocationGenerator,
-        table_meta_timestamps: Option<TableMetaTimestamps>,
-    ) -> Result<VirtualColumnState> {
-        self.finalize_inner(
-            write_settings,
-            location,
-            Some(location_generator),
-            table_meta_timestamps,
-        )
-    }
-
-    #[async_backtrace::framed]
-    fn finalize_inner(
-        &mut self,
-        write_settings: &WriteSettings,
-        location: &Location,
-        location_generator: Option<&TableMetaLocationGenerator>,
-        table_meta_timestamps: Option<TableMetaTimestamps>,
-    ) -> Result<VirtualColumnState> {
+    ) -> Result<LegacyVirtualColumnState> {
         let source_count = self.variant_fields.len();
         let source_tapes = std::mem::replace(
             &mut self.source_tapes,
@@ -445,25 +344,14 @@ impl LegacyVirtualColumnBuilder {
                 self.variant_fields.len(),
                 extracted_path_count
             );
-            let path_statistics = Self::build_path_statistics(
-                &self.variant_fields,
-                &self.source_tries,
-                &source_tapes,
-                &HashSet::new(),
-                self.max_path_statistics,
-            );
             self.source_tries.iter_mut().for_each(JsonbPathTrie::clear);
-            return Ok(VirtualColumnState {
+            return Ok(LegacyVirtualColumnState {
                 data: opendal::Buffer::new(),
-                draft_virtual_block_meta: DraftVirtualBlockMeta {
-                    shredded: None,
-                    virtual_columns: None,
-                    path_statistics: Some(path_statistics),
-                },
+                virtual_columns: None,
             });
         }
 
-        let effective_layout = match self.mode.layout() {
+        let effective_layout = match self.layout.as_deref() {
             Some(layout) => Cow::Borrowed(layout),
             None => Cow::Owned(Self::build_block_local_layout(
                 &self.variant_fields,
@@ -472,19 +360,6 @@ impl LegacyVirtualColumnBuilder {
                 self.max_direct_columns,
             )),
         };
-
-        let direct_paths: HashSet<_> = effective_layout
-            .direct_paths
-            .iter()
-            .map(|p| (p.source_column_id, p.path.clone()))
-            .collect();
-        let path_statistics = Self::build_path_statistics(
-            &self.variant_fields,
-            &self.source_tries,
-            &source_tapes,
-            &direct_paths,
-            self.max_path_statistics,
-        );
 
         let written = write_streaming_virtual_sidecar(
             &self.variant_fields,
@@ -496,34 +371,27 @@ impl LegacyVirtualColumnBuilder {
             write_settings,
         )?;
         let data_size = written.data.len() as u64;
-        let virtual_column_location = match location_generator {
-            Some(generator) => generator.gen_table_virtual_block_location(table_meta_timestamps),
-            None => TableMetaLocationGenerator::gen_virtual_block_location(&location.0),
-        };
+        let virtual_column_location =
+            TableMetaLocationGenerator::gen_virtual_block_location(&location.0);
 
         info!(
             "Generated virtual column data for block {}: virtual_columns={}, extracted_paths={}, rows={}, bytes={}",
             location.0, written.num_fields, extracted_path_count, total_rows, data_size
         );
-        Ok(VirtualColumnState {
+        Ok(LegacyVirtualColumnState {
             data: written.data,
-            draft_virtual_block_meta: DraftVirtualBlockMeta {
-                shredded: None,
-                virtual_columns: Some(DraftLegacyVirtualBlockMeta {
-                    virtual_column_metas: written.metas,
-                    virtual_columns_complete: !written.has_shared_paths,
-                    virtual_column_size: data_size,
-                    virtual_location: (virtual_column_location, 0),
-                }),
-                path_statistics: (!path_statistics.is_empty()).then_some(path_statistics),
-            },
+            virtual_columns: Some(DraftLegacyVirtualBlockMeta {
+                virtual_column_metas: written.metas,
+                virtual_columns_complete: !written.has_shared_paths,
+                virtual_column_size: data_size,
+                virtual_location: (virtual_column_location, 0),
+            }),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Arc;
 
     use databend_common_expression::DataBlock;
@@ -547,7 +415,6 @@ mod tests {
             "v",
             TableDataType::Variant,
         )]));
-        let source_column_id = schema.fields[0].column_id;
         let mut builder = LegacyVirtualColumnBuilder::try_create(
             schema,
             LegacyVirtualColumnLayoutPolicy::default(),
@@ -586,20 +453,6 @@ mod tests {
             rows_and_type("b"),
             (vec![2], LegacyVirtualColumnPhysicalType::String)
         );
-
-        let statistics = LegacyVirtualColumnBuilder::build_path_statistics(
-            &builder.variant_fields,
-            &builder.source_tries,
-            &builder.source_tapes,
-            &HashSet::new(),
-            builder.max_path_statistics,
-        );
-        let source = &statistics[&source_column_id];
-        assert!(source.path_statistics_complete);
-        assert_eq!(source.path_counts, vec![
-            ("a".to_string(), 1),
-            ("b".to_string(), 1)
-        ]);
     }
 
     #[test]
@@ -625,22 +478,17 @@ mod tests {
             .finalize(&WriteSettings::default(), &("1/b/block.parquet".into(), 0))
             .unwrap();
         assert!(!state.data.is_empty());
-        let vc = state.draft_virtual_block_meta.virtual_columns.unwrap();
+        let vc = state.virtual_columns.unwrap();
         assert!(!vc.virtual_columns_complete);
         assert_eq!(vc.virtual_column_metas.len(), 1);
         assert_eq!(vc.virtual_column_metas[0].name, "hot");
         assert!(vc.virtual_column_metas[0].column_meta.column_stat.is_some());
-        let stats = state.draft_virtual_block_meta.path_statistics.unwrap();
-        assert_eq!(stats.values().next().unwrap().path_counts, vec![
-            ("cold_arr".to_string(), 1),
-            ("cold_s".to_string(), 2),
-        ]);
     }
 
     #[test]
     fn multi_block_nullable_const_and_multi_variant_footer_roundtrip() {
+        use databend_common_catalog::plan::LegacyVirtualColumnLayout;
         use databend_common_catalog::plan::LegacyVirtualColumnPath;
-        use databend_common_catalog::plan::VirtualColumnLayout;
         use databend_common_expression::BlockEntry;
         use databend_common_expression::Scalar;
         use databend_common_expression::types::DataType;
@@ -723,7 +571,7 @@ mod tests {
         );
 
         // Direct column stats on v1.k (4 rows: 10, 20, 30, 30 -> min=10, max=30, null_count=0).
-        let vc = state.draft_virtual_block_meta.virtual_columns.unwrap();
+        let vc = state.virtual_columns.unwrap();
         assert!(!vc.virtual_columns_complete);
         let v1_k = vc
             .virtual_column_metas
@@ -734,14 +582,14 @@ mod tests {
         assert_eq!(stat.null_count, 0);
         assert!(stat.distinct_of_values.unwrap() >= 3);
 
-        // Adaptive layout mode: when layout covers every discovered path, virtual_columns_complete=true
-        // and no shared columns or residual path_statistics are emitted.
+        // Given layout: when it covers every discovered path, virtual_columns_complete=true
+        // and no shared columns are emitted.
         let single_schema = Arc::new(TableSchema::new(vec![TableField::new(
             "v",
             TableDataType::Variant,
         )]));
         let v_id = single_schema.fields[0].column_id;
-        let layout = Arc::new(VirtualColumnLayout {
+        let layout = Arc::new(LegacyVirtualColumnLayout {
             direct_paths: vec![
                 LegacyVirtualColumnPath {
                     source_column_id: v_id,
@@ -752,11 +600,10 @@ mod tests {
                     path: "missing_in_block".to_string(),
                 },
             ],
-            shredded: None,
         });
         let mut adaptive = LegacyVirtualColumnBuilder::try_create(single_schema.clone(), policy)
             .unwrap()
-            .with_adaptive_layout(layout);
+            .with_layout(layout);
         adaptive
             .add_block(&DataBlock::new_from_columns(vec![VariantType::from_data(
                 vec![jb(r#"{"a":1}"#), jb(r#"{"a":2}"#)],
@@ -765,17 +612,8 @@ mod tests {
         let adaptive_state = adaptive
             .finalize(&WriteSettings::default(), &("1/b/adapt.parquet".into(), 0))
             .unwrap();
-        let adaptive_vc = adaptive_state
-            .draft_virtual_block_meta
-            .virtual_columns
-            .unwrap();
+        let adaptive_vc = adaptive_state.virtual_columns.unwrap();
         assert!(adaptive_vc.virtual_columns_complete);
-        assert!(
-            adaptive_state
-                .draft_virtual_block_meta
-                .path_statistics
-                .is_none()
-        );
 
         // Non-object / scalar-only Variant block yields empty buffer and virtual_columns = None.
         let mut scalar_only =
@@ -789,12 +627,7 @@ mod tests {
             .finalize(&WriteSettings::default(), &("1/b/scalar.parquet".into(), 0))
             .unwrap();
         assert!(empty_state.data.is_empty());
-        assert!(
-            empty_state
-                .draft_virtual_block_meta
-                .virtual_columns
-                .is_none()
-        );
+        assert!(empty_state.virtual_columns.is_none());
     }
 
     #[test]
@@ -841,7 +674,7 @@ mod tests {
             )
             .unwrap();
         assert!(arr_state.data.is_empty());
-        assert!(arr_state.draft_virtual_block_meta.virtual_columns.is_none());
+        assert!(arr_state.virtual_columns.is_none());
 
         // 2. Constant JSONB object across 512 rows + 100 constant NULL rows:
         //    payload pinned once (not 512x), sidecar has 612 rows with null_count = 100.
@@ -883,7 +716,7 @@ mod tests {
         let reader = SerializedFileReader::new(Bytes::from(obj_state.data.to_vec())).unwrap();
         assert_eq!(reader.metadata().file_metadata().num_rows(), 612);
 
-        let vc = obj_state.draft_virtual_block_meta.virtual_columns.unwrap();
+        let vc = obj_state.virtual_columns.unwrap();
         assert_eq!(vc.virtual_column_metas.len(), 1);
         assert_eq!(vc.virtual_column_metas[0].name, "k");
         let stat = vc.virtual_column_metas[0]
@@ -892,19 +725,13 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(stat.null_count, 100);
-
-        let residual_stats = obj_state.draft_virtual_block_meta.path_statistics.unwrap();
-        assert_eq!(residual_stats.values().next().unwrap().path_counts, vec![(
-            "s".to_string(),
-            512
-        )]);
     }
 
     #[test]
     fn streaming_wide_sidecar_preserves_utf8_all_types_stats_and_ndv_dictionary_gating() {
         use bytes::Bytes;
+        use databend_common_catalog::plan::LegacyVirtualColumnLayout;
         use databend_common_catalog::plan::LegacyVirtualColumnPath;
-        use databend_common_catalog::plan::VirtualColumnLayout;
         use databend_common_expression::DataSchema;
         use databend_storages_common_index::LegacyVirtualColumnFileMeta;
         use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
@@ -921,7 +748,7 @@ mod tests {
             max_direct_columns: 8,
             max_path_statistics: 64,
         };
-        let layout = Arc::new(VirtualColumnLayout {
+        let layout = Arc::new(LegacyVirtualColumnLayout {
             direct_paths: [
                 "d_bool",
                 "d_f64",
@@ -937,11 +764,10 @@ mod tests {
                 path: p.to_string(),
             })
             .collect(),
-            shredded: None,
         });
         let mut builder = LegacyVirtualColumnBuilder::try_create(schema, policy)
             .unwrap()
-            .with_adaptive_layout(layout);
+            .with_layout(layout);
 
         let jb = |s: &str| s.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
         let num_rows = 120usize;
@@ -990,7 +816,7 @@ mod tests {
         );
 
         let rg_meta = pq_reader.metadata().row_group(0);
-        let vc_block = state.draft_virtual_block_meta.virtual_columns.unwrap();
+        let vc_block = state.virtual_columns.unwrap();
         assert!(!vc_block.virtual_columns_complete);
         assert_eq!(vc_block.virtual_column_metas.len(), 7);
 
@@ -1172,7 +998,7 @@ mod tests {
             )
             .unwrap();
 
-        let vc = state.draft_virtual_block_meta.virtual_columns.unwrap();
+        let vc = state.virtual_columns.unwrap();
         assert_eq!(vc.virtual_column_metas.len(), 2);
         assert_eq!(vc.virtual_column_metas[0].name, "arr");
         assert_eq!(vc.virtual_column_metas[1].name, "k");

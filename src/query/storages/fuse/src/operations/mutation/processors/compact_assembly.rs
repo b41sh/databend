@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockMetaInfoDowncast;
@@ -29,6 +28,7 @@ use databend_common_expression::visitor::ValueVisitor;
 use databend_common_pipeline_transforms::AccumulatingTransform;
 use databend_storages_common_index::SourceRows;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 
 use crate::operations::ClusterStatsGenType;
 use crate::operations::ReclusterIndexInput;
@@ -43,7 +43,7 @@ use crate::operations::mutation::processors::CompactIndexTarget;
 #[derive(Debug)]
 pub struct CompactAssemblyMeta {
     pub outputs: Vec<BlockMetaIndex>,
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
+    pub virtual_column_layout: Option<Arc<VirtualLayout>>,
     /// The source blocks in order, for the merge of their inverted indexes. Empty when the
     /// TTL removed rows, as the merge maps every source row: the outputs are indexed again.
     pub sources: Vec<Arc<BlockMeta>>,

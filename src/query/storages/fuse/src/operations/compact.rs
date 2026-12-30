@@ -276,7 +276,6 @@ impl FuseTable {
         );
         mutator.partition_key_count = self.partition_key_count();
         mutator.partition_key_id = self.partition_key_id();
-        mutator.legacy_virtual_column_layout_policy = self.legacy_virtual_column_layout_policy();
         mutator.ttl = ttl;
         mutator.claimed_segments = claimed_segments.clone();
 

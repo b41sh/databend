@@ -25,7 +25,6 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::PushDownInfo;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -40,10 +39,10 @@ use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
@@ -76,7 +75,7 @@ pub struct PlannedUnifiedRefresh {
     pub parts: Partitions,
     pub active_indexes: Vec<TableIndex>,
     pub expected_stored_columns: Vec<(ColumnId, String)>,
-    pub segment_layouts: HashMap<usize, Arc<VirtualColumnLayout>>,
+    pub segment_layouts: HashMap<usize, Arc<VirtualLayout>>,
     pub presampled_blocks: Arc<Mutex<HashMap<String, DataBlock>>>,
     pub pre_resolved_mutations: Vec<MutationLogEntry>,
     pub table_meta_timestamps: TableMetaTimestamps,
@@ -180,7 +179,6 @@ struct CandidateBlock {
 
 struct SegmentCandidates {
     segment_idx: usize,
-    legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
     virtual_layouts: Option<VirtualSegmentLayouts>,
     all_blocks: Arc<Vec<Arc<BlockMeta>>>,
     blocks: Vec<CandidateBlock>,
@@ -237,10 +235,6 @@ async fn load_segment_batch(
                 let surviving_blocks = all_blocks.iter().cloned().enumerate().collect();
                 Ok::<_, ErrorCode>(PrunedRefreshSegment {
                     segment_idx,
-                    legacy_virtual_segment_schema: info
-                        .summary
-                        .legacy_virtual_segment_schema
-                        .clone(),
                     virtual_layouts: info.summary.virtual_layouts.clone(),
                     all_blocks,
                     surviving_blocks,
@@ -443,7 +437,6 @@ async fn inspect_segment_batch(
         .enumerate()
         .map(|(seg_pos, seg)| SegmentCandidates {
             segment_idx: seg.segment_idx,
-            legacy_virtual_segment_schema: seg.legacy_virtual_segment_schema,
             virtual_layouts: seg.virtual_layouts,
             all_blocks: seg.all_blocks,
             blocks: Vec::new(),
@@ -518,7 +511,6 @@ fn build_vc_layout_job(
     });
     Some(virtual_column::VcLayoutJob {
         segment_idx: segment.segment_idx,
-        legacy_virtual_segment_schema: segment.legacy_virtual_segment_schema.clone(),
         virtual_layouts: segment.virtual_layouts.clone(),
         all_blocks: segment.all_blocks.clone(),
         sample_pool,
@@ -857,7 +849,7 @@ pub async fn plan_unified_refresh(
 
             let has_layout = seg_layout.is_some();
             if let Some(layout) = seg_layout {
-                segment_layouts.insert(segment_idx, Arc::new(layout));
+                segment_layouts.insert(segment_idx, layout);
             }
             if vc_segment_mode && has_layout {
                 vc_selected_blocks += seg.blocks.len();

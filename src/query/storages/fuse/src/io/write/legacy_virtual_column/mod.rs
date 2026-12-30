@@ -12,21 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column write-path engine: JSONB path trie filled by the leaf visitors
-//! of `jsonb`, zero-copy `TapeCell` columnar tape & type inference, streaming
-//! Parquet sidecar builder, and bounded JSON path frequency statistics collector.
+//! Builds the sidecars of the legacy virtual columns in memory. They are no longer written:
+//! `fuse_virtual_column_build` shows what the format makes of a block, and the tests of its
+//! readers need files to read.
 
 mod builder;
 mod columnar_tape;
 mod parquet_sink;
 mod path_statistics;
 mod path_trie;
-mod variant_column;
+mod policy;
 
-pub use builder::LegacyVirtualColumnBuildMode;
 pub use builder::LegacyVirtualColumnBuilder;
-pub use builder::VirtualColumnState;
+pub use builder::LegacyVirtualColumnState;
 pub use path_statistics::JsonPathStatisticsBuilder;
-pub(in crate::io::write) use path_trie::canonicalize_noncanonical_jsonb;
-pub(in crate::io::write) use variant_column::extract_variant_fields;
-pub(in crate::io::write) use variant_column::fast_variant_column;
+pub use policy::LegacyVirtualColumnLayoutPolicy;

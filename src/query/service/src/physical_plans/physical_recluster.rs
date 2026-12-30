@@ -29,7 +29,6 @@ use arrow_schema::Schema as ArrowSchema;
 use databend_common_ast::ast::FormatTreeNode;
 use databend_common_catalog::plan::DataSourcePlan;
 use databend_common_catalog::plan::Partitions;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -66,6 +65,7 @@ use databend_common_storages_fuse::operations::build_vector_task_pipeline;
 use databend_common_storages_fuse::operations::resolve_lineage_key_fields;
 use databend_common_storages_fuse::statistics::ClusterStatsGenerator;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 
 use crate::clusters::ClusterHelper;
 use crate::physical_plans::format::PhysicalFormat;
@@ -437,7 +437,7 @@ pub struct ReclusterRangeSink {
     pub index_merge: bool,
     #[serde(default)]
     pub fallback_global_sort: bool,
-    pub virtual_column_layout: Option<VirtualColumnLayout>,
+    pub virtual_column_layout: Option<Arc<VirtualLayout>>,
     #[serde(default)]
     pub is_local: bool,
     #[serde(default)]

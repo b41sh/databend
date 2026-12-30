@@ -400,36 +400,9 @@ impl TableMetaLocationGenerator {
         format!("{}/{}", self.prefix, FUSE_TBL_LAST_SNAPSHOT_HINT_V2)
     }
 
-    /// Generates an immutable `_vb_v2` sidecar location under this table's own storage prefix.
-    /// Writing under the target table's prefix ensures clone `REFRESH VIRTUAL COLUMN` never
-    /// places clone-leased sidecars inside an ancestor table's `_vb_v2/` namespace.
-    pub fn gen_table_virtual_block_location(
-        &self,
-        table_meta_timestamps: Option<TableMetaTimestamps>,
-    ) -> String {
-        match table_meta_timestamps {
-            Some(timestamps) => {
-                let generation = uuid_from_date_time(timestamps.segment_block_timestamp);
-                format!(
-                    "{}{}{}.parquet",
-                    self.virtual_block_location_prefix,
-                    VACUUM2_OBJECT_KEY_PREFIX,
-                    generation.as_simple(),
-                )
-            }
-            None => {
-                let generation = Uuid::now_v7();
-                format!(
-                    "{}{}.parquet",
-                    self.virtual_block_location_prefix,
-                    generation.as_simple(),
-                )
-            }
-        }
-    }
-
-    /// Generates an immutable shredded Variant sidecar location under this table's own
-    /// storage prefix, as [`Self::gen_table_virtual_block_location`] does for `_vb_v2`.
+    /// Generates an immutable shredded Variant sidecar location under this table's own storage
+    /// prefix. Writing under the target table's prefix ensures clone `REFRESH VIRTUAL COLUMN`
+    /// never places clone-leased sidecars inside an ancestor table's namespace.
     pub fn gen_table_virtual_variant_block_location(
         &self,
         table_meta_timestamps: Option<TableMetaTimestamps>,
@@ -452,7 +425,7 @@ impl TableMetaLocationGenerator {
         }
     }
 
-    /// Generates an immutable location for one virtual-column sidecar generation.
+    /// Generates an immutable location for one legacy virtual-column sidecar generation.
     /// Rebuilding the same source block must never overwrite a sidecar referenced
     /// by an older snapshot.
     pub fn gen_virtual_block_location(location: &str) -> String {
@@ -707,7 +680,7 @@ mod tests {
         let inverted = generator.gen_inverted_index_v2_location("version", timestamps);
         let (vector, _) = generator.gen_vector_index_v2_location("version", timestamps);
         let (spatial, _) = generator.block_spatial_index_location(timestamps);
-        let virtual_block = generator.gen_table_virtual_block_location(Some(timestamps));
+        let virtual_block = generator.gen_table_virtual_variant_block_location(Some(timestamps));
         let stats_uuid = uuid_from_date_time(timestamps.segment_block_timestamp);
         let stats = generator
             .snapshot_statistics_location_from_uuid(&stats_uuid, SNAPSHOT_STATISTICS_V4.version())
@@ -749,13 +722,13 @@ mod tests {
         let (source_block, _) = source_gen.gen_block_location(timestamps).0;
         assert!(source_block.starts_with("1/100/_b/"));
 
-        let clone_sidecar = clone_gen.gen_table_virtual_block_location(Some(timestamps));
+        let clone_sidecar = clone_gen.gen_table_virtual_variant_block_location(Some(timestamps));
         assert!(
-            clone_sidecar.starts_with(clone_gen.virtual_block_location_prefix()),
+            clone_sidecar.starts_with(clone_gen.virtual_variant_block_location_prefix()),
             "{clone_sidecar}"
         );
         assert!(
-            clone_sidecar.starts_with("1/200/_vb_v2/h"),
+            clone_sidecar.starts_with("1/200/_vb_v3/h"),
             "{clone_sidecar}"
         );
         let ts = try_extract_uuid_v7_timestamp_from_path(&clone_sidecar)

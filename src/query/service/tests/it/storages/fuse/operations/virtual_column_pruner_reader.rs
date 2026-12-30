@@ -104,7 +104,6 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
 
     let dal = fuse_table.get_operator();
     let virtual_location = state
-        .draft_virtual_block_meta
         .virtual_columns
         .as_ref()
         .unwrap()
@@ -158,14 +157,8 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
 
     let legacy_virtual_block_meta = LegacyVirtualBlockMeta {
         virtual_column_metas: HashMap::new(),
-        virtual_column_size: state
-            .draft_virtual_block_meta
-            .virtual_columns
-            .as_ref()
-            .unwrap()
-            .virtual_column_size,
+        virtual_column_size: state.virtual_columns.as_ref().unwrap().virtual_column_size,
         virtual_location: state
-            .draft_virtual_block_meta
             .virtual_columns
             .as_ref()
             .unwrap()
@@ -410,11 +403,7 @@ async fn test_virtual_column_pruner_reads_block_meta_direct() -> anyhow::Result<
     let mut builder = LegacyVirtualColumnBuilder::try_create(schema.clone(), Default::default())?;
     builder.add_block(&block)?;
     let state = builder.finalize(&write_settings, &location)?;
-    let draft_columns = state
-        .draft_virtual_block_meta
-        .virtual_columns
-        .as_ref()
-        .unwrap();
+    let draft_columns = state.virtual_columns.as_ref().unwrap();
     let draft_meta = draft_columns
         .virtual_column_metas
         .iter()

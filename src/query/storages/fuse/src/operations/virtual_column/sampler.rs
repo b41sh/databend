@@ -27,7 +27,6 @@ use databend_common_base::runtime::Runtime;
 use databend_common_base::runtime::ThreadTracker;
 use databend_common_base::runtime::TrackingPayload;
 use databend_common_catalog::plan::Projection;
-use databend_common_catalog::plan::VirtualColumnLayout;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -42,7 +41,6 @@ use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
-use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use futures::future::Either;
@@ -57,8 +55,6 @@ use tokio::task::JoinHandle;
 use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockReader;
-use crate::io::LegacyVirtualColumnLayoutPlanner;
-use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::TableFileOwner;
 use crate::io::VirtualColumnLayoutPlanner;
 use crate::io::VirtualLayoutPolicy;
@@ -393,7 +389,6 @@ pub(crate) struct SegmentPlanner {
     operator: Operator,
     file_owner: Arc<TableFileOwner>,
     source_schema: TableSchemaRef,
-    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
     layout_policy: VirtualLayoutPolicy,
     /// Created when a segment is first sampled: it binds every column's default,
     /// which a refresh that samples nothing must not depend on.
@@ -413,7 +408,6 @@ pub(crate) struct SegmentPlanner {
 /// The blocks of one segment to plan a layout for.
 pub(crate) struct VcLayoutJob {
     pub segment_idx: usize,
-    pub legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
     /// The layouts of the shredded sidecars of the segment.
     pub virtual_layouts: Option<VirtualSegmentLayouts>,
     pub all_blocks: Arc<Vec<Arc<BlockMeta>>>,
@@ -423,9 +417,8 @@ pub(crate) struct VcLayoutJob {
 }
 
 /// The layout of a segment, and the blocks found to have nothing to build a
-/// sidecar from, with the progress of the samples read of them. A shredded
-/// layout is in `VirtualColumnLayout::shredded`, with no direct path.
-pub(crate) type VcLayoutResult = (Option<VirtualColumnLayout>, HashMap<String, ProgressValues>);
+/// sidecar from, with the progress of the samples read of them.
+pub(crate) type VcLayoutResult = (Option<Arc<VirtualLayout>>, HashMap<String, ProgressValues>);
 
 impl SegmentPlanner {
     pub(crate) fn try_create(
@@ -440,7 +433,6 @@ impl SegmentPlanner {
             operator: fuse_table.get_operator(),
             file_owner: fuse_table.file_owner(),
             source_schema,
-            legacy_layout_policy: fuse_table.legacy_virtual_column_layout_policy(),
             layout_policy: fuse_table.virtual_layout_policy(),
             reader: Mutex::new(None),
             read_settings: ReadSettings::from_ctx(&ctx)?,
@@ -499,7 +491,6 @@ impl SegmentPlanner {
                     let r = p
                         .build_layout(
                             seg_idx,
-                            job.legacy_virtual_segment_schema.as_ref(),
                             job.virtual_layouts.as_ref(),
                             job.sample_pool.as_deref().unwrap_or(&job.all_blocks),
                             workers,
@@ -537,8 +528,7 @@ impl SegmentPlanner {
     }
 
     /// Plans the shredded layout of a segment for `selected`, the blocks to
-    /// refresh. Persisted path counts rank sampled object leaves; the samples
-    /// determine physical kinds and list element shapes.
+    /// refresh.
     ///
     /// The layout of a segment is planned from samples for all its blocks. If
     /// they have nothing worth shredding, it is planned from the first other
@@ -548,16 +538,11 @@ impl SegmentPlanner {
     async fn build_layout(
         &self,
         segment_idx: usize,
-        virtual_schema: Option<&LegacyVirtualSegmentSchema>,
         virtual_layouts: Option<&VirtualSegmentLayouts>,
         selected: &[Arc<BlockMeta>],
         sample_workers: usize,
         force_overwrite: bool,
     ) -> Result<VcLayoutResult> {
-        let shredded = |layout: VirtualLayout| VirtualColumnLayout {
-            direct_paths: Vec::new(),
-            shredded: Some(Arc::new(layout)),
-        };
         // Incremental refresh can continue an unambiguous segment layout.
         // A changed source set, mixed layouts or OVERWRITE requires planning.
         let reusable = virtual_layouts
@@ -576,7 +561,7 @@ impl SegmentPlanner {
                 .then_some(layout)
             });
         if let Some(layout) = reusable {
-            return Ok((Some(shredded(layout.clone())), HashMap::new()));
+            return Ok((Some(Arc::new(layout.clone())), HashMap::new()));
         }
 
         let mut planner =
@@ -641,11 +626,6 @@ impl SegmentPlanner {
             planner.statistics_complete(),
             segment_idx
         );
-        if virtual_schema.is_some() && inspected < selected.len() {
-            let mut paths = LegacyVirtualColumnLayoutPlanner::create(self.legacy_layout_policy);
-            paths.add_blocks(virtual_schema, selected.iter().map(AsRef::as_ref));
-            planner.apply_path_counts(&paths);
-        }
         let mut has_rows = planner.total_rows() > 0;
         let mut layout = planner.build()?;
         if layout.is_none() && inspected < selected.len() {
@@ -684,7 +664,7 @@ impl SegmentPlanner {
             .await?;
         }
         match layout {
-            Some(layout) => Ok((Some(shredded(layout)), HashMap::new())),
+            Some(layout) => Ok((Some(Arc::new(layout)), HashMap::new())),
             None if has_rows => Ok((
                 None,
                 selected
