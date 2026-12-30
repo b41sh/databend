@@ -25,6 +25,7 @@ use std::time::Instant;
 use databend_common_base::runtime::execute_futures_in_parallel;
 use databend_common_catalog::plan::ClusterLevelLogStats;
 use databend_common_catalog::plan::RetainedBlockMeta;
+use databend_common_catalog::plan::RetainedSegmentVirtualMeta;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -158,15 +159,18 @@ impl PendingSegmentBlock {
 
     fn from_retained(
         block: RetainedBlockMeta,
-        virtual_schemas: &[Option<Arc<LegacyVirtualSegmentSchema>>],
+        virtual_metas: &[RetainedSegmentVirtualMeta],
     ) -> Result<Self> {
-        let schema = virtual_schemas
-            .get(block.virtual_schema_index)
+        let RetainedSegmentVirtualMeta {
+            legacy_schema,
+            layouts,
+        } = virtual_metas
+            .get(block.virtual_meta_index)
             .cloned()
             .ok_or_else(|| {
                 ErrorCode::Internal(format!(
-                    "Retained block virtual schema index {} is outside its container",
-                    block.virtual_schema_index
+                    "Retained block virtual metadata index {} is outside its container",
+                    block.virtual_meta_index
                 ))
             })?;
         Ok(Self {
@@ -174,8 +178,8 @@ impl PendingSegmentBlock {
             hll: block.hll,
             top_n: block.top_n,
             virtual_input: VirtualBlockInput::Retained {
-                schema,
-                layout: block.virtual_layout,
+                schema: legacy_schema,
+                layouts,
             },
             merge_existing_hll: false,
         })
@@ -237,7 +241,7 @@ pub struct TableMutationAggregator {
     base_segments: Vec<Location>,
     merged_blocks: Vec<Arc<ExtendedBlockMeta>>,
     retained_blocks: Vec<RetainedBlockMeta>,
-    retained_virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
+    retained_virtual_metas: Vec<RetainedSegmentVirtualMeta>,
     output_level_stats: BTreeMap<Option<i32>, ClusterLevelLogStats>,
 
     mutations: HashMap<SegmentIndex, BlockMutations>,
@@ -416,7 +420,7 @@ impl TableMutationAggregator {
             base_segments,
             merged_blocks,
             retained_blocks: Vec::new(),
-            retained_virtual_schemas: Vec::new(),
+            retained_virtual_metas: Vec::new(),
             output_level_stats: BTreeMap::new(),
             appended_statistics: Statistics::default(),
             removed_segment_indexes,
@@ -434,10 +438,10 @@ impl TableMutationAggregator {
     pub fn with_retained_blocks(
         mut self,
         blocks: Vec<RetainedBlockMeta>,
-        virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
+        virtual_metas: Vec<RetainedSegmentVirtualMeta>,
     ) -> Self {
         self.retained_blocks = blocks;
-        self.retained_virtual_schemas = virtual_schemas;
+        self.retained_virtual_metas = virtual_metas;
         self
     }
 
@@ -603,12 +607,12 @@ impl TableMutationAggregator {
                     .entry(extras.segment_index)
                     .or_default()
                     .replaced_blocks;
-                // Each extras entry owns its schema-index namespace. Resolve it
+                // Each extras entry owns its metadata-index namespace. Resolve it
                 // before blocks from different entries are mixed or sorted.
                 for (idx, block) in extras.unchanged_blocks {
                     replaced_blocks.push((
                         idx,
-                        PendingSegmentBlock::from_retained(block, &extras.virtual_schemas)?,
+                        PendingSegmentBlock::from_retained(block, &extras.virtual_metas)?,
                     ));
                 }
 
@@ -1109,9 +1113,9 @@ impl TableMutationAggregator {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let virtual_schemas = std::mem::take(&mut self.retained_virtual_schemas);
+        let virtual_metas = std::mem::take(&mut self.retained_virtual_metas);
         for block in std::mem::take(&mut self.retained_blocks) {
-            blocks.push(PendingSegmentBlock::from_retained(block, &virtual_schemas)?);
+            blocks.push(PendingSegmentBlock::from_retained(block, &virtual_metas)?);
         }
         Ok(blocks)
     }

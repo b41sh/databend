@@ -224,7 +224,7 @@ impl IPhysicalPlan for CommitSink {
                             )
                             .with_retained_blocks(
                                 recluster_info.merged_blocks,
-                                recluster_info.virtual_schemas,
+                                recluster_info.virtual_metas,
                             )
                             .with_virtual_layouts(virtual_layouts.cloned().unwrap_or_default())
                             .with_deleted_rows(recluster_info.deleted_rows)

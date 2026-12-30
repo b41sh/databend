@@ -27,6 +27,7 @@ use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PartitionsShuffleKind;
 use databend_common_catalog::plan::RetainedBlockMeta;
+use databend_common_catalog::plan::RetainedSegmentVirtualMeta;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::BlockSize;
@@ -38,7 +39,6 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
-use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
@@ -382,7 +382,7 @@ fn remove_expired_segments(
     let mut extra = CompactExtraInfo {
         segment_index: index,
         unchanged_blocks: Vec::new(),
-        virtual_schemas: Vec::new(),
+        virtual_metas: Vec::new(),
         removed_segment_indexes: Vec::new(),
         deleted_rows: summary.row_count,
         removed_segment_summary: summary,
@@ -1041,31 +1041,18 @@ impl UnitPlanner {
         plan: &UnitPlan,
         deleted_rows: u64,
     ) -> Result<Vec<PartInfoPtr>> {
-        let virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>> = segments
+        let virtual_metas: Vec<_> = segments
             .iter()
-            .map(|segment| {
-                segment
-                    .info
-                    .summary
-                    .legacy_virtual_segment_schema
-                    .clone()
-                    .map(Arc::new)
-            })
+            .map(|segment| RetainedSegmentVirtualMeta::new(&segment.info.summary))
             .collect();
-        let retained = |pos: usize, virtual_schema_index: usize| {
+        let retained = |pos: usize, virtual_meta_index: usize| {
             let (seg, blk) = layout[pos];
             let stats = segment_stats[seg].as_ref();
             RetainedBlockMeta {
                 block_meta: segments[seg].blocks[blk].clone(),
-                virtual_layout: segments[seg]
-                    .info
-                    .summary
-                    .virtual_layout_for_block(&segments[seg].blocks[blk])
-                    .cloned()
-                    .map(Arc::new),
                 hll: stats.map(|s| s.hll(blk)),
                 top_n: stats.map(|s| s.top_n(blk)),
-                virtual_schema_index,
+                virtual_meta_index,
             }
         };
 
@@ -1086,19 +1073,19 @@ impl UnitPlanner {
                 .collect();
             for (output, slots) in group.outputs.iter().enumerate() {
                 let segment_index = indexes[output];
-                // The virtual schemas of the segments the kept blocks come from.
-                let mut schema_of_segment = HashMap::new();
-                let mut local_schemas = Vec::new();
+                // The virtual metadata of the segments the kept blocks come from.
+                let mut meta_of_segment = HashMap::new();
+                let mut local_metas = Vec::new();
                 let mut unchanged_blocks = Vec::new();
                 for (block_idx, slot) in slots.iter().enumerate() {
                     match *slot {
                         PlanSlot::Kept(pos) => {
                             let seg = layout[pos].0;
-                            let schema_index = *schema_of_segment.entry(seg).or_insert_with(|| {
-                                local_schemas.push(virtual_schemas[seg].clone());
-                                local_schemas.len() - 1
+                            let meta_index = *meta_of_segment.entry(seg).or_insert_with(|| {
+                                local_metas.push(virtual_metas[seg].clone());
+                                local_metas.len() - 1
                             });
-                            unchanged_blocks.push((block_idx, retained(pos, schema_index)));
+                            unchanged_blocks.push((block_idx, retained(pos, meta_index)));
                         }
                         PlanSlot::Output { task, piece } => {
                             task_outputs[task][piece] = Some(BlockMetaIndex {
@@ -1111,7 +1098,7 @@ impl UnitPlanner {
                 extras.push(CompactExtraInfo {
                     segment_index,
                     unchanged_blocks,
-                    virtual_schemas: local_schemas,
+                    virtual_metas: local_metas,
                     removed_segment_indexes: Vec::new(),
                     removed_segment_summary: Statistics::default(),
                     deleted_rows: 0,
@@ -1138,7 +1125,7 @@ impl UnitPlanner {
             extras.push(CompactExtraInfo {
                 segment_index,
                 unchanged_blocks: Vec::new(),
-                virtual_schemas: Vec::new(),
+                virtual_metas: Vec::new(),
                 removed_segment_indexes: Vec::new(),
                 removed_segment_summary: Statistics::default(),
                 deleted_rows: 0,

@@ -1074,7 +1074,7 @@ impl ReclusterTableInterpreter {
             table_meta_timestamps,
             recluster_info: Some(ReclusterInfoSideCar {
                 merged_blocks: commit.remained_blocks,
-                virtual_schemas: commit.virtual_schemas,
+                virtual_metas: commit.virtual_metas,
                 removed_segment_indexes: commit.removed_segment_indexes,
                 removed_statistics: commit.removed_segment_summary,
                 deleted_rows: commit.deleted_rows,

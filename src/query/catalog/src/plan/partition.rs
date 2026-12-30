@@ -32,7 +32,7 @@ use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use parking_lot::RwLock;
 use rand::prelude::SliceRandom;
 use rand::thread_rng;
@@ -646,16 +646,32 @@ pub struct RetainedBlockMeta {
     pub block_meta: Arc<BlockMeta>,
     pub hll: Option<RawBlockHLL>,
     pub top_n: Option<BlockTopN>,
-    /// Local index into the enclosing container's `virtual_schemas`.
-    pub virtual_schema_index: usize,
-    /// Resolved before the block loses its source segment's layout table.
-    pub virtual_layout: Option<Arc<VirtualLayout>>,
+    /// Local index into the enclosing container's `virtual_metas`.
+    pub virtual_meta_index: usize,
+}
+
+/// The segment-level metadata that the virtual columns of retained blocks are
+/// read with. Blocks of one source segment share an entry, so that it is
+/// serialized once.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RetainedSegmentVirtualMeta {
+    pub legacy_schema: Option<Arc<LegacyVirtualSegmentSchema>>,
+    pub layouts: Option<Arc<VirtualSegmentLayouts>>,
+}
+
+impl RetainedSegmentVirtualMeta {
+    pub fn new(summary: &Statistics) -> Self {
+        Self {
+            legacy_schema: summary.legacy_virtual_segment_schema.clone().map(Arc::new),
+            layouts: summary.virtual_layouts.clone().map(Arc::new),
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct ReclusterInfoSideCar {
     pub merged_blocks: Vec<RetainedBlockMeta>,
-    pub virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
+    pub virtual_metas: Vec<RetainedSegmentVirtualMeta>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_statistics: Statistics,
     /// Initial count from planning, before workers report their deletions.

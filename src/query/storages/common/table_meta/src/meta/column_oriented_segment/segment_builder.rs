@@ -50,7 +50,7 @@ use crate::meta::Location;
 use crate::meta::MetaEncoding;
 use crate::meta::PartitionStatistics;
 use crate::meta::Statistics;
-use crate::meta::VirtualLayout;
+use crate::meta::VirtualSegmentLayouts;
 use crate::meta::VirtualSegmentLayoutsBuilder;
 use crate::meta::format::encode;
 use crate::meta::merge_column_statistics;
@@ -68,10 +68,11 @@ pub enum VirtualBlockInput {
     /// A newly written block whose sidecar layout has no segment-local index
     /// yet.
     Draft(DraftVirtualBlockMeta),
-    /// A compact/recluster survivor whose old layout index is segment-local.
+    /// A compact/recluster survivor whose old layout index is local to its
+    /// source segment, with the metadata of that segment.
     Retained {
         schema: Option<Arc<LegacyVirtualSegmentSchema>>,
-        layout: Option<Arc<VirtualLayout>>,
+        layouts: Option<Arc<VirtualSegmentLayouts>>,
     },
     /// A surviving block from an existing segment. Its persisted path indexes
     /// and direct column ids must be interpreted through the original schema.
@@ -99,8 +100,15 @@ impl VirtualBlockInput {
                 // vacuum removes the sidecar that nothing refers to.
                 layouts.remap_block(block, Some(&layout));
             }
-            Self::Retained { schema, layout } => {
-                layouts.remap_block(block, layout.as_deref());
+            Self::Retained {
+                schema,
+                layouts: source_layouts,
+            } => {
+                let layout = source_layouts
+                    .as_ref()
+                    .zip(block.virtual_block_meta.as_ref())
+                    .and_then(|(source, meta)| source.layout_of(meta));
+                layouts.remap_block(block, layout);
                 // Its legacy metadata is still to be rewritten.
                 *self = Self::Existing { schema };
             }
@@ -524,6 +532,109 @@ mod tests {
             Scalar::Null,
             Scalar::Null
         ]);
+    }
+
+    /// The layout index of a retained block is local to its source segment.
+    #[test]
+    fn test_retained_blocks_resolve_layouts_of_their_source_segments() {
+        use crate::meta::Compression;
+        use crate::meta::VirtualBlockMeta;
+        use crate::meta::VirtualLayout;
+        use crate::meta::VirtualLeafMetas;
+
+        let layout = |name: &str| {
+            let mut layout = VirtualLayout {
+                schema_fingerprint: [0; 16],
+                leaf_count: 0,
+                names: vec![name.to_string()],
+                sources: Vec::new(),
+                nodes: Vec::new(),
+            };
+            layout.schema_fingerprint = layout.fingerprint();
+            layout
+        };
+        let block = |layout_index: u16, layout: &VirtualLayout| {
+            let mut block = BlockMeta::new(
+                4,
+                64,
+                64,
+                HashMap::new(),
+                HashMap::new(),
+                None,
+                ("1/_b/b.parquet".to_string(), 0),
+                None,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Compression::Lz4,
+                None,
+            );
+            block.virtual_block_meta = Some(VirtualBlockMeta {
+                layout_index,
+                layout_fingerprint: layout.schema_fingerprint,
+                location: ("1/_vb_v3/b.parquet".to_string(), 0),
+                file_size: 0,
+                compression: Compression::Lz4,
+                row_count: 4,
+                leaves: VirtualLeafMetas {
+                    omitted_leaves: Vec::new(),
+                    first_offset: 0,
+                    offsets: None,
+                    lens: Vec::new(),
+                    non_null_counts: Vec::new(),
+                    typed_stats: Vec::new(),
+                    json_null_only: Vec::new(),
+                },
+                authoritative_sources: Vec::new(),
+                unshredded_rows: None,
+                residual_key_hashes: None,
+                list_max_lens: None,
+            });
+            Arc::new(block)
+        };
+
+        let (x, y, unknown) = (layout("x"), layout("y"), layout("unknown"));
+        let first = Arc::new(VirtualSegmentLayouts {
+            layouts: vec![x.clone(), y.clone()],
+        });
+        let second = Arc::new(VirtualSegmentLayouts {
+            layouts: vec![y.clone(), x.clone()],
+        });
+        let mut blocks = [
+            (block(1, &y), Some(first.clone())),
+            (block(1, &x), Some(second.clone())),
+            (block(0, &y), Some(second)),
+            (block(0, &unknown), Some(first)),
+            (block(0, &x), None),
+        ];
+
+        let mut builder = VirtualSegmentLayoutsBuilder::default();
+        for (block, layouts) in &mut blocks {
+            let mut input = VirtualBlockInput::Retained {
+                schema: None,
+                layouts: layouts.take(),
+            };
+            input.register_layout(block, &mut builder).unwrap();
+            assert!(matches!(input, VirtualBlockInput::Existing {
+                schema: None
+            }));
+        }
+
+        let output = builder.build().unwrap();
+        assert_eq!(output.layouts, vec![y.clone(), x.clone()]);
+        let resolved = blocks.each_ref().map(|(block, _)| {
+            let meta = block.virtual_block_meta.as_ref()?;
+            output.layout_of(meta)
+        });
+        assert_eq!(resolved, [Some(&y), Some(&x), Some(&y), None, None]);
+        assert!(blocks[3].0.virtual_block_meta.is_none());
+        assert!(blocks[4].0.virtual_block_meta.is_none());
     }
 
     #[test]

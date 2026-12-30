@@ -22,11 +22,11 @@ use databend_common_catalog::plan::PartInfo;
 use databend_common_catalog::plan::PartInfoPtr;
 use databend_common_catalog::plan::PartInfoType;
 use databend_common_catalog::plan::RetainedBlockMeta;
+use databend_common_catalog::plan::RetainedSegmentVirtualMeta;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_storages_common_cache::BlockMeta;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
-use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 
@@ -115,8 +115,8 @@ impl CompactBlockPartInfo {
 pub struct CompactExtraInfo {
     pub segment_index: SegmentIndex,
     pub unchanged_blocks: Vec<(BlockIndex, RetainedBlockMeta)>,
-    /// Source schemas shared by unchanged blocks; indexes are local to this extras entry.
-    pub virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
+    /// Of the source segments of the unchanged blocks; indexes are local to this extras entry.
+    pub virtual_metas: Vec<RetainedSegmentVirtualMeta>,
     pub removed_segment_indexes: Vec<SegmentIndex>,
     pub removed_segment_summary: Statistics,
     /// Rows of the expired blocks the unit drops without reading them.

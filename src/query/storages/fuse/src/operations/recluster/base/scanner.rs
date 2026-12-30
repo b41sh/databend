@@ -31,6 +31,7 @@ use databend_common_catalog::plan::PartStatistics;
 use databend_common_catalog::plan::Partitions;
 use databend_common_catalog::plan::PushDownInfo;
 use databend_common_catalog::plan::RetainedBlockMeta;
+use databend_common_catalog::plan::RetainedSegmentVirtualMeta;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
@@ -54,7 +55,6 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
-use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
@@ -418,7 +418,7 @@ impl ReclusterCarry {
 pub struct ReclusterCommitMeta {
     pub virtual_column_layout: Option<Arc<VirtualLayout>>,
     pub remained_blocks: Vec<RetainedBlockMeta>,
-    pub virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
+    pub virtual_metas: Vec<RetainedSegmentVirtualMeta>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_segment_summary: Statistics,
     pub deleted_rows: u64,
@@ -1137,7 +1137,7 @@ impl ReclusterScanner {
         }
         let tasks = retained
             .into_iter()
-            .map(|(virtual_schema_index, segment, indices)| {
+            .map(|(virtual_meta_index, segment, indices)| {
                 let dal = self.operator.clone();
                 let policy = self.ctx.cache_policy();
                 async move {
@@ -1158,11 +1158,6 @@ impl ReclusterScanner {
                         .into_iter()
                         .map(|index| RetainedBlockMeta {
                             block_meta: segment.blocks[index].clone(),
-                            virtual_layout: segment
-                                .summary
-                                .virtual_layout_for_block(&segment.blocks[index])
-                                .cloned()
-                                .map(Arc::new),
                             hll: stats
                                 .as_ref()
                                 .and_then(|s| s.block_hlls.get(index))
@@ -1171,7 +1166,7 @@ impl ReclusterScanner {
                                 .as_ref()
                                 .and_then(|s| s.block_top_ns.get(index))
                                 .cloned(),
-                            virtual_schema_index,
+                            virtual_meta_index,
                         })
                         .collect::<Vec<_>>())
                 }
@@ -1207,7 +1202,7 @@ impl ReclusterScanner {
         let mut virtual_layouts = DominantVirtualLayout::default();
         let mut removed_idxs = Vec::new();
         let mut removed_summary = Statistics::default();
-        let mut vc_schemas = Vec::new();
+        let mut virtual_metas = Vec::new();
         let mut retained = Vec::new();
         let mut deleted_rows = 0u64;
 
@@ -1247,14 +1242,8 @@ impl ReclusterScanner {
                 &mut deleted_rows,
             );
             if !unsel.is_empty() {
-                vc_schemas.push(
-                    seg_info
-                        .summary
-                        .legacy_virtual_segment_schema
-                        .clone()
-                        .map(Arc::new),
-                );
-                retained.push((vc_schemas.len() - 1, seg_info, unsel));
+                virtual_metas.push(RetainedSegmentVirtualMeta::new(&seg_info.summary));
+                retained.push((virtual_metas.len() - 1, seg_info, unsel));
             }
         }
         removed_idxs.sort_unstable_by(|a, b| b.cmp(a));
@@ -1264,7 +1253,7 @@ impl ReclusterScanner {
         Ok(ReclusterCommitMeta {
             virtual_column_layout: virtual_layouts.build(),
             remained_blocks,
-            virtual_schemas: vc_schemas,
+            virtual_metas,
             removed_segment_indexes: removed_idxs,
             removed_segment_summary: removed_summary,
             deleted_rows,
@@ -1285,7 +1274,7 @@ impl ReclusterScanner {
         let mut tasks = Vec::new();
         let mut removed_idxs = Vec::new();
         let mut removed_summary = Statistics::default();
-        let mut vc_schemas = Vec::new();
+        let mut virtual_metas = Vec::new();
         let mut retained = Vec::new();
         let mut deleted_rows = 0u64;
         let mut seen_segments = HashSet::new();
@@ -1372,14 +1361,8 @@ impl ReclusterScanner {
                     &mut deleted_rows,
                 );
                 if !unsel.is_empty() {
-                    vc_schemas.push(
-                        seg_info
-                            .summary
-                            .legacy_virtual_segment_schema
-                            .clone()
-                            .map(Arc::new),
-                    );
-                    retained.push((vc_schemas.len() - 1, seg_info, unsel));
+                    virtual_metas.push(RetainedSegmentVirtualMeta::new(&seg_info.summary));
+                    retained.push((virtual_metas.len() - 1, seg_info, unsel));
                 }
             }
         }
@@ -1393,7 +1376,7 @@ impl ReclusterScanner {
             commit: ReclusterCommitMeta {
                 virtual_column_layout: None,
                 remained_blocks,
-                virtual_schemas: vc_schemas,
+                virtual_metas,
                 removed_segment_indexes: removed_idxs,
                 removed_segment_summary: removed_summary,
                 deleted_rows,
