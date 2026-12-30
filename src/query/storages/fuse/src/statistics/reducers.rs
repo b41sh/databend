@@ -23,12 +23,12 @@ use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::SpatialStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::StatisticsOfSpatialColumns;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::merge_column_statistics;
 pub use databend_storages_common_table_meta::meta::reduce_cluster_statistics;
 use databend_storages_common_table_meta::meta::sub_sum_statistics;
@@ -80,11 +80,11 @@ pub fn reduce_column_statistics<T: Borrow<ColumnStatistics>>(stats: &[T]) -> Col
 // Generate virtual column statistics from virtual column meta.
 // The virtual column must have same data type and is not Jsonb,
 // because scalars with different types can not compare.
-pub fn generate_virtual_column_statistics<T: Borrow<HashMap<ColumnId, VirtualColumnMeta>>>(
+pub fn generate_virtual_column_statistics<T: Borrow<HashMap<ColumnId, LegacyVirtualColumnMeta>>>(
     stats_of_virtual_columns: &[T],
 ) -> StatisticsOfColumns {
     // Combine statistics of a column into `Vec`, that is:
-    // from : `&[HashMap<ColumnId, VirtualColumnMeta>]`
+    // from : `&[HashMap<ColumnId, LegacyVirtualColumnMeta>]`
     // to   : `HashMap<ColumnId, Vec<(data_type, &ColumnStatistics)>>`
     let col_to_stats_lit = stats_of_virtual_columns
         .iter()
@@ -280,8 +280,8 @@ pub fn merge_statistics_mut(
 ) {
     // Segment-local virtual ids have meaning only together with the schema of a
     // single segment. Cross-segment summaries cannot merge them by column id.
-    l.virtual_segment_schema = None;
-    l.virtual_layouts_v2 = None;
+    l.legacy_virtual_segment_schema = None;
+    l.virtual_layouts = None;
     l.virtual_col_stats = None;
     l.additional_stats_meta = None;
     if l.row_count == 0 {
@@ -345,8 +345,8 @@ pub fn deduct_statistics(l: &Statistics, r: &Statistics) -> Statistics {
 pub fn deduct_statistics_mut(l: &mut Statistics, r: &Statistics) {
     // Segment-local virtual ids and statistics cannot be reconstructed by
     // subtracting one cross-segment summary from another.
-    l.virtual_segment_schema = None;
-    l.virtual_layouts_v2 = None;
+    l.legacy_virtual_segment_schema = None;
+    l.virtual_layouts = None;
     l.virtual_col_stats = None;
     // Exact partition identity cannot be reconstructed after subtraction.
     l.partition_stats = None;
@@ -469,7 +469,7 @@ pub fn reduce_block_metas<T: Borrow<BlockMeta>>(
             virtual_column_size += size;
             virtual_block_count += 1;
         }
-        if let Some(meta) = &b.virtual_block_meta {
+        if let Some(meta) = &b.legacy_virtual_block_meta {
             virtual_col_stats.push(&meta.virtual_column_metas);
         }
         if thresholds.is_full(b.size())
@@ -528,8 +528,8 @@ pub fn reduce_block_metas<T: Borrow<BlockMeta>>(
         cluster_stats: merged_cluster_stats,
         partition_stats: merged_partition_stats,
         virtual_block_count: merged_virtual_block_count,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     })
 }

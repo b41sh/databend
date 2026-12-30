@@ -21,7 +21,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::VirtualColumnFileMeta;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
 use databend_storages_common_table_meta::table::TableCompression;
 use opendal::Operator;
 
@@ -114,18 +114,18 @@ where
 /// Loads vector index meta data
 /// read data from cache, or populate cache items if possible
 #[fastrace::trace]
-pub async fn load_virtual_column_file_meta(
+pub async fn load_legacy_virtual_column_file_meta(
     dal: Operator,
     path: &str,
     policy: CachePolicy,
-) -> Result<Arc<VirtualColumnFileMeta>> {
+) -> Result<Arc<LegacyVirtualColumnFileMeta>> {
     let cache = FuseCaches::instance()
         .index_metas
         .virtual_column
         .with_policy(policy);
     let key = (path.to_owned(), None);
     async move {
-        let reader = IndexMetaReader::<VirtualColumnFileMeta>::new(dal);
+        let reader = IndexMetaReader::<LegacyVirtualColumnFileMeta>::new(dal);
         let meta = cache.get(&reader, key).await?;
         Ok(Arc::clone(&meta))
     }

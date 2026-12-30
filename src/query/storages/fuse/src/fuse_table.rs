@@ -146,8 +146,8 @@ use parking_lot::Mutex;
 use sha2::Digest;
 
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
+use crate::DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES;
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
-use crate::DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES;
 use crate::FUSE_OPT_KEY_ATTACH_COLUMN_IDS;
 use crate::FUSE_OPT_KEY_BLOCK_IN_MEM_SIZE_THRESHOLD;
 use crate::FUSE_OPT_KEY_BLOCK_PER_SEGMENT;
@@ -172,6 +172,7 @@ use crate::fuse_column::FuseTableColumnStatisticsProvider;
 use crate::fuse_column::column_distinct_values;
 use crate::fuse_type::FuseTableType;
 use crate::io::FuseCaches;
+use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::SegmentsIO;
 use crate::io::SnapshotCache;
 use crate::io::SnapshotReader;
@@ -180,8 +181,7 @@ use crate::io::TableFileOwner;
 use crate::io::TableFiles;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnFormat;
-use crate::io::VirtualColumnLayoutPolicy;
-use crate::io::VirtualLayoutPolicyV2;
+use crate::io::VirtualLayoutPolicy;
 use crate::io::WriteSettings;
 use crate::operations::ChangesDesc;
 use crate::operations::SnapshotHint;
@@ -516,8 +516,8 @@ impl FuseTable {
         self.get_option(FUSE_OPT_KEY_ENABLE_PARTIAL_UPDATE, false)
     }
 
-    pub fn virtual_column_layout_policy(&self) -> VirtualColumnLayoutPolicy {
-        VirtualColumnLayoutPolicy {
+    pub fn legacy_virtual_column_layout_policy(&self) -> LegacyVirtualColumnLayoutPolicy {
+        LegacyVirtualColumnLayoutPolicy {
             max_direct_columns: self.get_option(
                 FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS,
                 DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS,
@@ -540,9 +540,9 @@ impl FuseTable {
 
     /// The leaf budget is fixed for now; the path statistics limit is shared
     /// with the legacy format.
-    pub fn virtual_layout_policy_v2(&self) -> VirtualLayoutPolicyV2 {
-        VirtualLayoutPolicyV2::new(
-            DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES,
+    pub fn virtual_layout_policy(&self) -> VirtualLayoutPolicy {
+        VirtualLayoutPolicy::new(
+            DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES,
             self.get_option(
                 FUSE_OPT_KEY_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
                 DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,

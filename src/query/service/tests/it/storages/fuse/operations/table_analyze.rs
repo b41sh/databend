@@ -993,7 +993,7 @@ async fn test_analyze_does_not_publish_virtual_column_statistics() -> anyhow::Re
             .await?;
         let summary = SegmentInfo::try_from(segment)?.summary;
         let schema = summary
-            .virtual_segment_schema
+            .legacy_virtual_segment_schema
             .expect("segment virtual schema");
         let (source_column_id, path) = schema.field_of_column_id(0).unwrap();
         assert_eq!(source_column_id, 1);

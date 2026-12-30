@@ -451,7 +451,7 @@ impl BlockPruner {
             if let Some(virtual_column_pruner) = virtual_column_pruner {
                 prune_result.virtual_block_meta = virtual_column_pruner
                     .prune_virtual_columns(
-                        &block_meta.virtual_block_meta,
+                        &block_meta.legacy_virtual_block_meta,
                         projected_virtual_schema.as_deref(),
                         Some(&block_meta),
                     )

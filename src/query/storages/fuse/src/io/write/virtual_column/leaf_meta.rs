@@ -18,8 +18,8 @@ use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
 use databend_common_expression::types::NumberScalar;
-use databend_storages_common_table_meta::meta::VirtualLeafMetasV2;
-use databend_storages_common_table_meta::meta::VirtualTypedLeafStatsV2;
+use databend_storages_common_table_meta::meta::VirtualLeafMetas;
+use databend_storages_common_table_meta::meta::VirtualTypedLeafStats;
 use parquet::file::metadata::ParquetMetaData;
 
 /// What the shredder counted for each leaf of a sidecar.
@@ -52,7 +52,7 @@ impl LeafCounts {
 pub(super) fn leaf_metas(
     file_meta: &ParquetMetaData,
     counts: LeafCounts,
-) -> Result<VirtualLeafMetasV2> {
+) -> Result<VirtualLeafMetas> {
     let [row_group] = file_meta.row_groups() else {
         return Err(ErrorCode::ParquetFileInvalid(format!(
             "A virtual column sidecar must have one row group, but has {}",
@@ -89,7 +89,7 @@ pub(super) fn leaf_metas(
         .zip(&lens)
         .zip(starts.iter().skip(1))
         .all(|((start, len), next)| start + len == *next);
-    Ok(VirtualLeafMetasV2 {
+    Ok(VirtualLeafMetas {
         first_offset: starts.first().copied().unwrap_or(0),
         offsets: (!contiguous).then_some(starts),
         lens,
@@ -99,7 +99,7 @@ pub(super) fn leaf_metas(
             .typed_stats
             .into_iter()
             .map(
-                |(leaf, min, max, residual_json_nulls)| VirtualTypedLeafStatsV2 {
+                |(leaf, min, max, residual_json_nulls)| VirtualTypedLeafStats {
                     leaf,
                     min,
                     max,

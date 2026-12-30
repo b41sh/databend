@@ -30,8 +30,8 @@ use jsonb::Number;
 use jsonb::ObjectVisit;
 use jsonb::RawJsonb;
 
-use super::policy::VirtualLayoutPolicyV2;
-use crate::io::write::virtual_column::canonicalize_noncanonical_jsonb;
+use super::policy::VirtualLayoutPolicy;
+use crate::io::write::legacy_virtual_column::canonicalize_noncanonical_jsonb;
 
 pub(super) const ROOT: u32 = 0;
 /// The node of a value whose path is not tracked, because of a limit.
@@ -49,7 +49,7 @@ pub(super) enum ScalarSlot {
     Binary,
     /// `Int64` below zero.
     NegativeInt64,
-    /// `Int64` of zero or more; only typed by `VirtualTypedKindV2::Int64`.
+    /// `Int64` of zero or more; only typed by `VirtualTypedKind::Int64`.
     NonNegativeInt64,
     /// `UInt64` up to `i64::MAX`.
     UInt64,
@@ -199,18 +199,24 @@ impl SourceStats {
     /// counted in its canonical form. A row that is not Jsonb at all is
     /// skipped; a walk that fails midway may have counted part of the row,
     /// which only changes statistics, never stored data.
-    pub(super) fn observe_row(&mut self, bytes: &[u8], weight: u64, policy: &VirtualLayoutPolicyV2) {
+    pub(super) fn observe_row(&mut self, bytes: &[u8], weight: u64, policy: &VirtualLayoutPolicy) {
         self.row += 1;
         let mut visitor = StatsVisitor {
             stats: &mut *self,
             weight,
             policy,
         };
-        if RawJsonb::new(bytes).visit_leaves(ROOT, &mut visitor).is_ok() {
+        if RawJsonb::new(bytes)
+            .visit_leaves(ROOT, &mut visitor)
+            .is_ok()
+        {
             return;
         }
-        let visited = canonicalize_noncanonical_jsonb(bytes)
-            .is_some_and(|canonical| RawJsonb::new(&canonical).visit_leaves(ROOT, &mut visitor).is_ok());
+        let visited = canonicalize_noncanonical_jsonb(bytes).is_some_and(|canonical| {
+            RawJsonb::new(&canonical)
+                .visit_leaves(ROOT, &mut visitor)
+                .is_ok()
+        });
         if !visited {
             self.invalid_rows += weight;
         }
@@ -228,7 +234,7 @@ impl SourceStats {
         steps
     }
 
-    fn child(&mut self, parent: u32, step: StatsStep, policy: &VirtualLayoutPolicyV2) -> u32 {
+    fn child(&mut self, parent: u32, step: StatsStep, policy: &VirtualLayoutPolicy) -> u32 {
         if parent == UNTRACKED {
             return UNTRACKED;
         }
@@ -248,7 +254,9 @@ impl SourceStats {
         let child = self.nodes.len() as u32;
         match &step {
             StatsStep::Field(name) => {
-                self.nodes[parent as usize].fields.insert(name.clone(), child);
+                self.nodes[parent as usize]
+                    .fields
+                    .insert(name.clone(), child);
             }
             StatsStep::ListElement => self.nodes[parent as usize].element = Some(child),
             StatsStep::Root => unreachable!("the root has no parent"),
@@ -276,7 +284,7 @@ impl SourceStats {
 struct StatsVisitor<'s> {
     stats: &'s mut SourceStats,
     weight: u64,
-    policy: &'s VirtualLayoutPolicyV2,
+    policy: &'s VirtualLayoutPolicy,
 }
 
 impl<'a> LeafVisitor<'a> for StatsVisitor<'_> {
@@ -319,7 +327,8 @@ impl<'a> LeafVisitor<'a> for StatsVisitor<'_> {
     }
 
     fn element(&mut self, parent: u32, _index: usize) -> u32 {
-        self.stats.child(parent, StatsStep::ListElement, self.policy)
+        self.stats
+            .child(parent, StatsStep::ListElement, self.policy)
     }
 
     fn leaf(&mut self, node: u32, leaf: Leaf<'a>) {

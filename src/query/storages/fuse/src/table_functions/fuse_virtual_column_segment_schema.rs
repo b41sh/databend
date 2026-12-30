@@ -33,9 +33,9 @@ use databend_common_expression::types::UInt32Type;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 
 use crate::FuseTable;
 use crate::io::SegmentsIO;
@@ -97,7 +97,7 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
                 let virtual_schema =
                     segment
                         .summary
-                        .virtual_segment_schema
+                        .legacy_virtual_segment_schema
                         .as_ref()
                         .map(|schema| {
                             build_segment_schema(
@@ -132,7 +132,7 @@ impl TableMetaFunc for FuseVirtualColumnSegmentSchema {
 }
 
 fn build_segment_schema(
-    schema: &VirtualSegmentSchema,
+    schema: &LegacyVirtualSegmentSchema,
     source_column_names: &HashMap<ColumnId, String>,
     listed_only: bool,
     func_ctx: &FunctionContext,

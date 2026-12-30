@@ -123,7 +123,10 @@ impl TableMetaLocationGenerator {
         let virtual_variant_block_location_prefix = if trimmed_prefix.is_empty() {
             format!("{}/", FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX)
         } else {
-            format!("{}/{}/", trimmed_prefix, FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX)
+            format!(
+                "{}/{}/",
+                trimmed_prefix, FUSE_TBL_VIRTUAL_VARIANT_BLOCK_PREFIX
+            )
         };
         let segment_statistics_location_prefix =
             format!("{}/{}/", prefix, FUSE_TBL_SEGMENT_STATISTICS_PREFIX);

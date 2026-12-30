@@ -22,22 +22,22 @@ use databend_common_expression::BlockEntry;
 use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableSchemaRef;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 
 use super::layout::SelectedShape;
 use super::layout::build_layout;
-use super::policy::VirtualLayoutPolicyV2;
+use super::policy::VirtualLayoutPolicy;
 use super::statistics::ROOT;
 use super::statistics::ScalarSlot;
 use super::statistics::SourceStats;
 use super::statistics::StatsNode;
 use super::statistics::StatsStep;
-use crate::io::VirtualColumnLayoutPlanner;
-use crate::io::write::virtual_column::extract_variant_fields;
-use crate::io::write::virtual_column::fast_variant_column;
+use crate::io::LegacyVirtualColumnLayoutPlanner;
+use crate::io::write::legacy_virtual_column::extract_variant_fields;
+use crate::io::write::legacy_virtual_column::fast_variant_column;
 
 /// Plans the shredded layout of a segment from samples of its blocks.
 ///
@@ -50,16 +50,16 @@ use crate::io::write::virtual_column::fast_variant_column;
 ///
 /// The layout depends on the values observed, not on the order of the
 /// blocks or of the rows.
-pub struct VirtualColumnLayoutPlannerV2 {
-    policy: VirtualLayoutPolicyV2,
+pub struct VirtualColumnLayoutPlanner {
+    policy: VirtualLayoutPolicy,
     sources: Vec<SourceStats>,
     total_rows: u64,
 }
 
-impl VirtualColumnLayoutPlannerV2 {
+impl VirtualColumnLayoutPlanner {
     /// `schema` is the schema of the blocks given to [`Self::add_block`]; its
     /// Variant columns are the sources.
-    pub fn try_create(schema: TableSchemaRef, policy: VirtualLayoutPolicyV2) -> Result<Self> {
+    pub fn try_create(schema: TableSchemaRef, policy: VirtualLayoutPolicy) -> Result<Self> {
         let (fields, offsets) = extract_variant_fields(&schema);
         if fields.is_empty() {
             return Err(ErrorCode::VirtualColumnError(
@@ -127,7 +127,7 @@ impl VirtualColumnLayoutPlannerV2 {
     /// Only rank sampled object leaves with persisted frequencies. The legacy
     /// path counter doesn't describe kinds, arrays, or root scalars. Scale into
     /// the sample's row domain so those candidates remain comparable.
-    pub(crate) fn apply_path_counts(&mut self, paths: &VirtualColumnLayoutPlanner) {
+    pub(crate) fn apply_path_counts(&mut self, paths: &LegacyVirtualColumnLayoutPlanner) {
         let Some((counts, rows)) = paths.complete_counts() else {
             return;
         };
@@ -161,7 +161,7 @@ impl VirtualColumnLayoutPlannerV2 {
 
     /// The layout of the selected paths, or `None` if no path is worth
     /// shredding.
-    pub fn build(self) -> Result<Option<VirtualLayoutV2>> {
+    pub fn build(self) -> Result<Option<VirtualLayout>> {
         if self.total_rows == 0 {
             return Ok(None);
         }
@@ -253,7 +253,7 @@ impl VirtualColumnLayoutPlannerV2 {
 struct Candidate {
     source: usize,
     node: u32,
-    kind: VirtualTypedKindV2,
+    kind: VirtualTypedKind,
     count: u64,
     rows: u64,
 }
@@ -316,47 +316,41 @@ fn new_ancestors_of(
 /// parsed, `Int64` takes every Int64, and `UInt64` only small UInt64 values.
 /// On a tie the narrower kind is chosen. Decimals are counted per stored
 /// width and scale, and TimestampTz values per offset.
-fn choose_kind(stats: &StatsNode) -> Option<(VirtualTypedKindV2, u64)> {
+fn choose_kind(stats: &StatsNode) -> Option<(VirtualTypedKind, u64)> {
     let negative = stats.scalar(ScalarSlot::NegativeInt64);
     let non_negative = stats.scalar(ScalarSlot::NonNegativeInt64);
     let unsigned = stats.scalar(ScalarSlot::UInt64);
 
     // In order of preference on a tie.
     let mut kinds = vec![
-        (VirtualTypedKindV2::UInt64, unsigned),
-        (VirtualTypedKindV2::Int64, negative + non_negative),
-        (VirtualTypedKindV2::Integer, negative + unsigned),
+        (VirtualTypedKind::UInt64, unsigned),
+        (VirtualTypedKind::Int64, negative + non_negative),
+        (VirtualTypedKind::Integer, negative + unsigned),
+        (VirtualTypedKind::Boolean, stats.scalar(ScalarSlot::Boolean)),
+        (VirtualTypedKind::String, stats.scalar(ScalarSlot::String)),
+        (VirtualTypedKind::Binary, stats.scalar(ScalarSlot::Binary)),
+        (VirtualTypedKind::Float64, stats.scalar(ScalarSlot::Float64)),
+        (VirtualTypedKind::Date, stats.scalar(ScalarSlot::Date)),
         (
-            VirtualTypedKindV2::Boolean,
-            stats.scalar(ScalarSlot::Boolean),
-        ),
-        (VirtualTypedKindV2::String, stats.scalar(ScalarSlot::String)),
-        (VirtualTypedKindV2::Binary, stats.scalar(ScalarSlot::Binary)),
-        (
-            VirtualTypedKindV2::Float64,
-            stats.scalar(ScalarSlot::Float64),
-        ),
-        (VirtualTypedKindV2::Date, stats.scalar(ScalarSlot::Date)),
-        (
-            VirtualTypedKindV2::Timestamp,
+            VirtualTypedKind::Timestamp,
             stats.scalar(ScalarSlot::Timestamp),
         ),
         (
-            VirtualTypedKindV2::TimestampNtz,
+            VirtualTypedKind::TimestampNtz,
             stats.scalar(ScalarSlot::TimestampNtz),
         ),
     ];
     if let Some((scale, count)) = stats.decimal64.best() {
-        kinds.push((VirtualTypedKindV2::Decimal64 { scale }, count));
+        kinds.push((VirtualTypedKind::Decimal64 { scale }, count));
     }
     if let Some((scale, count)) = stats.decimal128.best() {
-        kinds.push((VirtualTypedKindV2::Decimal128 { scale }, count));
+        kinds.push((VirtualTypedKind::Decimal128 { scale }, count));
     }
     if let Some((offset, count)) = stats.timestamp_tz.best() {
-        kinds.push((VirtualTypedKindV2::TimestampTz { offset }, count));
+        kinds.push((VirtualTypedKind::TimestampTz { offset }, count));
     }
 
-    let mut best: Option<(VirtualTypedKindV2, u64)> = None;
+    let mut best: Option<(VirtualTypedKind, u64)> = None;
     for (kind, count) in kinds {
         if count > best.as_ref().map_or(0, |(_, best)| *best) {
             best = Some((kind, count));

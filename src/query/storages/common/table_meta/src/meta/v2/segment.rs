@@ -54,8 +54,8 @@ use crate::meta::StatisticsOfVectorColumns;
 use crate::meta::VectorColumnStatistics;
 use crate::meta::VectorDistanceType;
 use crate::meta::Versioned;
-use crate::meta::VirtualBlockMetaV2;
-use crate::meta::VirtualLayoutV2;
+use crate::meta::VirtualBlockMeta;
+use crate::meta::VirtualLayout;
 use crate::meta::pack_vector_statistics;
 use crate::meta::v0;
 use crate::meta::v1;
@@ -73,10 +73,10 @@ pub struct SegmentInfo {
 }
 
 impl Statistics {
-    pub fn virtual_layout_for_block(&self, block: &BlockMeta) -> Option<&VirtualLayoutV2> {
-        self.virtual_layouts_v2
+    pub fn virtual_layout_for_block(&self, block: &BlockMeta) -> Option<&VirtualLayout> {
+        self.virtual_layouts
             .as_ref()?
-            .layout(block.virtual_block_meta_v2.as_ref()?.layout_index)
+            .layout(block.virtual_block_meta.as_ref()?.layout_index)
     }
 }
 
@@ -114,7 +114,7 @@ const VIRTUAL_COLUMN_EXTENDED_TYPE: u8 = u8::MAX;
 
 /// Physical data type of a materialized virtual column.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, FrozenAPI)]
-pub enum VirtualColumnPhysicalType {
+pub enum LegacyVirtualColumnPhysicalType {
     Jsonb,
     Boolean,
     Number(NumberDataType),
@@ -125,10 +125,10 @@ pub enum VirtualColumnPhysicalType {
     Timestamp,
     TimestampTz,
     Interval,
-    Array(Box<VirtualColumnPhysicalType>),
+    Array(Box<LegacyVirtualColumnPhysicalType>),
 }
 
-impl VirtualColumnPhysicalType {
+impl LegacyVirtualColumnPhysicalType {
     pub fn try_from_data_type(
         data_type: &databend_common_expression::types::DataType,
     ) -> Result<Self> {
@@ -197,7 +197,7 @@ impl VirtualColumnPhysicalType {
 /// Virtual column is the internal field values extracted from variant type values,
 /// used to speed up the reading of internal fields of variant data.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
-pub struct VirtualColumnMeta {
+pub struct LegacyVirtualColumnMeta {
     /// where the data of column start
     pub offset: u64,
     /// the length of the column
@@ -230,12 +230,12 @@ pub struct VirtualColumnMeta {
     /// the `data_type` code, such as Decimal with precision and scale.
     /// Simple types continue to use `data_type` and leave this field as `None`.
     #[serde(default)]
-    pub extended_physical_type: Option<VirtualColumnPhysicalType>,
+    pub extended_physical_type: Option<LegacyVirtualColumnPhysicalType>,
     /// virtual column statistics.
     pub column_stat: Option<ColumnStatistics>,
 }
 
-impl VirtualColumnMeta {
+impl LegacyVirtualColumnMeta {
     pub fn total_rows(&self) -> usize {
         self.num_values as usize
     }
@@ -249,30 +249,46 @@ impl VirtualColumnMeta {
         TableDataType::Nullable(Box::new(data_type))
     }
 
-    pub fn physical_type(&self) -> VirtualColumnPhysicalType {
+    pub fn physical_type(&self) -> LegacyVirtualColumnPhysicalType {
         match self.data_type {
-            VIRTUAL_COLUMN_JSONB_TYPE => VirtualColumnPhysicalType::Jsonb,
-            VIRTUAL_COLUMN_BOOL_TYPE => VirtualColumnPhysicalType::Boolean,
-            VIRTUAL_COLUMN_UINT64_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::UInt64),
-            VIRTUAL_COLUMN_UINT8_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::UInt8),
-            VIRTUAL_COLUMN_UINT16_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::UInt16),
-            VIRTUAL_COLUMN_UINT32_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::UInt32),
-            VIRTUAL_COLUMN_INT64_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::Int64),
-            VIRTUAL_COLUMN_INT8_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::Int8),
-            VIRTUAL_COLUMN_INT16_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::Int16),
-            VIRTUAL_COLUMN_INT32_TYPE => VirtualColumnPhysicalType::Number(NumberDataType::Int32),
+            VIRTUAL_COLUMN_JSONB_TYPE => LegacyVirtualColumnPhysicalType::Jsonb,
+            VIRTUAL_COLUMN_BOOL_TYPE => LegacyVirtualColumnPhysicalType::Boolean,
+            VIRTUAL_COLUMN_UINT64_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+            }
+            VIRTUAL_COLUMN_UINT8_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt8)
+            }
+            VIRTUAL_COLUMN_UINT16_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt16)
+            }
+            VIRTUAL_COLUMN_UINT32_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt32)
+            }
+            VIRTUAL_COLUMN_INT64_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int64)
+            }
+            VIRTUAL_COLUMN_INT8_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int8)
+            }
+            VIRTUAL_COLUMN_INT16_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int16)
+            }
+            VIRTUAL_COLUMN_INT32_TYPE => {
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int32)
+            }
             VIRTUAL_COLUMN_FLOAT64_TYPE => {
-                VirtualColumnPhysicalType::Number(NumberDataType::Float64)
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Float64)
             }
             VIRTUAL_COLUMN_FLOAT32_TYPE => {
-                VirtualColumnPhysicalType::Number(NumberDataType::Float32)
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Float32)
             }
-            VIRTUAL_COLUMN_STRING_TYPE => VirtualColumnPhysicalType::String,
-            VIRTUAL_COLUMN_BINARY_TYPE => VirtualColumnPhysicalType::Binary,
-            VIRTUAL_COLUMN_DATE_TYPE => VirtualColumnPhysicalType::Date,
-            VIRTUAL_COLUMN_TIMESTAMP_TYPE => VirtualColumnPhysicalType::Timestamp,
-            VIRTUAL_COLUMN_TIMESTAMP_TZ_TYPE => VirtualColumnPhysicalType::TimestampTz,
-            VIRTUAL_COLUMN_INTERVAL_TYPE => VirtualColumnPhysicalType::Interval,
+            VIRTUAL_COLUMN_STRING_TYPE => LegacyVirtualColumnPhysicalType::String,
+            VIRTUAL_COLUMN_BINARY_TYPE => LegacyVirtualColumnPhysicalType::Binary,
+            VIRTUAL_COLUMN_DATE_TYPE => LegacyVirtualColumnPhysicalType::Date,
+            VIRTUAL_COLUMN_TIMESTAMP_TYPE => LegacyVirtualColumnPhysicalType::Timestamp,
+            VIRTUAL_COLUMN_TIMESTAMP_TZ_TYPE => LegacyVirtualColumnPhysicalType::TimestampTz,
+            VIRTUAL_COLUMN_INTERVAL_TYPE => LegacyVirtualColumnPhysicalType::Interval,
             VIRTUAL_COLUMN_EXTENDED_TYPE => self
                 .extended_physical_type
                 .clone()
@@ -284,12 +300,12 @@ impl VirtualColumnMeta {
 
 /// Retained path frequencies for one source variant column in a block.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
-pub struct VirtualColumnPathStatistics {
+pub struct LegacyVirtualColumnPathStatistics {
     /// `(segment-local virtual path id, saturated value_count)` pairs.
     pub path_counts: Vec<(ColumnId, u32)>,
     /// Whether every observed non-direct path for this source is represented in
     /// `path_counts`. Direct paths are intentionally represented only by
-    /// `VirtualBlockMeta.virtual_column_metas`; false means producer-side
+    /// `LegacyVirtualBlockMeta.virtual_column_metas`; false means producer-side
     /// truncation omitted some non-direct paths.
     pub path_statistics_complete: bool,
 }
@@ -297,7 +313,7 @@ pub struct VirtualColumnPathStatistics {
 /// Path frequencies for one source variant column before segment-local path ids
 /// are assigned. Each pair is `(canonical_path, saturated value_count)`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DraftVirtualColumnPathStatistics {
+pub struct DraftLegacyVirtualColumnPathStatistics {
     pub path_counts: Vec<(String, u32)>,
     /// Whether every observed non-direct path for this source is represented in
     /// `path_counts`. Direct paths are intentionally represented only by draft
@@ -307,11 +323,11 @@ pub struct DraftVirtualColumnPathStatistics {
 
 /// The block meta of virtual columns.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, FrozenAPI)]
-pub struct VirtualBlockMeta {
+pub struct LegacyVirtualBlockMeta {
     /// Segment-local direct virtual column metadata. Simple physical types use
-    /// the legacy `VirtualColumnMeta.data_type` code; extended types are stored
-    /// in `VirtualColumnMeta.extended_physical_type`.
-    pub virtual_column_metas: HashMap<ColumnId, VirtualColumnMeta>,
+    /// the legacy `LegacyVirtualColumnMeta.data_type` code; extended types are stored
+    /// in `LegacyVirtualColumnMeta.extended_physical_type`.
+    pub virtual_column_metas: HashMap<ColumnId, LegacyVirtualColumnMeta>,
     /// The file size of virtual columns.
     pub virtual_column_size: u64,
     /// The file location of virtual columns.
@@ -325,18 +341,18 @@ pub struct VirtualBlockMeta {
 
 /// The draft column meta of virtual columns, virtual ColumnId is not set.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DraftVirtualColumnMeta {
+pub struct DraftLegacyVirtualColumnMeta {
     pub source_column_id: ColumnId,
     pub name: String,
-    pub data_type: VirtualColumnPhysicalType,
-    pub column_meta: VirtualColumnMeta,
+    pub data_type: LegacyVirtualColumnPhysicalType,
+    pub column_meta: LegacyVirtualColumnMeta,
 }
 
 /// Draft metadata for a generated virtual-column sidecar.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct DraftVirtualColumnBlockMeta {
+pub struct DraftLegacyVirtualBlockMeta {
     /// The draft virtual column metas; segment-local virtual ColumnIds are not assigned yet.
-    pub virtual_column_metas: Vec<DraftVirtualColumnMeta>,
+    pub virtual_column_metas: Vec<DraftLegacyVirtualColumnMeta>,
     /// Whether every path physically present in the sidecar is represented by
     /// `virtual_column_metas`; false means the sidecar also contains shared paths.
     pub virtual_columns_complete: bool,
@@ -350,9 +366,9 @@ pub struct DraftVirtualColumnBlockMeta {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct DraftVirtualBlockMeta {
     /// In-flight only: the destination segment assigns the final layout index.
-    pub shredded: Option<Box<(VirtualBlockMetaV2, Arc<VirtualLayoutV2>)>>,
-    pub virtual_columns: Option<DraftVirtualColumnBlockMeta>,
-    pub path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+    pub shredded: Option<Box<(VirtualBlockMeta, Arc<VirtualLayout>)>>,
+    pub virtual_columns: Option<DraftLegacyVirtualBlockMeta>,
+    pub path_statistics: Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>>,
 }
 
 impl DraftVirtualBlockMeta {
@@ -493,23 +509,25 @@ pub struct BlockMeta {
         deserialize_with = "deserialize_vector_stats"
     )]
     pub packed_vector_stats: Option<PackedStatisticsOfVectorColumns>,
-    /// The block meta of virtual columns.
-    pub virtual_block_meta: Option<VirtualBlockMeta>,
+    /// The legacy sidecar of direct and shared virtual columns.
+    #[serde(rename = "virtual_block_meta")]
+    pub legacy_virtual_block_meta: Option<LegacyVirtualBlockMeta>,
     /// Block-local JSON path statistics keyed by source Variant column id.
-    #[serde(default)]
-    pub virtual_path_statistics: Option<HashMap<ColumnId, VirtualColumnPathStatistics>>,
+    #[serde(default, rename = "virtual_path_statistics")]
+    pub legacy_virtual_path_statistics:
+        Option<HashMap<ColumnId, LegacyVirtualColumnPathStatistics>>,
     /// Shredded Parquet Variant sidecar. Its layout is in the segment summary's
-    /// `virtual_layouts_v2`. Independent of `virtual_block_meta`.
-    #[serde(default)]
-    pub virtual_block_meta_v2: Option<VirtualBlockMetaV2>,
+    /// `virtual_layouts`. Independent of `legacy_virtual_block_meta`.
+    #[serde(default, rename = "virtual_block_meta_v2")]
+    pub virtual_block_meta: Option<VirtualBlockMeta>,
     /// A `REFRESH VIRTUAL COLUMN` planned the shredded layout of the block
     /// from samples of its segment and found nothing worth shredding, so the
     /// block has no shredded sidecar. Later refreshes skip the block until
     /// `OVERWRITE` plans again. Never set together with
-    /// `virtual_block_meta_v2`, and cleared when a Variant column of the
+    /// `virtual_block_meta`, and cleared when a Variant column of the
     /// block is rewritten.
-    #[serde(default)]
-    pub virtual_layout_v2_empty: bool,
+    #[serde(default, rename = "virtual_layout_v2_empty")]
+    pub virtual_layout_empty: bool,
     /// Group files of a split block. Empty for a legacy block, whose columns all live in the
     /// file at `location`.
     ///
@@ -533,7 +551,7 @@ pub struct BlockMeta {
 impl BlockMeta {
     /// Count both files on blocks written before a format migration completed.
     pub fn virtual_column_size(&self) -> Option<u64> {
-        match (&self.virtual_block_meta, &self.virtual_block_meta_v2) {
+        match (&self.legacy_virtual_block_meta, &self.virtual_block_meta) {
             (None, None) => None,
             (legacy, variant) => Some(
                 legacy.as_ref().map_or(0, |m| m.virtual_column_size)
@@ -544,10 +562,10 @@ impl BlockMeta {
 
     /// All referenced sidecars, including the format not selected by the reader.
     pub fn virtual_column_locations(&self) -> impl Iterator<Item = &str> {
-        self.virtual_block_meta
+        self.legacy_virtual_block_meta
             .iter()
             .map(|m| &m.virtual_location.0)
-            .chain(self.virtual_block_meta_v2.iter().map(|m| &m.location.0))
+            .chain(self.virtual_block_meta.iter().map(|m| &m.location.0))
             .map(|path| path.trim_start_matches('/'))
             .filter(|path| !path.is_empty())
     }
@@ -570,7 +588,7 @@ impl BlockMeta {
         spatial_index_size: Option<u64>,
         spatial_index_location: Option<Location>,
         spatial_stats: Option<HashMap<ColumnId, SpatialStatistics>>,
-        virtual_block_meta: Option<VirtualBlockMeta>,
+        legacy_virtual_block_meta: Option<LegacyVirtualBlockMeta>,
         compression: Compression,
         create_on: Option<DateTime<Utc>>,
     ) -> Self {
@@ -596,11 +614,11 @@ impl BlockMeta {
             spatial_stats,
             vector_stats: None,
             packed_vector_stats: None,
-            virtual_path_statistics: None,
-            virtual_block_meta_v2: None,
-            virtual_layout_v2_empty: false,
+            legacy_virtual_path_statistics: None,
+            virtual_block_meta: None,
+            virtual_layout_empty: false,
             column_groups: Vec::new(),
-            virtual_block_meta,
+            legacy_virtual_block_meta,
             compression,
             create_on,
         }
@@ -694,15 +712,18 @@ impl BlockMeta {
 
     /// Unified 4-state view over persisted virtual-column metadata.
     #[inline]
-    pub fn virtual_state(&self) -> BlockVirtualState<'_> {
-        match (&self.virtual_block_meta, &self.virtual_path_statistics) {
-            (Some(meta), path_statistics) => BlockVirtualState::Sidecar {
+    pub fn legacy_virtual_state(&self) -> LegacyBlockVirtualState<'_> {
+        match (
+            &self.legacy_virtual_block_meta,
+            &self.legacy_virtual_path_statistics,
+        ) {
+            (Some(meta), path_statistics) => LegacyBlockVirtualState::Sidecar {
                 meta,
                 path_statistics: path_statistics.as_ref(),
             },
-            (None, Some(stats)) if stats.is_empty() => BlockVirtualState::EmptyPaths,
-            (None, Some(stats)) => BlockVirtualState::PathStatsOnly(stats),
-            (None, None) => BlockVirtualState::Uninspected,
+            (None, Some(stats)) if stats.is_empty() => LegacyBlockVirtualState::EmptyPaths,
+            (None, Some(stats)) => LegacyBlockVirtualState::PathStatsOnly(stats),
+            (None, None) => LegacyBlockVirtualState::Uninspected,
         }
     }
 
@@ -710,7 +731,10 @@ impl BlockMeta {
     /// and confirmed to contain zero extractable JSON object paths (`S1`).
     #[inline]
     pub fn has_authoritative_empty_virtual_paths(&self) -> bool {
-        matches!(self.virtual_state(), BlockVirtualState::EmptyPaths)
+        matches!(
+            self.legacy_virtual_state(),
+            LegacyBlockVirtualState::EmptyPaths
+        )
     }
 
     /// Clears persisted virtual sidecar and path statistics when any rewritten
@@ -727,41 +751,41 @@ impl BlockMeta {
                     .any(|id| rewritten_leaf_ids.contains(id))
         });
         if touches_variant {
+            self.legacy_virtual_block_meta = None;
+            self.legacy_virtual_path_statistics = None;
             self.virtual_block_meta = None;
-            self.virtual_path_statistics = None;
-            self.virtual_block_meta_v2 = None;
-            self.virtual_layout_v2_empty = false;
+            self.virtual_layout_empty = false;
         }
         touches_variant
     }
 
     /// Draft path statistics to carry over when a block is patched in place without
-    /// re-running `VirtualColumnBuilder` (preserves `S1` when no `Variant` column changed).
+    /// re-running `LegacyVirtualColumnBuilder` (preserves `S1` when no `Variant` column changed).
     #[inline]
     pub fn retained_empty_draft_path_statistics(
         &self,
         touches_variant: bool,
         virtual_enabled: bool,
-    ) -> Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>> {
+    ) -> Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>> {
         (virtual_enabled && !touches_variant && self.has_authoritative_empty_virtual_paths())
             .then(HashMap::new)
     }
 }
 
 /// Logical 4-state view over a block's persisted virtual-column metadata
-/// (`virtual_block_meta` + `virtual_path_statistics`).
+/// (`legacy_virtual_block_meta` + `legacy_virtual_path_statistics`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockVirtualState<'a> {
+pub enum LegacyBlockVirtualState<'a> {
     /// `S0`: Never inspected for virtual paths (both fields `None`).
     Uninspected,
     /// `S1`: Authoritatively scanned and confirmed to contain zero extractable JSON object paths.
     EmptyPaths,
     /// `S2`: Path statistics collected on write, without a materialized sidecar.
-    PathStatsOnly(&'a HashMap<ColumnId, VirtualColumnPathStatistics>),
-    /// `S3`: Carries a sidecar reference (`virtual_block_meta`), with optional path statistics.
+    PathStatsOnly(&'a HashMap<ColumnId, LegacyVirtualColumnPathStatistics>),
+    /// `S3`: Carries a sidecar reference (`legacy_virtual_block_meta`), with optional path statistics.
     Sidecar {
-        meta: &'a VirtualBlockMeta,
-        path_statistics: Option<&'a HashMap<ColumnId, VirtualColumnPathStatistics>>,
+        meta: &'a LegacyVirtualBlockMeta,
+        path_statistics: Option<&'a HashMap<ColumnId, LegacyVirtualColumnPathStatistics>>,
     },
 }
 
@@ -892,11 +916,11 @@ impl BlockMeta {
             spatial_stats: None,
             vector_stats: None,
             packed_vector_stats: None,
-            virtual_path_statistics: None,
-            virtual_block_meta_v2: None,
-            virtual_layout_v2_empty: false,
-            column_groups: Vec::new(),
+            legacy_virtual_path_statistics: None,
             virtual_block_meta: None,
+            virtual_layout_empty: false,
+            column_groups: Vec::new(),
+            legacy_virtual_block_meta: None,
             create_on: None,
             ngram_filter_index_size: None,
         }
@@ -932,11 +956,11 @@ impl BlockMeta {
             spatial_stats: None,
             vector_stats: None,
             packed_vector_stats: None,
-            virtual_path_statistics: None,
-            virtual_block_meta_v2: None,
-            virtual_layout_v2_empty: false,
-            column_groups: Vec::new(),
+            legacy_virtual_path_statistics: None,
             virtual_block_meta: None,
+            virtual_layout_empty: false,
+            column_groups: Vec::new(),
+            legacy_virtual_block_meta: None,
             create_on: None,
             ngram_filter_index_size: None,
         }
@@ -1017,15 +1041,21 @@ mod tests {
             Compression::Lz4,
             None,
         );
-        assert_eq!(bm.virtual_state(), BlockVirtualState::Uninspected);
+        assert_eq!(
+            bm.legacy_virtual_state(),
+            LegacyBlockVirtualState::Uninspected
+        );
         assert!(!bm.has_authoritative_empty_virtual_paths());
         assert!(
             bm.retained_empty_draft_path_statistics(false, true)
                 .is_none()
         );
 
-        bm.virtual_path_statistics = Some(HashMap::new());
-        assert_eq!(bm.virtual_state(), BlockVirtualState::EmptyPaths);
+        bm.legacy_virtual_path_statistics = Some(HashMap::new());
+        assert_eq!(
+            bm.legacy_virtual_state(),
+            LegacyBlockVirtualState::EmptyPaths
+        );
         assert!(bm.has_authoritative_empty_virtual_paths());
         assert_eq!(
             bm.retained_empty_draft_path_statistics(false, true),
@@ -1049,12 +1079,18 @@ mod tests {
         assert!(
             !bm.invalidate_virtual_metadata_if_variant_rewritten(&schema, &HashSet::from([tag_id]))
         );
-        assert_eq!(bm.virtual_state(), BlockVirtualState::EmptyPaths);
+        assert_eq!(
+            bm.legacy_virtual_state(),
+            LegacyBlockVirtualState::EmptyPaths
+        );
 
         assert!(bm.invalidate_virtual_metadata_if_variant_rewritten(
             &schema,
             &HashSet::from([payload_id]),
         ));
-        assert_eq!(bm.virtual_state(), BlockVirtualState::Uninspected);
+        assert_eq!(
+            bm.legacy_virtual_state(),
+            LegacyBlockVirtualState::Uninspected
+        );
     }
 }

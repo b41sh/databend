@@ -45,8 +45,8 @@ use databend_common_expression::types::NumberScalar;
 use databend_common_expression::types::number::F64;
 use databend_common_storage::MetaHLL;
 use databend_storages_common_blocks::high_cardinality;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 use jsonb::LeafSpan;
 
 use super::leaf_tape::LeafTape;
@@ -153,7 +153,7 @@ enum ScalarValues {
 /// The `typed_value` leaf of a scalar node.
 #[derive(Debug)]
 pub(super) struct ScalarColumn {
-    kind: VirtualTypedKindV2,
+    kind: VirtualTypedKind,
     values: ScalarValues,
     /// Unused by `Bytes`, which has its own.
     validity: BooleanBufferBuilder,
@@ -161,22 +161,22 @@ pub(super) struct ScalarColumn {
 }
 
 impl ScalarColumn {
-    fn new(kind: VirtualTypedKindV2) -> Self {
+    fn new(kind: VirtualTypedKind) -> Self {
         let values = match kind {
-            VirtualTypedKindV2::Boolean => ScalarValues::Boolean(BooleanBufferBuilder::new(0)),
-            VirtualTypedKindV2::String | VirtualTypedKindV2::Binary => {
+            VirtualTypedKind::Boolean => ScalarValues::Boolean(BooleanBufferBuilder::new(0)),
+            VirtualTypedKind::String | VirtualTypedKind::Binary => {
                 ScalarValues::Bytes(Box::default())
             }
-            VirtualTypedKindV2::Date => ScalarValues::Int32(Vec::new()),
-            VirtualTypedKindV2::Integer
-            | VirtualTypedKindV2::Int64
-            | VirtualTypedKindV2::UInt64
-            | VirtualTypedKindV2::Decimal64 { .. }
-            | VirtualTypedKindV2::Timestamp
-            | VirtualTypedKindV2::TimestampNtz
-            | VirtualTypedKindV2::TimestampTz { .. } => ScalarValues::Int64(Vec::new()),
-            VirtualTypedKindV2::Decimal128 { .. } => ScalarValues::Int128(Vec::new()),
-            VirtualTypedKindV2::Float64 => ScalarValues::Float64(Vec::new()),
+            VirtualTypedKind::Date => ScalarValues::Int32(Vec::new()),
+            VirtualTypedKind::Integer
+            | VirtualTypedKind::Int64
+            | VirtualTypedKind::UInt64
+            | VirtualTypedKind::Decimal64 { .. }
+            | VirtualTypedKind::Timestamp
+            | VirtualTypedKind::TimestampNtz
+            | VirtualTypedKind::TimestampTz { .. } => ScalarValues::Int64(Vec::new()),
+            VirtualTypedKind::Decimal128 { .. } => ScalarValues::Int128(Vec::new()),
+            VirtualTypedKind::Float64 => ScalarValues::Float64(Vec::new()),
         };
         Self {
             kind,
@@ -311,8 +311,8 @@ impl ScalarColumn {
         }
         let valid = |index: usize| self.validity.get_bit(index);
         match (&self.kind, &self.values) {
-            (VirtualTypedKindV2::String, ScalarValues::Bytes(values)) => values.string_bounds(),
-            (VirtualTypedKindV2::Boolean, ScalarValues::Boolean(values)) => {
+            (VirtualTypedKind::String, ScalarValues::Bytes(values)) => values.string_bounds(),
+            (VirtualTypedKind::Boolean, ScalarValues::Boolean(values)) => {
                 let (min, max) = bounds(
                     (0..values.len())
                         .filter(|i| valid(*i))
@@ -320,28 +320,26 @@ impl ScalarColumn {
                 )?;
                 Some((Scalar::Boolean(min), Scalar::Boolean(max)))
             }
-            (VirtualTypedKindV2::Date, ScalarValues::Int32(values)) => {
+            (VirtualTypedKind::Date, ScalarValues::Int32(values)) => {
                 let (min, max) = bounds(valid_values(values, valid))?;
                 Some((Scalar::Date(min), Scalar::Date(max)))
             }
             (kind, ScalarValues::Int64(values)) => {
                 let (min, max) = bounds(valid_values(values, valid))?;
                 let scalar = |value: i64| match kind {
-                    VirtualTypedKindV2::Integer
-                    | VirtualTypedKindV2::Int64
-                    | VirtualTypedKindV2::UInt64 => {
-                        Some(Scalar::Number(NumberScalar::Int64(value)))
-                    }
-                    VirtualTypedKindV2::Decimal64 { scale } => Some(Scalar::Decimal(
+                    VirtualTypedKind::Integer
+                    | VirtualTypedKind::Int64
+                    | VirtualTypedKind::UInt64 => Some(Scalar::Number(NumberScalar::Int64(value))),
+                    VirtualTypedKind::Decimal64 { scale } => Some(Scalar::Decimal(
                         DecimalScalar::Decimal64(value, DecimalSize::new_unchecked(18, *scale)),
                     )),
-                    VirtualTypedKindV2::Timestamp => Some(Scalar::Timestamp(value)),
-                    VirtualTypedKindV2::TimestampNtz => Some(Scalar::TimestampNtz(value)),
+                    VirtualTypedKind::Timestamp => Some(Scalar::Timestamp(value)),
+                    VirtualTypedKind::TimestampNtz => Some(Scalar::TimestampNtz(value)),
                     _ => None,
                 };
                 Some((scalar(min)?, scalar(max)?))
             }
-            (VirtualTypedKindV2::Decimal128 { scale }, ScalarValues::Int128(values)) => {
+            (VirtualTypedKind::Decimal128 { scale }, ScalarValues::Int128(values)) => {
                 let (min, max) = bounds(valid_values(values, valid))?;
                 let size = DecimalSize::new_unchecked(38, *scale);
                 Some((
@@ -349,7 +347,7 @@ impl ScalarColumn {
                     Scalar::Decimal(DecimalScalar::Decimal128(max, size)),
                 ))
             }
-            (VirtualTypedKindV2::Float64, ScalarValues::Float64(values)) => {
+            (VirtualTypedKind::Float64, ScalarValues::Float64(values)) => {
                 let values = valid_values(values, valid).map(F64::from);
                 let (min, max) = bounds(values)?;
                 Some((
@@ -406,15 +404,13 @@ pub(super) struct NodeColumns {
 }
 
 impl NodeColumns {
-    pub(super) fn new(shape: &VirtualNodeShapeV2) -> Self {
+    pub(super) fn new(shape: &VirtualNodeShape) -> Self {
         let typed = match shape {
-            VirtualNodeShapeV2::Scalar(kind) => {
-                TypedColumns::Scalar(ScalarColumn::new(kind.clone()))
-            }
-            VirtualNodeShapeV2::Object => TypedColumns::Object {
+            VirtualNodeShape::Scalar(kind) => TypedColumns::Scalar(ScalarColumn::new(kind.clone())),
+            VirtualNodeShape::Object => TypedColumns::Object {
                 validity: BooleanBufferBuilder::new(0),
             },
-            VirtualNodeShapeV2::List => TypedColumns::List {
+            VirtualNodeShape::List => TypedColumns::List {
                 validity: BooleanBufferBuilder::new(0),
                 offsets: vec![0],
             },
@@ -543,7 +539,7 @@ pub(super) fn finish_nulls(validity: &mut BooleanBufferBuilder) -> Option<NullBu
 #[test]
 fn dictionary_cardinality_ignores_missing_rows() {
     let mut strings = BytesColumn::new();
-    let mut integers = ScalarColumn::new(VirtualTypedKindV2::Int64);
+    let mut integers = ScalarColumn::new(VirtualTypedKind::Int64);
     for _ in 0..4096 {
         strings.push_null();
         integers.push_null();

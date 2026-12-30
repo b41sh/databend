@@ -41,7 +41,7 @@ use crate::meta::Location;
 use crate::meta::PackedStatisticsOfVectorColumns;
 use crate::meta::RawBlockHLL;
 use crate::meta::StatisticsOfVectorColumns;
-use crate::meta::VirtualSegmentLayoutsV2;
+use crate::meta::VirtualSegmentLayouts;
 use crate::meta::supported_stat_type;
 use crate::meta::v0;
 
@@ -393,7 +393,7 @@ pub fn pack_vector_statistics(
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]
-pub struct VirtualSegmentPath {
+pub struct LegacyVirtualSegmentPath {
     /// Canonical JSON path, e.g. `user.name`, `users[0].id`, `user.'a.b'`.
     pub path: String,
     /// Segment-local identity assigned to every retained path, regardless of
@@ -403,18 +403,18 @@ pub struct VirtualSegmentPath {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]
-pub struct VirtualSegmentColumnPath {
+pub struct LegacyVirtualSegmentColumnPath {
     pub source_column_id: ColumnId,
-    pub paths: Vec<VirtualSegmentPath>,
+    pub paths: Vec<LegacyVirtualSegmentPath>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, FrozenAPI)]
-pub struct VirtualSegmentSchema {
+pub struct LegacyVirtualSegmentSchema {
     /// Grouped by `source_column_id` and sorted by canonical path.
-    pub column_paths: Vec<VirtualSegmentColumnPath>,
+    pub column_paths: Vec<LegacyVirtualSegmentColumnPath>,
 }
 
-impl VirtualSegmentSchema {
+impl LegacyVirtualSegmentSchema {
     pub fn is_empty(&self) -> bool {
         self.column_paths
             .iter()
@@ -432,7 +432,7 @@ impl VirtualSegmentSchema {
         &self,
         source_column_id: ColumnId,
         path: &str,
-    ) -> Option<&VirtualSegmentPath> {
+    ) -> Option<&LegacyVirtualSegmentPath> {
         let paths = &self
             .column_paths
             .iter()
@@ -447,7 +447,7 @@ impl VirtualSegmentSchema {
     pub fn field_of_column_id(
         &self,
         column_id: ColumnId,
-    ) -> Option<(ColumnId, &VirtualSegmentPath)> {
+    ) -> Option<(ColumnId, &LegacyVirtualSegmentPath)> {
         for column in &self.column_paths {
             let (Some(first), Some(last)) = (column.paths.first(), column.paths.last()) else {
                 continue;
@@ -515,14 +515,14 @@ pub struct Statistics {
 
     /// Segment-local virtual column schema. This field must be cleared when
     /// segment statistics are merged into a snapshot summary.
-    #[serde(default)]
-    pub virtual_segment_schema: Option<VirtualSegmentSchema>,
+    #[serde(default, rename = "virtual_segment_schema")]
+    pub legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
 
     /// Segment-local layouts of shredded Variant virtual columns, referenced by
-    /// `BlockMeta::virtual_block_meta_v2`. Must be cleared when segment
+    /// `BlockMeta::virtual_block_meta`. Must be cleared when segment
     /// statistics are merged into a snapshot summary.
-    #[serde(default)]
-    pub virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+    #[serde(default, rename = "virtual_layouts_v2")]
+    pub virtual_layouts: Option<VirtualSegmentLayouts>,
 
     pub additional_stats_meta: Option<AdditionalStatsMeta>,
 }
@@ -781,8 +781,8 @@ impl Statistics {
             cluster_stats: None,
             partition_stats: None,
             virtual_block_count: None,
-            virtual_segment_schema: None,
-            virtual_layouts_v2: None,
+            legacy_virtual_segment_schema: None,
+            virtual_layouts: None,
             additional_stats_meta: None,
         }
     }

@@ -34,32 +34,32 @@ use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::variant::cast_scalar_to_variant;
-use databend_storages_common_index::VirtualColumnSharedDataType;
+use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
 
 pub(super) fn shared_data_type_from_physical(
     data_type: &DataType,
-) -> Result<VirtualColumnSharedDataType> {
+) -> Result<LegacyVirtualColumnSharedDataType> {
     match data_type.remove_nullable() {
-        DataType::Boolean => Ok(VirtualColumnSharedDataType::Boolean),
-        DataType::Number(NumberDataType::UInt64) => Ok(VirtualColumnSharedDataType::UInt64),
-        DataType::Number(NumberDataType::Int64) => Ok(VirtualColumnSharedDataType::Int64),
-        DataType::Number(NumberDataType::Float64) => Ok(VirtualColumnSharedDataType::Float64),
-        DataType::String => Ok(VirtualColumnSharedDataType::String),
-        DataType::Variant => Ok(VirtualColumnSharedDataType::Jsonb),
+        DataType::Boolean => Ok(LegacyVirtualColumnSharedDataType::Boolean),
+        DataType::Number(NumberDataType::UInt64) => Ok(LegacyVirtualColumnSharedDataType::UInt64),
+        DataType::Number(NumberDataType::Int64) => Ok(LegacyVirtualColumnSharedDataType::Int64),
+        DataType::Number(NumberDataType::Float64) => Ok(LegacyVirtualColumnSharedDataType::Float64),
+        DataType::String => Ok(LegacyVirtualColumnSharedDataType::String),
+        DataType::Variant => Ok(LegacyVirtualColumnSharedDataType::Jsonb),
         other => Err(ErrorCode::Internal(format!(
             "unsupported virtual shared slot type: {other:?}"
         ))),
     }
 }
 
-fn shared_value_data_type(data_type: VirtualColumnSharedDataType) -> DataType {
+fn shared_value_data_type(data_type: LegacyVirtualColumnSharedDataType) -> DataType {
     match data_type {
-        VirtualColumnSharedDataType::Boolean => DataType::Boolean,
-        VirtualColumnSharedDataType::UInt64 => DataType::Number(NumberDataType::UInt64),
-        VirtualColumnSharedDataType::Int64 => DataType::Number(NumberDataType::Int64),
-        VirtualColumnSharedDataType::Float64 => DataType::Number(NumberDataType::Float64),
-        VirtualColumnSharedDataType::String => DataType::String,
-        VirtualColumnSharedDataType::Jsonb => DataType::Variant,
+        LegacyVirtualColumnSharedDataType::Boolean => DataType::Boolean,
+        LegacyVirtualColumnSharedDataType::UInt64 => DataType::Number(NumberDataType::UInt64),
+        LegacyVirtualColumnSharedDataType::Int64 => DataType::Number(NumberDataType::Int64),
+        LegacyVirtualColumnSharedDataType::Float64 => DataType::Number(NumberDataType::Float64),
+        LegacyVirtualColumnSharedDataType::String => DataType::String,
+        LegacyVirtualColumnSharedDataType::Jsonb => DataType::Variant,
     }
 }
 
@@ -116,7 +116,7 @@ impl<'a> SharedMapView<'a> {
 
     pub(super) fn materialize_value(
         &self,
-        shared_data_type: VirtualColumnSharedDataType,
+        shared_data_type: LegacyVirtualColumnSharedDataType,
         index: u32,
         num_rows: usize,
     ) -> (Value<AnyType>, DataType) {
@@ -211,7 +211,7 @@ mod tests {
         let view = SharedMapView::try_new(&map, &dt, 2)?;
 
         let (Value::Column(col), out_ty) =
-            view.materialize_value(VirtualColumnSharedDataType::UInt64, 2, 2)
+            view.materialize_value(LegacyVirtualColumnSharedDataType::UInt64, 2, 2)
         else {
             unreachable!();
         };
@@ -229,7 +229,7 @@ mod tests {
         );
 
         let (Value::Column(missing), _) =
-            view.materialize_value(VirtualColumnSharedDataType::UInt64, 3, 2)
+            view.materialize_value(LegacyVirtualColumnSharedDataType::UInt64, 3, 2)
         else {
             unreachable!();
         };

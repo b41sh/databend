@@ -22,7 +22,7 @@ use databend_common_expression::DataBlock;
 use databend_common_expression::ScalarRef;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
-use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
+use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnPathStatistics;
 use jsonb::keypath::KeyPath;
 
 use super::path_trie::JsonbPathTrie;
@@ -31,12 +31,12 @@ use super::variant_column::clamp_policy_limit;
 use super::variant_column::extract_variant_fields;
 use super::variant_column::fast_variant_column;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
-use crate::io::VirtualColumnLayoutPolicy;
+use crate::io::LegacyVirtualColumnLayoutPolicy;
 
 /// Collects block-local JSON path frequencies independently from virtual-column
 /// materialization. Used by insert/update/delete writers that do not generate
 /// virtual columns. Recluster/compact/refresh reuse the statistics already
-/// collected by [`super::VirtualColumnBuilder`].
+/// collected by [`super::LegacyVirtualColumnBuilder`].
 #[derive(Clone)]
 pub struct JsonPathStatisticsBuilder {
     variant_fields: Vec<TableField>,
@@ -48,7 +48,10 @@ pub struct JsonPathStatisticsBuilder {
 }
 
 impl JsonPathStatisticsBuilder {
-    pub fn try_create(schema: TableSchemaRef, policy: VirtualColumnLayoutPolicy) -> Result<Self> {
+    pub fn try_create(
+        schema: TableSchemaRef,
+        policy: LegacyVirtualColumnLayoutPolicy,
+    ) -> Result<Self> {
         let (variant_fields, variant_offsets) = extract_variant_fields(&schema);
         if variant_fields.is_empty() {
             return Err(ErrorCode::VirtualColumnError(
@@ -142,7 +145,7 @@ impl JsonPathStatisticsBuilder {
         Ok(())
     }
 
-    pub fn finalize(&mut self) -> HashMap<ColumnId, DraftVirtualColumnPathStatistics> {
+    pub fn finalize(&mut self) -> HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics> {
         let mut statistics = HashMap::new();
         for i in 0..self.variant_fields.len() {
             let source_column_id = self.variant_fields[i].column_id;
@@ -167,7 +170,7 @@ impl JsonPathStatisticsBuilder {
                 .collect();
             trie.clear();
             path_counts.sort_by(|l, r| l.0.cmp(&r.0));
-            statistics.insert(source_column_id, DraftVirtualColumnPathStatistics {
+            statistics.insert(source_column_id, DraftLegacyVirtualColumnPathStatistics {
                 path_statistics_complete: complete,
                 path_counts,
             });
@@ -196,7 +199,7 @@ mod tests {
         )]));
         let source_column_id = schema.fields[0].column_id;
         let mut builder =
-            JsonPathStatisticsBuilder::try_create(schema, VirtualColumnLayoutPolicy {
+            JsonPathStatisticsBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy {
                 max_path_statistics: 1,
                 ..Default::default()
             })
@@ -229,9 +232,11 @@ mod tests {
             TableDataType::Variant,
         )]));
         let source_column_id = schema.fields[0].column_id;
-        let mut builder =
-            JsonPathStatisticsBuilder::try_create(schema, VirtualColumnLayoutPolicy::default())
-                .unwrap();
+        let mut builder = JsonPathStatisticsBuilder::try_create(
+            schema,
+            LegacyVirtualColumnLayoutPolicy::default(),
+        )
+        .unwrap();
         let valid = r#"{"a":1}"#.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
         let block =
             DataBlock::new_from_columns(vec![VariantType::from_data(vec![Vec::new(), valid])]);
@@ -255,7 +260,7 @@ mod tests {
         )]));
         let source_column_id = schema.fields[0].column_id;
         let mut builder =
-            JsonPathStatisticsBuilder::try_create(schema, VirtualColumnLayoutPolicy {
+            JsonPathStatisticsBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy {
                 max_path_statistics: 2,
                 ..Default::default()
             })

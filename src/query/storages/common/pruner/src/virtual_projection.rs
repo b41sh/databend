@@ -19,10 +19,10 @@ use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::NumberDataType;
 use databend_storages_common_index::VirtualColumnStat;
-use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2 as Kind;
+use databend_storages_common_table_meta::meta::VirtualBlockMeta;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualTypedKind as Kind;
 use jsonb::keypath::OwnedKeyPath;
 
 use crate::ProjectedVirtualPath;
@@ -30,8 +30,8 @@ use crate::ProjectedVirtualPath;
 /// Query-local, shared by all blocks with this layout. No per-block range,
 /// residual proof, validity or source fallback decision belongs here.
 #[derive(Debug, Clone)]
-pub struct VirtualProjectionV2 {
-    pub layout: VirtualLayoutV2,
+pub struct VirtualProjection {
+    pub layout: VirtualLayout,
     pub children: Vec<Vec<u32>>,
     paths: HashMap<ColumnId, HashMap<String, Path>>,
 }
@@ -43,9 +43,9 @@ struct Path {
     exact_object_path: bool,
 }
 
-impl VirtualProjectionV2 {
+impl VirtualProjection {
     pub(crate) fn new(
-        layout: &VirtualLayoutV2,
+        layout: &VirtualLayout,
         requested: &[(ColumnId, ProjectedVirtualPath)],
     ) -> Self {
         let mut children = vec![Vec::new(); layout.nodes.len()];
@@ -70,9 +70,9 @@ impl VirtualProjectionV2 {
                         .find(|&id| layout.field_name(&layout.nodes[id as usize].step) == Some(key))
                 };
                 let child = match (&layout.nodes[node as usize].shape, step) {
-                    (VirtualNodeShapeV2::Object, OwnedKeyPath::Name(key)) => field(key),
-                    (VirtualNodeShapeV2::Object, OwnedKeyPath::Index(i)) => field(&i.to_string()),
-                    (VirtualNodeShapeV2::List, OwnedKeyPath::Index(_)) => siblings.first().copied(),
+                    (VirtualNodeShape::Object, OwnedKeyPath::Name(key)) => field(key),
+                    (VirtualNodeShape::Object, OwnedKeyPath::Index(i)) => field(&i.to_string()),
+                    (VirtualNodeShape::List, OwnedKeyPath::Index(_)) => siblings.first().copied(),
                     _ => None,
                 };
                 let Some(child) = child else { break };
@@ -109,7 +109,7 @@ impl VirtualProjectionV2 {
     /// unshredded row, on the other hand, can hide any key in the root value.
     pub fn statistics(
         &self,
-        meta: &VirtualBlockMetaV2,
+        meta: &VirtualBlockMeta,
         source: ColumnId,
         path: &str,
         query_column_id: ColumnId,
@@ -120,7 +120,7 @@ impl VirtualProjectionV2 {
             return None;
         }
         let node = self.layout.node(*path.nodes.last()?)?;
-        let VirtualNodeShapeV2::Scalar(kind) = &node.shape else {
+        let VirtualNodeShape::Scalar(kind) = &node.shape else {
             return None;
         };
         let leaf = node.typed_value_leaf?;

@@ -350,11 +350,11 @@ fn build_test_segment_info(
         spatial_stats: None,
         vector_stats: None,
         packed_vector_stats: None,
-        virtual_path_statistics: None,
-        virtual_block_meta_v2: None,
-        virtual_layout_v2_empty: false,
-        column_groups: Vec::new(),
+        legacy_virtual_path_statistics: None,
         virtual_block_meta: None,
+        virtual_layout_empty: false,
+        column_groups: Vec::new(),
+        legacy_virtual_block_meta: None,
         compression: Compression::Lz4,
         create_on: Some(Utc::now()),
     };
@@ -382,8 +382,8 @@ fn build_test_segment_info(
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 

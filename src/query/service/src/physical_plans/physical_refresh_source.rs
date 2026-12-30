@@ -130,7 +130,7 @@ pub fn build_refresh_physical_plan(
     };
 
     // The layouts of the shredded sidecars the refresh attaches, by segment.
-    let virtual_layouts_v2 = plan
+    let virtual_layouts = plan
         .segment_layouts
         .iter()
         .filter_map(|(segment_idx, layout)| Some((*segment_idx, layout.shredded.clone()?)))
@@ -159,7 +159,7 @@ pub fn build_refresh_physical_plan(
             expected_indexes: plan.active_indexes,
             expected_stored_columns: plan.expected_stored_columns,
             pre_resolved_mutations: plan.pre_resolved_mutations,
-            virtual_layouts_v2,
+            virtual_layouts,
             commit_receipt,
         },
         update_stream_meta: vec![],
@@ -313,8 +313,8 @@ fn retain_local_presampled_blocks(
 
 #[cfg(test)]
 mod tests {
+    use databend_common_catalog::plan::LegacyVirtualColumnPath;
     use databend_common_catalog::plan::PartitionsShuffleKind;
-    use databend_common_catalog::plan::VirtualColumnPath;
     use databend_common_storages_fuse::operations::BlockMetaIndex;
     use databend_common_storages_fuse::operations::VirtualRefreshMode;
     use databend_storages_common_table_meta::meta::BlockMeta;
@@ -349,7 +349,7 @@ mod tests {
         retain_local_presampled_blocks(&pre, &parts);
         assert!(pre.lock().len() == 1 && pre.lock().contains_key("1/b0.parquet"));
 
-        let vp = VirtualColumnPath {
+        let vp = LegacyVirtualColumnPath {
             source_column_id: 2,
             path: "price".into(),
         };

@@ -42,11 +42,11 @@ use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
+use databend_storages_common_pruner::LegacyVirtualReadSlot;
+use databend_storages_common_pruner::LegacyVirtualReadSlotId;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
-use databend_storages_common_pruner::VirtualBlockReadPlanV2;
-use databend_storages_common_pruner::VirtualFieldReadPlan;
-use databend_storages_common_pruner::VirtualReadSlot;
-use databend_storages_common_pruner::VirtualReadSlotId;
+use databend_storages_common_pruner::VirtualBlockReadPlan;
 use databend_storages_common_table_meta::meta::Compression;
 use log::warn;
 use parquet::arrow::arrow_reader::RowSelection;
@@ -58,8 +58,8 @@ use super::plan_eval::collect_shared_slots;
 use super::plan_eval::eval_read_plan;
 use super::plan_eval::read_direct_slot;
 use super::plan_eval::validate_read_plan;
-use super::virtual_column_reader_v2::ProjectedSchemaV2;
-use super::virtual_column_reader_v2::decode_sidecar_v2;
+use super::shredded_reader::ProjectedSchema;
+use super::shredded_reader::decode_sidecar;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::FieldLevelsCache;
 use crate::io::read::block::parquet::ParquetReadSchema;
@@ -75,7 +75,7 @@ type VirtualSchemaCacheKey = (Vec<(ColumnId, String, TableDataType)>, Vec<Column
 /// files, avoiding rebuilding wide Arrow/Parquet schemas and field levels on every block.
 #[derive(Default)]
 pub struct VirtualParquetSchemaCache {
-    shredded: Vec<Arc<ProjectedSchemaV2>>,
+    shredded: Vec<Arc<ProjectedSchema>>,
     entries: Vec<(
         VirtualSchemaCacheKey,
         Arc<ParquetReadSchema>,
@@ -84,14 +84,14 @@ pub struct VirtualParquetSchemaCache {
 }
 
 impl VirtualParquetSchemaCache {
-    pub(super) fn projected_v2(
+    pub(super) fn projected(
         &mut self,
-        plan: &VirtualBlockReadPlanV2,
-    ) -> Result<Arc<ProjectedSchemaV2>> {
+        plan: &VirtualBlockReadPlan,
+    ) -> Result<Arc<ProjectedSchema>> {
         if let Some(schema) = self.shredded.iter().find(|s| s.nodes == plan.nodes) {
             return Ok(schema.clone());
         }
-        let schema = Arc::new(ProjectedSchemaV2::try_new(plan)?);
+        let schema = Arc::new(ProjectedSchema::try_new(plan)?);
         if self.shredded.len() < MAX_VIRTUAL_SCHEMA_CACHE_ENTRIES {
             self.shredded.push(schema.clone());
         }
@@ -139,13 +139,13 @@ pub struct VirtualBlockReadResult {
     pub compression: Compression,
     pub data: BlockReadResult,
     pub schema: TableSchemaRef,
-    pub fields: BTreeMap<ColumnId, VirtualFieldReadPlan>,
-    pub read_slots: Vec<VirtualReadSlot>,
+    pub fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
+    pub read_slots: Vec<LegacyVirtualReadSlot>,
     pub ignore_column_ids: Option<HashSet<ColumnId>>,
     /// The plan of the leaves read from a shredded Parquet Variant sidecar.
     /// When set, `data` holds those leaves and `schema`, `fields` and
     /// `read_slots` are empty.
-    pub v2: Option<Box<VirtualBlockReadPlanV2>>,
+    pub shredded: Option<Box<VirtualBlockReadPlan>>,
 }
 
 impl VirtualBlockReadResult {
@@ -155,8 +155,8 @@ impl VirtualBlockReadResult {
         compression: Compression,
         data: BlockReadResult,
         schema: TableSchemaRef,
-        fields: BTreeMap<ColumnId, VirtualFieldReadPlan>,
-        read_slots: Vec<VirtualReadSlot>,
+        fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
+        read_slots: Vec<LegacyVirtualReadSlot>,
         ignore_column_ids: Option<HashSet<ColumnId>>,
     ) -> Self {
         Self {
@@ -168,7 +168,7 @@ impl VirtualBlockReadResult {
             fields,
             read_slots,
             ignore_column_ids,
-            v2: None,
+            shredded: None,
         }
     }
 }
@@ -182,7 +182,7 @@ impl VirtualColumnReader {
     ) -> Option<HashSet<ColumnId>> {
         let meta = virtual_block_meta?;
         // Every path of a shredded source is answered by its sidecar.
-        if meta.v2.is_some() {
+        if meta.shredded.is_some() {
             return (!meta.ignored_source_column_ids.is_empty())
                 .then(|| meta.ignored_source_column_ids.clone());
         }
@@ -205,8 +205,8 @@ impl VirtualColumnReader {
         num_rows: usize,
     ) -> Option<VirtualBlockReadResult> {
         let virtual_block_meta = (*virtual_block_meta)?;
-        if let Some(plan) = &virtual_block_meta.v2 {
-            let data = self.read_v2_by_merge_io(read_settings, plan).await?;
+        if let Some(plan) = &virtual_block_meta.shredded {
+            let data = self.read_shredded_by_merge_io(read_settings, plan).await?;
             return Some(VirtualBlockReadResult {
                 virtual_block_location: plan.location.clone(),
                 num_rows,
@@ -217,7 +217,7 @@ impl VirtualColumnReader {
                 read_slots: Vec::new(),
                 ignore_column_ids: (!virtual_block_meta.ignored_source_column_ids.is_empty())
                     .then(|| virtual_block_meta.ignored_source_column_ids.clone()),
-                v2: Some(plan.clone()),
+                shredded: Some(plan.clone()),
             });
         }
         if virtual_block_meta.fields.is_empty() {
@@ -248,7 +248,7 @@ impl VirtualColumnReader {
         let shared_value_slots: HashSet<_> = shared_slots.values().copied().collect();
 
         for (slot_index, slot) in virtual_block_meta.read_slots.iter().enumerate() {
-            let slot_id = VirtualReadSlotId(slot_index as u32);
+            let slot_id = LegacyVirtualReadSlotId(slot_index as u32);
             ranges.push((slot_id.0, slot.offset..(slot.offset + slot.len)));
             if shared_value_slots.contains(&slot_id) {
                 continue;
@@ -356,12 +356,12 @@ impl VirtualColumnReader {
         }
 
         // Shredded sidecar leaves are decoded with the schema of their nodes.
-        let decoded_v2 = match virtual_data
+        let decoded_shredded = match virtual_data
             .as_ref()
-            .and_then(|d| Some((d, d.v2.as_deref()?)))
+            .and_then(|d| Some((d, d.shredded.as_deref()?)))
         {
             Some((virtual_data, plan)) => {
-                let decoded = decode_sidecar_v2(
+                let decoded = decode_sidecar(
                     plan,
                     &virtual_data.data,
                     virtual_data.num_rows,
@@ -402,7 +402,7 @@ impl VirtualColumnReader {
                         .iter()
                         .filter(|f| f.data_type.remove_nullable() == TableDataType::String)
                         .filter_map(|f| match virtual_fields.get(&f.query_column_id)? {
-                            VirtualFieldReadPlan::Direct { slot } => Some(slot.0),
+                            LegacyVirtualFieldReadPlan::Direct { slot } => Some(slot.0),
                             _ => None,
                         })
                         .collect()
@@ -449,7 +449,7 @@ impl VirtualColumnReader {
             let target_type: DataType = field.data_type.as_ref().into();
             // A shredded sidecar answers the paths of its sources whole; a
             // `null_only` field gets the full value, which has the same nulls.
-            if let Some((decoded, fields)) = &decoded_v2
+            if let Some((decoded, fields)) = &decoded_shredded
                 && let Some(root) = fields.get(&field.query_column_id)
             {
                 let (value, data_type) = match root {
@@ -488,7 +488,7 @@ impl VirtualColumnReader {
             }
 
             let (value, data_type) = match virtual_fields.get(&field.query_column_id) {
-                Some(VirtualFieldReadPlan::Missing) => {
+                Some(LegacyVirtualFieldReadPlan::Missing) => {
                     (Value::Scalar(Scalar::Null), target_type.wrap_nullable())
                 }
                 Some(plan) => {
@@ -497,7 +497,7 @@ impl VirtualColumnReader {
                             "virtual sidecar record batch is missing for a read plan",
                         )
                     })?;
-                    if let VirtualFieldReadPlan::Direct { slot } = plan
+                    if let LegacyVirtualFieldReadPlan::Direct { slot } = plan
                         && target_type.remove_nullable().is_string()
                     {
                         read_direct_slot(*slot, batch, &orig_schema, self.dictionary_ndv_ratio)?

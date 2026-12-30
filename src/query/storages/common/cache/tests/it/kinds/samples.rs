@@ -73,8 +73,8 @@ use databend_storages_common_index::InvertedIndexMeta;
 use databend_storages_common_index::InvertedIndexPayloadBytes;
 use databend_storages_common_index::InvertedIndexSearcher;
 use databend_storages_common_index::InvertedIndexTermInfo;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
 use databend_storages_common_index::VectorIndexMeta;
-use databend_storages_common_index::VirtualColumnFileMeta;
 use databend_storages_common_index::collect_index_open_slices;
 use databend_storages_common_index::filters::FilterBuilder;
 use databend_storages_common_index::filters::FilterImpl;
@@ -416,8 +416,8 @@ impl Sample for spatial::Index {
 }
 
 impl Sample for virtual_column::Meta {
-    fn sample(seed: u32) -> Arc<VirtualColumnFileMeta> {
-        Arc::new(VirtualColumnFileMeta {
+    fn sample(seed: u32) -> Arc<LegacyVirtualColumnFileMeta> {
+        Arc::new(LegacyVirtualColumnFileMeta {
             string_table: (0..8).map(|i| format!("path_{seed}_{i}")).collect(),
             column_metas: vec![],
             typed_shared_column_metas: Default::default(),

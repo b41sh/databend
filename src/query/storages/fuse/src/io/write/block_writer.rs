@@ -51,8 +51,8 @@ use databend_storages_common_table_meta::meta::BlockIndexMeta;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ColumnMeta;
+use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
@@ -135,7 +135,7 @@ pub struct BlockSerialization {
     pub block_meta: BlockMeta,
     pub block_indexes: PendingBlockIndexOutput,
     pub virtual_column_state: Option<VirtualColumnState>,
-    pub path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+    pub path_statistics: Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>>,
     pub column_hlls: Option<BlockHLLState>,
     pub column_top_n: Option<BlockTopN>,
 }
@@ -362,11 +362,11 @@ impl BlockBuilder {
             compression: self.write_settings.table_compression.into(),
             inverted_index_size,
             inverted_index_metas: Some(inverted_index_metas),
-            virtual_path_statistics: None,
-            virtual_block_meta_v2: None,
-            virtual_layout_v2_empty: false,
-            column_groups: Vec::new(),
+            legacy_virtual_path_statistics: None,
             virtual_block_meta: None,
+            virtual_layout_empty: false,
+            column_groups: Vec::new(),
+            legacy_virtual_block_meta: None,
             create_on: Some(Utc::now()),
         };
 
@@ -400,7 +400,7 @@ impl BlockWriter {
         column_hlls: Option<BlockHLLState>,
         column_top_n: Option<BlockTopN>,
         virtual_column_state: Option<&VirtualColumnState>,
-        path_statistics: Option<HashMap<ColumnId, DraftVirtualColumnPathStatistics>>,
+        path_statistics: Option<HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>>,
     ) -> ExtendedBlockMeta {
         let draft_virtual_block_meta = virtual_column_state
             .map(|state| state.draft_virtual_block_meta.clone())

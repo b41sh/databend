@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Validation, materialization, and target-type casting of `VirtualFieldReadPlan` trees.
+//! Validation, materialization, and target-type casting of `LegacyVirtualFieldReadPlan` trees.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -39,9 +39,9 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::variant::cast_scalar_to_variant;
 use databend_common_functions::BUILTIN_FUNCTIONS;
 use databend_common_functions::local_fn;
-use databend_storages_common_pruner::VirtualFieldReadPlan;
-use databend_storages_common_pruner::VirtualReadSlot;
-use databend_storages_common_pruner::VirtualReadSlotId;
+use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
+use databend_storages_common_pruner::LegacyVirtualReadSlot;
+use databend_storages_common_pruner::LegacyVirtualReadSlotId;
 use jsonb::OwnedJsonb;
 use jsonb::RawJsonb;
 
@@ -112,7 +112,7 @@ pub(super) fn column_from_record_batch(
 }
 
 pub(super) fn read_direct_slot(
-    slot: VirtualReadSlotId,
+    slot: LegacyVirtualReadSlotId,
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
     dictionary_ndv_ratio: Option<u64>,
@@ -133,7 +133,7 @@ pub(super) fn read_direct_slot(
 }
 
 pub(super) fn load_shared_map_column(
-    key_slot: VirtualReadSlotId,
+    key_slot: LegacyVirtualReadSlotId,
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
 ) -> Result<(Column, DataType)> {
@@ -148,13 +148,13 @@ pub(super) fn load_shared_map_column(
 }
 
 pub(super) fn validate_read_plan(
-    plan: &VirtualFieldReadPlan,
-    read_slots: &[VirtualReadSlot],
+    plan: &LegacyVirtualFieldReadPlan,
+    read_slots: &[LegacyVirtualReadSlot],
 ) -> bool {
     match plan {
-        VirtualFieldReadPlan::Missing => true,
-        VirtualFieldReadPlan::Direct { slot } => slot.as_usize() < read_slots.len(),
-        VirtualFieldReadPlan::Shared {
+        LegacyVirtualFieldReadPlan::Missing => true,
+        LegacyVirtualFieldReadPlan::Direct { slot } => slot.as_usize() < read_slots.len(),
+        LegacyVirtualFieldReadPlan::Shared {
             key_slot,
             value_slot,
             ..
@@ -170,11 +170,13 @@ pub(super) fn validate_read_plan(
                 && key.num_values == value.num_values
                 && shared_data_type_from_physical(&value.data_type).is_ok()
         }
-        VirtualFieldReadPlan::FromParent { parent, .. } => validate_read_plan(parent, read_slots),
-        VirtualFieldReadPlan::Coalesce { plans } => {
+        LegacyVirtualFieldReadPlan::FromParent { parent, .. } => {
+            validate_read_plan(parent, read_slots)
+        }
+        LegacyVirtualFieldReadPlan::Coalesce { plans } => {
             !plans.is_empty() && plans.iter().all(|p| validate_read_plan(p, read_slots))
         }
-        VirtualFieldReadPlan::Object { entries } => {
+        LegacyVirtualFieldReadPlan::Object { entries } => {
             !entries.is_empty()
                 && entries
                     .iter()
@@ -184,48 +186,48 @@ pub(super) fn validate_read_plan(
 }
 
 pub(super) fn collect_shared_slots(
-    plan: &VirtualFieldReadPlan,
-    shared_slots: &mut HashMap<VirtualReadSlotId, VirtualReadSlotId>,
+    plan: &LegacyVirtualFieldReadPlan,
+    shared_slots: &mut HashMap<LegacyVirtualReadSlotId, LegacyVirtualReadSlotId>,
 ) {
     match plan {
-        VirtualFieldReadPlan::Shared {
+        LegacyVirtualFieldReadPlan::Shared {
             key_slot,
             value_slot,
             ..
         } => {
             shared_slots.insert(*key_slot, *value_slot);
         }
-        VirtualFieldReadPlan::FromParent { parent, .. } => {
+        LegacyVirtualFieldReadPlan::FromParent { parent, .. } => {
             collect_shared_slots(parent, shared_slots);
         }
-        VirtualFieldReadPlan::Coalesce { plans } => {
+        LegacyVirtualFieldReadPlan::Coalesce { plans } => {
             for p in plans {
                 collect_shared_slots(p, shared_slots);
             }
         }
-        VirtualFieldReadPlan::Object { entries } => {
+        LegacyVirtualFieldReadPlan::Object { entries } => {
             for (_, p) in entries {
                 collect_shared_slots(p, shared_slots);
             }
         }
-        VirtualFieldReadPlan::Missing | VirtualFieldReadPlan::Direct { .. } => {}
+        LegacyVirtualFieldReadPlan::Missing | LegacyVirtualFieldReadPlan::Direct { .. } => {}
     }
 }
 
 pub(super) fn eval_read_plan(
-    plan: &VirtualFieldReadPlan,
+    plan: &LegacyVirtualFieldReadPlan,
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
-    read_slots: &[VirtualReadSlot],
+    read_slots: &[LegacyVirtualReadSlot],
     func_ctx: &FunctionContext,
     num_rows: usize,
 ) -> Result<(Value<AnyType>, DataType)> {
     match plan {
-        VirtualFieldReadPlan::Missing => Ok((Value::Scalar(Scalar::Null), DataType::Null)),
-        VirtualFieldReadPlan::Direct { slot } => {
+        LegacyVirtualFieldReadPlan::Missing => Ok((Value::Scalar(Scalar::Null), DataType::Null)),
+        LegacyVirtualFieldReadPlan::Direct { slot } => {
             read_direct_slot(*slot, record_batch, orig_schema, None)
         }
-        VirtualFieldReadPlan::FromParent {
+        LegacyVirtualFieldReadPlan::FromParent {
             parent,
             suffix_path,
         } => {
@@ -252,7 +254,7 @@ pub(super) fn eval_read_plan(
                 num_rows,
             )
         }
-        VirtualFieldReadPlan::Shared {
+        LegacyVirtualFieldReadPlan::Shared {
             key_slot,
             value_slot,
             index,
@@ -265,7 +267,7 @@ pub(super) fn eval_read_plan(
             let view = SharedMapView::try_new(&column, &data_type, num_rows)?;
             Ok(view.materialize_value(shared_data_type, *index, num_rows))
         }
-        VirtualFieldReadPlan::Coalesce { plans } => {
+        LegacyVirtualFieldReadPlan::Coalesce { plans } => {
             if plans.is_empty() {
                 return Err(ErrorCode::Internal("virtual coalesce read plan is empty"));
             }
@@ -280,7 +282,7 @@ pub(super) fn eval_read_plan(
             }
             materialize_coalesce_values(&args, func_ctx, num_rows)
         }
-        VirtualFieldReadPlan::Object { entries } => materialize_object_read_plan(
+        LegacyVirtualFieldReadPlan::Object { entries } => materialize_object_read_plan(
             entries,
             record_batch,
             orig_schema,
@@ -321,10 +323,10 @@ fn materialize_coalesce_values(
 type SharedObjectGroup<'a> = (Column, DataType, HashMap<u32, Vec<&'a str>>);
 
 fn materialize_object_read_plan(
-    entries: &[(String, VirtualFieldReadPlan)],
+    entries: &[(String, LegacyVirtualFieldReadPlan)],
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
-    read_slots: &[VirtualReadSlot],
+    read_slots: &[LegacyVirtualReadSlot],
     func_ctx: &FunctionContext,
     num_rows: usize,
 ) -> Result<(Value<AnyType>, DataType)> {
@@ -332,10 +334,10 @@ fn materialize_object_read_plan(
         return Err(ErrorCode::Internal("virtual object read plan is empty"));
     }
     let mut child_values = Vec::with_capacity(entries.len());
-    let mut shared_groups: BTreeMap<VirtualReadSlotId, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut shared_groups: BTreeMap<LegacyVirtualReadSlotId, Vec<(usize, u32)>> = BTreeMap::new();
 
     for (entry_idx, (_key, plan)) in entries.iter().enumerate() {
-        if let VirtualFieldReadPlan::Shared {
+        if let LegacyVirtualFieldReadPlan::Shared {
             key_slot, index, ..
         } = plan
         {

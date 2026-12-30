@@ -35,11 +35,11 @@ use databend_common_expression::types::TimestampType;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::VirtualColumnFileMeta;
-use databend_storages_common_index::VirtualColumnIdWithMeta;
-use databend_storages_common_index::VirtualColumnNameIndex;
-use databend_storages_common_index::VirtualColumnNode;
-use databend_storages_common_index::VirtualColumnSharedDataType;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
+use databend_storages_common_index::LegacyVirtualColumnIdWithMeta;
+use databend_storages_common_index::LegacyVirtualColumnNameIndex;
+use databend_storages_common_index::LegacyVirtualColumnNode;
+use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractBlockMeta;
 use databend_storages_common_table_meta::meta::column_oriented_segment::AbstractSegment;
@@ -52,7 +52,7 @@ use crate::io::SegmentsIO;
 use crate::io::read::ColumnOrientedSegmentReader;
 use crate::io::read::RowOrientedSegmentReader;
 use crate::io::read::SegmentReader;
-use crate::io::read::load_virtual_column_file_meta;
+use crate::io::read::load_legacy_virtual_column_file_meta;
 use crate::sessions::TableContext;
 use crate::table_functions::TableMetaFuncTemplate;
 use crate::table_functions::function_template::TableMetaFunc;
@@ -133,11 +133,12 @@ impl FuseVirtualColumnParquetMeta {
             for segment in segments {
                 let segment = segment?;
                 for block_meta in segment.block_metas()? {
-                    let Some(virtual_block_meta) = block_meta.virtual_block_meta() else {
+                    let Some(legacy_virtual_block_meta) = block_meta.legacy_virtual_block_meta()
+                    else {
                         continue;
                     };
-                    let virtual_location = virtual_block_meta.virtual_location.0;
-                    let virtual_meta = match load_virtual_column_file_meta(
+                    let virtual_location = legacy_virtual_block_meta.virtual_location.0;
+                    let virtual_meta = match load_legacy_virtual_column_file_meta(
                         tbl.operator.clone(),
                         &virtual_location,
                         ctx.cache_policy(),
@@ -161,7 +162,7 @@ impl FuseVirtualColumnParquetMeta {
                     );
                     block_locations.push(block_meta.location_path());
                     virtual_locations.push(virtual_location);
-                    virtual_column_sizes.push(virtual_block_meta.virtual_column_size);
+                    virtual_column_sizes.push(legacy_virtual_block_meta.virtual_column_size);
                     row_counts.push(block_meta.row_count());
                     direct_columns.push(direct);
                     shared_columns.push(shared);
@@ -191,7 +192,7 @@ impl FuseVirtualColumnParquetMeta {
 
 /// `listed_only` keeps only the source columns of `source_column_names`.
 pub(crate) fn virtual_column_file_variants(
-    virtual_meta: &VirtualColumnFileMeta,
+    virtual_meta: &LegacyVirtualColumnFileMeta,
     source_column_names: &HashMap<u32, String>,
     listed_only: bool,
     func_ctx: &FunctionContext,
@@ -275,7 +276,7 @@ struct SharedPathBucket {
 }
 
 pub(crate) fn collect_virtual_column_entries(
-    virtual_meta: &VirtualColumnFileMeta,
+    virtual_meta: &LegacyVirtualColumnFileMeta,
     source_column_names: &HashMap<u32, String>,
     listed_only: bool,
 ) -> Vec<VirtualColumnEntry> {
@@ -340,14 +341,14 @@ pub(crate) fn collect_virtual_column_entries(
     entries
 }
 
-fn shared_column_name(source_name: &str, data_type: VirtualColumnSharedDataType) -> String {
+fn shared_column_name(source_name: &str, data_type: LegacyVirtualColumnSharedDataType) -> String {
     let suffix = match data_type {
-        VirtualColumnSharedDataType::Boolean => "__shared_bool_virtual_column_data__",
-        VirtualColumnSharedDataType::UInt64 => "__shared_uint64_virtual_column_data__",
-        VirtualColumnSharedDataType::Int64 => "__shared_int64_virtual_column_data__",
-        VirtualColumnSharedDataType::Float64 => "__shared_float64_virtual_column_data__",
-        VirtualColumnSharedDataType::String => "__shared_string_virtual_column_data__",
-        VirtualColumnSharedDataType::Jsonb => "__shared_virtual_column_data__",
+        LegacyVirtualColumnSharedDataType::Boolean => "__shared_bool_virtual_column_data__",
+        LegacyVirtualColumnSharedDataType::UInt64 => "__shared_uint64_virtual_column_data__",
+        LegacyVirtualColumnSharedDataType::Int64 => "__shared_int64_virtual_column_data__",
+        LegacyVirtualColumnSharedDataType::Float64 => "__shared_float64_virtual_column_data__",
+        LegacyVirtualColumnSharedDataType::String => "__shared_string_virtual_column_data__",
+        LegacyVirtualColumnSharedDataType::Jsonb => "__shared_virtual_column_data__",
     };
     format!("{source_name}.{suffix}")
 }
@@ -355,10 +356,10 @@ fn shared_column_name(source_name: &str, data_type: VirtualColumnSharedDataType)
 fn push_shared_entries(
     source_column_id: u32,
     source_column_name: &str,
-    data_type: VirtualColumnSharedDataType,
+    data_type: LegacyVirtualColumnSharedDataType,
     paths: &[String],
-    key_meta: &VirtualColumnIdWithMeta,
-    value_meta: &VirtualColumnIdWithMeta,
+    key_meta: &LegacyVirtualColumnIdWithMeta,
+    value_meta: &LegacyVirtualColumnIdWithMeta,
     entries: &mut Vec<VirtualColumnEntry>,
 ) {
     let column_name = shared_column_name(source_column_name, data_type);
@@ -390,10 +391,10 @@ fn push_shared_entries(
 }
 
 fn push_shared_path(
-    shared_buckets: &mut HashMap<(u32, VirtualColumnSharedDataType), SharedPathBucket>,
+    shared_buckets: &mut HashMap<(u32, LegacyVirtualColumnSharedDataType), SharedPathBucket>,
     source_column_id: u32,
     source_column_name: &str,
-    data_type: VirtualColumnSharedDataType,
+    data_type: LegacyVirtualColumnSharedDataType,
     virtual_path: String,
 ) {
     shared_buckets
@@ -407,19 +408,19 @@ fn push_shared_path(
 }
 
 fn collect_virtual_column_leaves(
-    virtual_meta: &VirtualColumnFileMeta,
+    virtual_meta: &LegacyVirtualColumnFileMeta,
     source_column_id: u32,
     source_column_name: &str,
-    node: &VirtualColumnNode,
+    node: &LegacyVirtualColumnNode,
     key_paths: &mut OwnedKeyPaths,
     entries: &mut Vec<VirtualColumnEntry>,
-    shared_buckets: &mut HashMap<(u32, VirtualColumnSharedDataType), SharedPathBucket>,
+    shared_buckets: &mut HashMap<(u32, LegacyVirtualColumnSharedDataType), SharedPathBucket>,
 ) {
     if let Some(leaf) = node.leaf.as_ref() {
         let canonical_path = key_paths.to_canonical_path();
         let column_name = format!("{}.{}", source_column_name, canonical_path);
         match leaf {
-            VirtualColumnNameIndex::Column(leaf_index) => {
+            LegacyVirtualColumnNameIndex::Column(leaf_index) => {
                 if let Some(meta) = virtual_meta.column_metas.get(*leaf_index as usize) {
                     entries.push(VirtualColumnEntry {
                         source_column_id,
@@ -435,16 +436,16 @@ fn collect_virtual_column_leaves(
                     });
                 }
             }
-            VirtualColumnNameIndex::Shared(_) => {
+            LegacyVirtualColumnNameIndex::Shared(_) => {
                 push_shared_path(
                     shared_buckets,
                     source_column_id,
                     source_column_name,
-                    VirtualColumnSharedDataType::Jsonb,
+                    LegacyVirtualColumnSharedDataType::Jsonb,
                     canonical_path,
                 );
             }
-            VirtualColumnNameIndex::TypedShared { data_type, .. } => {
+            LegacyVirtualColumnNameIndex::TypedShared { data_type, .. } => {
                 push_shared_path(
                     shared_buckets,
                     source_column_id,
@@ -456,7 +457,7 @@ fn collect_virtual_column_leaves(
         }
     }
 
-    let mut children: Vec<(u32, &VirtualColumnNode)> = node
+    let mut children: Vec<(u32, &LegacyVirtualColumnNode)> = node
         .children
         .iter()
         .map(|(id, child)| (*id, child))

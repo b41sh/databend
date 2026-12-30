@@ -66,7 +66,7 @@ pub fn compute_refresh_digest(table: &FuseTable, vector_threshold: usize) -> Opt
         let (_, variant_indices) = virtual_column_source_fields(&schema);
         if !variant_indices.is_empty() {
             has_any = true;
-            let policy = table.virtual_column_layout_policy();
+            let policy = table.legacy_virtual_column_layout_policy();
             (3u8, policy.max_direct_columns, policy.max_path_statistics).hash(&mut hasher);
             // Blocks refreshed in one sidecar format are not clean in the other.
             matches!(

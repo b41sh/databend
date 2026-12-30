@@ -62,11 +62,11 @@ use crate::io::BlockBuilder;
 use crate::io::BlockReader;
 use crate::io::BlockSerialization;
 use crate::io::BlockWriter;
-use crate::io::VirtualColumnBuilder;
+use crate::io::LegacyVirtualColumnBuilder;
 use crate::io::VirtualColumnFormat;
 use crate::io::VirtualColumnState;
-use crate::io::VirtualColumnStateV2;
-use crate::io::VirtualWritePlanV2;
+use crate::io::VirtualSidecar;
+use crate::io::VirtualWritePlan;
 use crate::operations::CommitSink;
 use crate::operations::MutationGenerator;
 use crate::operations::MutationLogEntry;
@@ -107,7 +107,7 @@ struct RefreshSharedConfig {
 
 /// What the sidecars of the table are built from, in its format.
 enum VirtualTemplate {
-    Legacy(VirtualColumnBuilder),
+    Legacy(LegacyVirtualColumnBuilder),
     /// The schema of the Variant source columns. The layout of a shredded
     /// sidecar is `VirtualColumnLayout::shredded` of its segment.
     Variant(TableSchemaRef),
@@ -116,7 +116,7 @@ enum VirtualTemplate {
 /// A sidecar built for a block, to upload.
 enum VirtualSidecarState {
     Legacy(VirtualColumnState),
-    Variant(VirtualColumnStateV2),
+    Variant(VirtualSidecar),
 }
 
 struct BlockWork {
@@ -151,7 +151,7 @@ struct UnifiedRefreshProcessor {
     builders: HashMap<Vec<usize>, BlockBuilder>,
     /// The write plan of the last shredded layout: the blocks of a segment
     /// share one.
-    vc_plan_v2: Option<VirtualWritePlanV2>,
+    vc_write_plan: Option<VirtualWritePlan>,
 }
 
 pub(crate) fn project_columns(
@@ -414,10 +414,10 @@ impl Processor for UnifiedRefreshProcessor {
                 let template = config
                     .vc_template
                     .as_ref()
-                    .ok_or_else(|| ErrorCode::Internal("Missing VirtualColumnBuilder"))?;
+                    .ok_or_else(|| ErrorCode::Internal("Missing LegacyVirtualColumnBuilder"))?;
                 Some(match template {
-                    VirtualTemplate::Legacy(template) => {
-                        VirtualSidecarState::Legacy(virtual_column::build_virtual_column_state(
+                    VirtualTemplate::Legacy(template) => VirtualSidecarState::Legacy(
+                        virtual_column::build_legacy_virtual_column_state(
                             template,
                             &config.params.segment_layouts,
                             work.part.index.segment_idx,
@@ -426,11 +426,11 @@ impl Processor for UnifiedRefreshProcessor {
                             config.table.meta_location_generator(),
                             Some(config.params.table_meta_timestamps),
                             block,
-                        )?)
-                    }
+                        )?,
+                    ),
                     VirtualTemplate::Variant(source_schema) => {
-                        VirtualSidecarState::Variant(virtual_column::build_virtual_column_state_v2(
-                            &mut self.vc_plan_v2,
+                        VirtualSidecarState::Variant(virtual_column::build_virtual_column_sidecar(
+                            &mut self.vc_write_plan,
                             source_schema,
                             &config.params.segment_layouts,
                             work.part.index.segment_idx,
@@ -505,14 +505,15 @@ impl Processor for UnifiedRefreshProcessor {
                                 .virtual_columns
                                 .as_ref()
                                 .map_or(0, |vc| vc.virtual_column_size);
-                            let draft =
-                                virtual_column::write_virtual_column_sidecar(&operator, state)
-                                    .await?;
+                            let draft = virtual_column::write_legacy_virtual_column_sidecar(
+                                &operator, state,
+                            )
+                            .await?;
                             Ok::<_, ErrorCode>((Some(draft), None, size))
                         }
                         Some(VirtualSidecarState::Variant(state)) => {
                             let meta =
-                                virtual_column::write_virtual_column_sidecar_v2(&operator, state)
+                                virtual_column::write_virtual_column_sidecar(&operator, state)
                                     .await?;
                             let size = meta.file_size;
                             Ok((None, Some(meta), size))
@@ -523,7 +524,7 @@ impl Processor for UnifiedRefreshProcessor {
                         None => Ok((None, None, 0)),
                     }
                 };
-                let (stored_res, index_bytes, (vc_draft, vc_meta_v2, vc_bytes)) =
+                let (stored_res, index_bytes, (vc_draft, vc_meta, vc_bytes)) =
                     futures::try_join!(write_stored, write_indexes, write_vc)?;
 
                 let written_bytes =
@@ -542,22 +543,23 @@ impl Processor for UnifiedRefreshProcessor {
                 // A successful legacy rebuild supersedes the shredded sidecar.
                 // Otherwise the reader would still prefer the old layout.
                 if draft.as_ref().is_some_and(|d| d.virtual_columns.is_some()) {
-                    updated_meta.virtual_block_meta_v2 = None;
+                    updated_meta.virtual_block_meta = None;
                 }
                 // The segment of the block has nothing worth shredding: mark
                 // the block, so that later refreshes skip it.
-                let stamp_v2 = stamp_empty && shredded && !updated_meta.virtual_layout_v2_empty;
-                if stamp_v2 {
-                    updated_meta.virtual_layout_v2_empty = true;
+                let stamp_empty_layout =
+                    stamp_empty && shredded && !updated_meta.virtual_layout_empty;
+                if stamp_empty_layout {
+                    updated_meta.virtual_layout_empty = true;
                 }
-                if let Some(meta) = vc_meta_v2 {
-                    entries.push(MutationLogEntry::AttachVirtualBlockV2 {
+                if let Some(meta) = vc_meta {
+                    entries.push(MutationLogEntry::AttachVirtualBlock {
                         index: part.index.clone(),
                         block_location: part.block_meta.location.0.clone(),
                         virtual_block_meta: Box::new(meta),
                     });
                 }
-                if had_indexes || draft.is_some() || stamp_v2 {
+                if had_indexes || draft.is_some() || stamp_empty_layout {
                     let extended = ExtendedBlockMeta {
                         block_meta: updated_meta,
                         draft_virtual_block_meta: draft,
@@ -649,9 +651,9 @@ impl FuseTable {
         let vc_template = if !vc_fields.is_empty() && self.enable_virtual_column() {
             Some(match self.virtual_column_format() {
                 VirtualColumnFormat::Legacy => {
-                    VirtualTemplate::Legacy(VirtualColumnBuilder::try_create(
+                    VirtualTemplate::Legacy(LegacyVirtualColumnBuilder::try_create(
                         vc_source,
-                        self.virtual_column_layout_policy(),
+                        self.legacy_virtual_column_layout_policy(),
                     )?)
                 }
                 VirtualColumnFormat::Variant => VirtualTemplate::Variant(vc_source),
@@ -683,7 +685,7 @@ impl FuseTable {
                     state: ProcessorState::Next,
                     readers: HashMap::new(),
                     builders: HashMap::new(),
-                    vc_plan_v2: None,
+                    vc_write_plan: None,
                 })))
             },
             threads,

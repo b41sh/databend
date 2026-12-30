@@ -34,10 +34,10 @@ use arrow_schema::SchemaRef;
 use arrow_schema::TimeUnit;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualPathStepV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualPathStep;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 
 pub(crate) const VALUE: &str = "value";
 pub(crate) const TYPED_VALUE: &str = "typed_value";
@@ -45,7 +45,7 @@ pub(crate) const ELEMENT: &str = "element";
 const UTC: &str = "UTC";
 
 /// The children of each node, in the order of the layout.
-pub(super) fn node_children(layout: &VirtualLayoutV2) -> Vec<Vec<u32>> {
+pub(super) fn node_children(layout: &VirtualLayout) -> Vec<Vec<u32>> {
     let mut children = vec![Vec::new(); layout.nodes.len()];
     for (id, node) in layout.nodes.iter().enumerate() {
         if let Some(parent) = node.parent {
@@ -56,7 +56,7 @@ pub(super) fn node_children(layout: &VirtualLayoutV2) -> Vec<Vec<u32>> {
 }
 
 /// The Arrow schema of the sidecar of `layout`, which must be valid.
-pub(super) fn sidecar_schema(layout: &VirtualLayoutV2) -> Result<SchemaRef> {
+pub(super) fn sidecar_schema(layout: &VirtualLayout) -> Result<SchemaRef> {
     let children = node_children(layout);
     let fields = layout
         .sources
@@ -71,14 +71,14 @@ pub(super) fn sidecar_schema(layout: &VirtualLayoutV2) -> Result<SchemaRef> {
 
 /// The struct of the `value` and `typed_value` of `node`.
 pub(super) fn node_group_type(
-    layout: &VirtualLayoutV2,
+    layout: &VirtualLayout,
     children: &[Vec<u32>],
     node: u32,
 ) -> Result<DataType> {
     let mut fields = vec![Field::new(VALUE, DataType::LargeBinary, true)];
     let typed = match &layout.nodes[node as usize].shape {
-        VirtualNodeShapeV2::Scalar(kind) => typed_data_type(kind),
-        VirtualNodeShapeV2::Object => {
+        VirtualNodeShape::Scalar(kind) => typed_data_type(kind),
+        VirtualNodeShape::Object => {
             let fields = children[node as usize]
                 .iter()
                 .map(|child| {
@@ -91,11 +91,11 @@ pub(super) fn node_group_type(
                 .collect::<Result<Vec<_>>>()?;
             DataType::Struct(Fields::from(fields))
         }
-        VirtualNodeShapeV2::List => {
+        VirtualNodeShape::List => {
             let &[element] = children[node as usize].as_slice() else {
                 return Err(invalid_layout("a list must have one element node"));
             };
-            if layout.nodes[element as usize].step != VirtualPathStepV2::ListElement {
+            if layout.nodes[element as usize].step != VirtualPathStep::ListElement {
                 return Err(invalid_layout("a list child is not its element"));
             }
             let group = node_group_type(layout, children, element)?;
@@ -108,23 +108,23 @@ pub(super) fn node_group_type(
 
 /// The Arrow type of a `typed_value` leaf. Every integer kind is INT64; the
 /// layout tells how its values are decoded.
-pub(crate) fn typed_data_type(kind: &VirtualTypedKindV2) -> DataType {
+pub(crate) fn typed_data_type(kind: &VirtualTypedKind) -> DataType {
     match kind {
-        VirtualTypedKindV2::Boolean => DataType::Boolean,
-        VirtualTypedKindV2::String => DataType::LargeUtf8,
-        VirtualTypedKindV2::Binary => DataType::LargeBinary,
-        VirtualTypedKindV2::Integer | VirtualTypedKindV2::Int64 | VirtualTypedKindV2::UInt64 => {
+        VirtualTypedKind::Boolean => DataType::Boolean,
+        VirtualTypedKind::String => DataType::LargeUtf8,
+        VirtualTypedKind::Binary => DataType::LargeBinary,
+        VirtualTypedKind::Integer | VirtualTypedKind::Int64 | VirtualTypedKind::UInt64 => {
             DataType::Int64
         }
-        VirtualTypedKindV2::Float64 => DataType::Float64,
-        VirtualTypedKindV2::Decimal64 { scale } => DataType::Decimal64(18, *scale as i8),
-        VirtualTypedKindV2::Decimal128 { scale } => DataType::Decimal128(38, *scale as i8),
-        VirtualTypedKindV2::Date => DataType::Date32,
+        VirtualTypedKind::Float64 => DataType::Float64,
+        VirtualTypedKind::Decimal64 { scale } => DataType::Decimal64(18, *scale as i8),
+        VirtualTypedKind::Decimal128 { scale } => DataType::Decimal128(38, *scale as i8),
+        VirtualTypedKind::Date => DataType::Date32,
         // TimestampTz values are stored in UTC; the layout holds their offset.
-        VirtualTypedKindV2::Timestamp | VirtualTypedKindV2::TimestampTz { .. } => {
+        VirtualTypedKind::Timestamp | VirtualTypedKind::TimestampTz { .. } => {
             DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
         }
-        VirtualTypedKindV2::TimestampNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
+        VirtualTypedKind::TimestampNtz => DataType::Timestamp(TimeUnit::Microsecond, None),
     }
 }
 

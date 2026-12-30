@@ -37,7 +37,7 @@ use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
 use databend_storages_common_table_meta::meta::Versioned;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsBuilderV2;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsBuilder;
 use databend_storages_common_table_meta::meta::column_oriented_segment::VirtualBlockInput;
 use futures::StreamExt;
 use log::info;
@@ -51,7 +51,7 @@ use crate::io::FuseCaches;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::build_virtual_segment_schema;
+use crate::io::build_legacy_virtual_segment_schema;
 use crate::io::read_segment_stats;
 use crate::operations::CompactOptions;
 use crate::statistics::ColumnDefaults;
@@ -643,13 +643,17 @@ impl MergeTasks {
             // A merged stats file is only valid if every source has stats.
             let mut stats_locations = Some(Vec::new());
             let mut completed = false;
-            let mut virtual_layouts_v2 = VirtualSegmentLayoutsBuilderV2::default();
+            let mut virtual_layouts = VirtualSegmentLayoutsBuilder::default();
             // try_join_all preserves source order, independently of decode completion.
             for (segment, segment_blocks) in decoded {
                 let summary = column_defaults.segment_summary(&segment.summary, &segment_blocks);
                 completed |= matches!(summary, Cow::Owned(_));
                 merge_statistics_mut(&mut statistics, &summary, cluster_key_info.as_ref());
-                let virtual_schema = segment.summary.virtual_segment_schema.clone().map(Arc::new);
+                let virtual_schema = segment
+                    .summary
+                    .legacy_virtual_segment_schema
+                    .clone()
+                    .map(Arc::new);
                 virtual_inputs.extend((0..segment_blocks.len()).map(|_| {
                     VirtualBlockInput::Existing {
                         schema: virtual_schema.clone(),
@@ -658,14 +662,14 @@ impl MergeTasks {
                 let first_block = blocks.len();
                 blocks.extend(segment_blocks);
                 // Shredded sidecars of a block refer to the layouts of its segment.
-                let segment_layouts = segment.summary.virtual_layouts_v2.as_ref();
+                let segment_layouts = segment.summary.virtual_layouts.as_ref();
                 for block in &mut blocks[first_block..] {
                     let layout = block
-                        .virtual_block_meta_v2
+                        .virtual_block_meta
                         .as_ref()
                         .map(|meta| meta.layout_index)
                         .and_then(|index| segment_layouts?.layout(index));
-                    virtual_layouts_v2.remap_block(block, layout);
+                    virtual_layouts.remap_block(block, layout);
                 }
                 if let Some(locations) = &mut stats_locations {
                     if let Some(meta) = segment.summary.additional_stats_meta.as_ref() {
@@ -676,20 +680,25 @@ impl MergeTasks {
                     }
                 }
             }
-            statistics.virtual_segment_schema =
-                build_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
-            statistics.virtual_layouts_v2 = virtual_layouts_v2.build();
-            statistics.virtual_col_stats = if blocks.iter().all(|b| b.virtual_block_meta.is_some())
-            {
-                Some(generate_virtual_column_statistics(
-                    &blocks
-                        .iter()
-                        .map(|b| &b.virtual_block_meta.as_ref().unwrap().virtual_column_metas)
-                        .collect::<Vec<_>>(),
-                ))
-            } else {
-                None
-            };
+            statistics.legacy_virtual_segment_schema =
+                build_legacy_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
+            statistics.virtual_layouts = virtual_layouts.build();
+            statistics.virtual_col_stats =
+                if blocks.iter().all(|b| b.legacy_virtual_block_meta.is_some()) {
+                    Some(generate_virtual_column_statistics(
+                        &blocks
+                            .iter()
+                            .map(|b| {
+                                &b.legacy_virtual_block_meta
+                                    .as_ref()
+                                    .unwrap()
+                                    .virtual_column_metas
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                } else {
+                    None
+                };
             Ok((blocks, statistics, stats_locations, completed))
         })
         .await?;

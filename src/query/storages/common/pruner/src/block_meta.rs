@@ -29,7 +29,7 @@ use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::number::F32;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
 
 /// The rows of a block found by an index, attached by the pruner of that index:
 /// the rows the inverted index matched, or the rows the vector index scored.
@@ -111,9 +111,9 @@ impl BlockMetaIndex {
 pub struct VirtualBlockMetaIndex {
     pub virtual_block_location: String,
     /// Key is query column ID; value is the complete materialization plan.
-    pub fields: BTreeMap<ColumnId, VirtualFieldReadPlan>,
+    pub fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
     /// Query-local physical slots required by `fields`.
-    pub read_slots: Vec<VirtualReadSlot>,
+    pub read_slots: Vec<LegacyVirtualReadSlot>,
     /// Source table column IDs that do not require fallback reads.
     pub ignored_source_column_ids: HashSet<ColumnId>,
     /// TopN-only statistics keyed by query column ID. Statistics are already
@@ -123,7 +123,7 @@ pub struct VirtualBlockMetaIndex {
     /// The leaves of the shredded Parquet Variant sidecar to read. When set,
     /// `virtual_block_location`, `fields` and `read_slots` are unused.
     #[serde(default)]
-    pub v2: Option<Box<VirtualBlockReadPlanV2>>,
+    pub shredded: Option<Box<VirtualBlockReadPlan>>,
 }
 
 /// The part of a shredded Parquet Variant sidecar that a query reads.
@@ -133,11 +133,11 @@ pub struct VirtualBlockMetaIndex {
 /// definition and repetition levels in that schema: the levels of a leaf
 /// depend on its ancestors only.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct VirtualBlockReadPlanV2 {
+pub struct VirtualBlockReadPlan {
     pub location: String,
     pub compression: Compression,
     /// Nodes read, parents before children, in the order of the layout.
-    pub nodes: Vec<VirtualReadNodeV2>,
+    pub nodes: Vec<VirtualReadNode>,
     /// Byte ranges of the leaves read, in the depth-first order of `nodes`:
     /// the `value` leaf of each node if it is read, then its `typed_value`
     /// leaf if it is a scalar whose typed value is read, then the leaves of
@@ -151,11 +151,11 @@ pub struct VirtualBlockReadPlanV2 {
 
 /// A node of a shredded layout that a query reads.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct VirtualReadNodeV2 {
-    /// Index of the parent in `VirtualBlockReadPlanV2::nodes`.
+pub struct VirtualReadNode {
+    /// Index of the parent in `VirtualBlockReadPlan::nodes`.
     pub parent: Option<u32>,
-    pub step: VirtualReadStepV2,
-    pub shape: VirtualNodeShapeV2,
+    pub step: VirtualReadStep,
+    pub shape: VirtualNodeShape,
     /// Whether the `value` leaf is read. It is not when no row can hold a
     /// queried path in it, as when the paths lead into a field of an object.
     pub read_value: bool,
@@ -164,7 +164,7 @@ pub struct VirtualReadNodeV2 {
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum VirtualReadStepV2 {
+pub enum VirtualReadStep {
     /// The root of the source column with this ID.
     Source(ColumnId),
     Field(String),
@@ -184,16 +184,16 @@ pub enum VirtualReadStepV2 {
     PartialOrd,
     Ord,
 )]
-pub struct VirtualReadSlotId(pub u32);
+pub struct LegacyVirtualReadSlotId(pub u32);
 
-impl VirtualReadSlotId {
+impl LegacyVirtualReadSlotId {
     pub fn as_usize(self) -> usize {
         self.0 as usize
     }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct VirtualReadSlot {
+pub struct LegacyVirtualReadSlot {
     pub offset: u64,
     pub len: u64,
     pub num_values: u64,
@@ -203,27 +203,29 @@ pub struct VirtualReadSlot {
 
 /// Read plan for materializing one query-visible virtual column.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
-pub enum VirtualFieldReadPlan {
+pub enum LegacyVirtualFieldReadPlan {
     /// The requested path is known to be absent from this virtual column file.
     Missing,
     /// Directly read one query-local sidecar slot.
-    Direct { slot: VirtualReadSlotId },
+    Direct { slot: LegacyVirtualReadSlotId },
     /// Read from a parent plan and extract a keypath suffix.
     FromParent {
-        parent: Box<VirtualFieldReadPlan>,
+        parent: Box<LegacyVirtualFieldReadPlan>,
         suffix_path: String,
     },
     /// Read one entry from a shared map represented by adjacent key/value slots.
     Shared {
-        key_slot: VirtualReadSlotId,
-        value_slot: VirtualReadSlotId,
+        key_slot: LegacyVirtualReadSlotId,
+        value_slot: LegacyVirtualReadSlotId,
         index: u32,
     },
     /// Merge candidate representations by taking the first non-NULL value.
-    Coalesce { plans: Vec<VirtualFieldReadPlan> },
+    Coalesce {
+        plans: Vec<LegacyVirtualFieldReadPlan>,
+    },
     /// Reconstruct an object from child plans keyed by field name.
     Object {
-        entries: Vec<(String, VirtualFieldReadPlan)>,
+        entries: Vec<(String, LegacyVirtualFieldReadPlan)>,
     },
 }
 

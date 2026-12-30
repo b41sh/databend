@@ -27,28 +27,28 @@ use databend_common_expression::TableSchema;
 use databend_common_expression::format_runtime_keypaths;
 use databend_common_expression::types::DataType;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::VirtualColumnFileMeta;
-use databend_storages_common_index::VirtualColumnIdWithMeta;
-use databend_storages_common_index::VirtualColumnNameIndex;
-use databend_storages_common_index::VirtualColumnNode;
-use databend_storages_common_index::VirtualColumnSharedColumnMetaMap;
-use databend_storages_common_index::VirtualColumnSharedDataType;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
+use databend_storages_common_index::LegacyVirtualColumnIdWithMeta;
+use databend_storages_common_index::LegacyVirtualColumnNameIndex;
+use databend_storages_common_index::LegacyVirtualColumnNode;
+use databend_storages_common_index::LegacyVirtualColumnSharedColumnMetaMap;
+use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
 use databend_storages_common_index::cast_virtual_column_statistics;
+use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
+use databend_storages_common_pruner::LegacyVirtualReadSlot;
+use databend_storages_common_pruner::LegacyVirtualReadSlotId;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
-use databend_storages_common_pruner::VirtualFieldReadPlan;
-use databend_storages_common_pruner::VirtualReadSlot;
-use databend_storages_common_pruner::VirtualReadSlotId;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::VirtualBlockMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use opendal::Operator;
 
-use super::virtual_column_plan_v2::plan_virtual_block_v2;
+use super::virtual_column_plan::plan_virtual_block;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::read::load_virtual_column_file_meta;
+use crate::io::read::load_legacy_virtual_column_file_meta;
 
 pub struct VirtualColumnPruner {
     dal: Operator,
@@ -123,7 +123,7 @@ impl VirtualColumnPruner {
     #[async_backtrace::framed]
     pub async fn prune_virtual_columns(
         &self,
-        virtual_block_meta: &Option<VirtualBlockMeta>,
+        legacy_virtual_block_meta: &Option<LegacyVirtualBlockMeta>,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
         block_meta: Option<&BlockMeta>,
     ) -> Result<Option<VirtualBlockMetaIndex>> {
@@ -131,7 +131,7 @@ impl VirtualColumnPruner {
         // preferred to a legacy sidecar of the same block.
         if let Some(block_meta) = block_meta
             && let Some(schema) = projected_virtual_schema
-            && let Some(index) = plan_virtual_block_v2(
+            && let Some(index) = plan_virtual_block(
                 self.virtual_column_fields
                     .iter()
                     .map(|f| (&f.field, f.encoded_path.as_str())),
@@ -139,19 +139,19 @@ impl VirtualColumnPruner {
                 |id| self.is_unmaterialized_stored_source(Some(block_meta), id),
                 &self.ignorable_source_column_ids,
                 block_meta,
-                &schema.layouts_v2,
+                &schema.layouts,
             )
         {
             return Ok(Some(index));
         }
-        let Some(virtual_block_meta) = virtual_block_meta else {
+        let Some(legacy_virtual_block_meta) = legacy_virtual_block_meta else {
             return Ok(None);
         };
-        if virtual_block_meta.virtual_column_size == 0 {
+        if legacy_virtual_block_meta.virtual_column_size == 0 {
             return Ok(None);
         }
         if TableMetaLocationGenerator::is_legacy_virtual_block_location(
-            &virtual_block_meta.virtual_location.0,
+            &legacy_virtual_block_meta.virtual_location.0,
         ) {
             return Ok(None);
         }
@@ -163,15 +163,17 @@ impl VirtualColumnPruner {
             return Ok(None);
         }
 
-        if let Some(index) =
-            self.try_prune_from_block_meta(virtual_block_meta, projected_virtual_schema, block_meta)
-        {
+        if let Some(index) = self.try_prune_from_block_meta(
+            legacy_virtual_block_meta,
+            projected_virtual_schema,
+            block_meta,
+        ) {
             return Ok(Some(index));
         }
 
-        let Ok(virtual_meta) = load_virtual_column_file_meta(
+        let Ok(virtual_meta) = load_legacy_virtual_column_file_meta(
             self.dal.clone(),
-            &virtual_block_meta.virtual_location.0,
+            &legacy_virtual_block_meta.virtual_location.0,
             self.cache_policy,
         )
         .await
@@ -218,9 +220,9 @@ impl VirtualColumnPruner {
                 segment_ids.push(*segment_id);
             }
 
-            let mut matched_node: Option<&VirtualColumnNode> = None;
+            let mut matched_node: Option<&LegacyVirtualColumnNode> = None;
             let mut last_jsonb_parent: Option<usize> = None;
-            let mut prefix_nodes: Vec<&VirtualColumnNode> = Vec::new();
+            let mut prefix_nodes: Vec<&LegacyVirtualColumnNode> = Vec::new();
             if let Some(root) = virtual_meta.virtual_column_nodes.get(&source_column_id) {
                 let mut node = root;
                 let mut prefix_len = 0;
@@ -250,7 +252,7 @@ impl VirtualColumnPruner {
                         source_column_id,
                         segments,
                         &virtual_meta,
-                        virtual_block_meta,
+                        legacy_virtual_block_meta,
                         projected_virtual_schema,
                         &mut slot_builder,
                     )?;
@@ -269,7 +271,7 @@ impl VirtualColumnPruner {
                         source_column_id,
                         parent_segments,
                         &virtual_meta,
-                        virtual_block_meta,
+                        legacy_virtual_block_meta,
                         projected_virtual_schema,
                         &mut slot_builder,
                     )?;
@@ -281,7 +283,7 @@ impl VirtualColumnPruner {
                         build_virtual_column_suffix_path(&field.key_paths, suffix_start);
                     if !suffix_path.is_empty() {
                         for parent_plan in parent_plans {
-                            plans.push(VirtualFieldReadPlan::FromParent {
+                            plans.push(LegacyVirtualFieldReadPlan::FromParent {
                                 parent: Box::new(parent_plan),
                                 suffix_path: suffix_path.clone(),
                             });
@@ -304,7 +306,7 @@ impl VirtualColumnPruner {
                 // The virtual column file was generated from the observed paths in this block.
                 // If a requested path is absent from the trie/shared metadata, the path is absent
                 // for this block and can be materialized as NULL without reading the source column.
-                fields.insert(field.query_column_id, VirtualFieldReadPlan::Missing);
+                fields.insert(field.query_column_id, LegacyVirtualFieldReadPlan::Missing);
             }
         }
 
@@ -318,12 +320,12 @@ impl VirtualColumnPruner {
 
         if !fields.is_empty() {
             let virtual_block_meta = VirtualBlockMetaIndex {
-                virtual_block_location: virtual_block_meta.virtual_location.0.clone(),
+                virtual_block_location: legacy_virtual_block_meta.virtual_location.0.clone(),
                 fields,
                 read_slots: slot_builder.into_slots(),
                 ignored_source_column_ids,
                 virtual_column_stats: HashMap::new(),
-                v2: None,
+                shredded: None,
             };
             return Ok(Some(virtual_block_meta));
         }
@@ -332,13 +334,13 @@ impl VirtualColumnPruner {
 
     fn try_prune_from_block_meta(
         &self,
-        virtual_block_meta: &VirtualBlockMeta,
+        legacy_virtual_block_meta: &LegacyVirtualBlockMeta,
         projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
         block_meta: Option<&BlockMeta>,
     ) -> Option<VirtualBlockMetaIndex> {
         // Incomplete block metadata may omit shared ancestors/descendants from
         // the bounded segment schema. The sidecar footer trie is authoritative.
-        if !virtual_block_meta.virtual_columns_complete {
+        if !legacy_virtual_block_meta.virtual_columns_complete {
             return None;
         }
         let schema = projected_virtual_schema?;
@@ -371,14 +373,16 @@ impl VirtualColumnPruner {
             let absent_from_base =
                 base_col_metas.is_some_and(|metas| !metas.contains_key(&field.source_column_id));
             match projected_field.column_id.and_then(|id| {
-                virtual_block_meta
+                legacy_virtual_block_meta
                     .virtual_column_metas
                     .get(&id)
                     .map(|m| (id, m))
             }) {
                 Some((column_id, column_meta)) => {
                     let slot = slot_builder.add_segment_column(column_id, column_meta);
-                    fields.insert(field.query_column_id, VirtualFieldReadPlan::Direct { slot });
+                    fields.insert(field.query_column_id, LegacyVirtualFieldReadPlan::Direct {
+                        slot,
+                    });
 
                     if self.top_n_query_column_id == Some(field.query_column_id) {
                         let requested_type = DataType::from(field.data_type.as_ref());
@@ -392,13 +396,13 @@ impl VirtualColumnPruner {
                 }
                 None if absent_from_base => return None,
                 None => {
-                    fields.insert(field.query_column_id, VirtualFieldReadPlan::Missing);
+                    fields.insert(field.query_column_id, LegacyVirtualFieldReadPlan::Missing);
                 }
             }
         }
 
         Some(VirtualBlockMetaIndex {
-            virtual_block_location: virtual_block_meta.virtual_location.0.clone(),
+            virtual_block_location: legacy_virtual_block_meta.virtual_location.0.clone(),
             fields,
             read_slots: slot_builder.into_slots(),
             ignored_source_column_ids: self
@@ -407,27 +411,27 @@ impl VirtualColumnPruner {
                 .copied()
                 .collect(),
             virtual_column_stats,
-            v2: None,
+            shredded: None,
         })
     }
 }
 
-fn is_variant_meta(meta: &VirtualColumnIdWithMeta) -> bool {
+fn is_variant_meta(meta: &LegacyVirtualColumnIdWithMeta) -> bool {
     meta.data_type.remove_nullable() == DataType::Variant
 }
 
 fn node_has_jsonb_parent_plan(
-    node: &VirtualColumnNode,
-    virtual_meta: &VirtualColumnFileMeta,
+    node: &LegacyVirtualColumnNode,
+    virtual_meta: &LegacyVirtualColumnFileMeta,
 ) -> bool {
     match node.leaf.as_ref() {
-        Some(VirtualColumnNameIndex::Column(leaf_index)) => virtual_meta
+        Some(LegacyVirtualColumnNameIndex::Column(leaf_index)) => virtual_meta
             .column_metas
             .get(*leaf_index as usize)
             .is_some_and(is_variant_meta),
-        Some(VirtualColumnNameIndex::Shared(_)) => true,
-        Some(VirtualColumnNameIndex::TypedShared { data_type, .. }) => {
-            *data_type == VirtualColumnSharedDataType::Jsonb
+        Some(LegacyVirtualColumnNameIndex::Shared(_)) => true,
+        Some(LegacyVirtualColumnNameIndex::TypedShared { data_type, .. }) => {
+            *data_type == LegacyVirtualColumnSharedDataType::Jsonb
         }
         None => false,
     }
@@ -436,10 +440,10 @@ fn node_has_jsonb_parent_plan(
 fn direct_virtual_column_meta(
     source_column_id: ColumnId,
     canonical_path: &str,
-    footer_meta: &VirtualColumnIdWithMeta,
-    block_meta: &VirtualBlockMeta,
+    footer_meta: &LegacyVirtualColumnIdWithMeta,
+    block_meta: &LegacyVirtualBlockMeta,
     projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
-) -> Result<VirtualColumnMeta> {
+) -> Result<LegacyVirtualColumnMeta> {
     // Requested paths can reuse compact block metadata through their segment-local ID.
     // Recursive object/parent plans may visit non-requested paths omitted from the
     // projection; for those paths the Parquet footer remains authoritative and supplies
@@ -461,27 +465,29 @@ enum PhysicalSlotKey {
 
 #[derive(Default)]
 struct VirtualReadSlotBuilder {
-    slots: Vec<VirtualReadSlot>,
-    slots_by_physical_column: HashMap<PhysicalSlotKey, VirtualReadSlotId>,
-    shared_slots:
-        HashMap<(ColumnId, VirtualColumnSharedDataType), (VirtualReadSlotId, VirtualReadSlotId)>,
+    slots: Vec<LegacyVirtualReadSlot>,
+    slots_by_physical_column: HashMap<PhysicalSlotKey, LegacyVirtualReadSlotId>,
+    shared_slots: HashMap<
+        (ColumnId, LegacyVirtualColumnSharedDataType),
+        (LegacyVirtualReadSlotId, LegacyVirtualReadSlotId),
+    >,
 }
 
 impl VirtualReadSlotBuilder {
-    fn into_slots(self) -> Vec<VirtualReadSlot> {
+    fn into_slots(self) -> Vec<LegacyVirtualReadSlot> {
         self.slots
     }
 
     fn add_segment_column(
         &mut self,
         column_id: ColumnId,
-        meta: &VirtualColumnMeta,
-    ) -> VirtualReadSlotId {
+        meta: &LegacyVirtualColumnMeta,
+    ) -> LegacyVirtualReadSlotId {
         let key = PhysicalSlotKey::SegmentColumn(column_id);
         if let Some(slot) = self.slots_by_physical_column.get(&key) {
             return *slot;
         }
-        let slot = self.push_slot(VirtualReadSlot {
+        let slot = self.push_slot(LegacyVirtualReadSlot {
             offset: meta.offset,
             len: meta.len,
             num_values: meta.num_values,
@@ -493,14 +499,14 @@ impl VirtualReadSlotBuilder {
 
     fn add_parquet_column(
         &mut self,
-        meta: &VirtualColumnIdWithMeta,
-        column_meta: &VirtualColumnMeta,
-    ) -> VirtualReadSlotId {
+        meta: &LegacyVirtualColumnIdWithMeta,
+        column_meta: &LegacyVirtualColumnMeta,
+    ) -> LegacyVirtualReadSlotId {
         let key = PhysicalSlotKey::ParquetLeaf(meta.parquet_column_id);
         if let Some(slot) = self.slots_by_physical_column.get(&key) {
             return *slot;
         }
-        let slot = self.push_slot(VirtualReadSlot {
+        let slot = self.push_slot(LegacyVirtualReadSlot {
             offset: column_meta.offset,
             len: column_meta.len,
             num_values: column_meta.num_values,
@@ -512,10 +518,10 @@ impl VirtualReadSlotBuilder {
 
     fn add_shared_columns(
         &mut self,
-        typed_shared_column_metas: &VirtualColumnSharedColumnMetaMap,
+        typed_shared_column_metas: &LegacyVirtualColumnSharedColumnMetaMap,
         source_column_id: ColumnId,
-        data_type: VirtualColumnSharedDataType,
-    ) -> Option<(VirtualReadSlotId, VirtualReadSlotId)> {
+        data_type: LegacyVirtualColumnSharedDataType,
+    ) -> Option<(LegacyVirtualReadSlotId, LegacyVirtualReadSlotId)> {
         let shared_key = (source_column_id, data_type);
         if let Some(slots) = self.shared_slots.get(&shared_key) {
             return Some(*slots);
@@ -525,13 +531,13 @@ impl VirtualReadSlotBuilder {
 
         // Shared key/value slots are deliberately allocated together. The
         // Parquet map decoder consumes them as one adjacent logical column.
-        let key_slot = self.push_slot(VirtualReadSlot {
+        let key_slot = self.push_slot(LegacyVirtualReadSlot {
             offset: key_meta.meta.offset,
             len: key_meta.meta.len,
             num_values: key_meta.meta.num_values,
             data_type: key_meta.data_type.clone(),
         });
-        let value_slot = self.push_slot(VirtualReadSlot {
+        let value_slot = self.push_slot(LegacyVirtualReadSlot {
             offset: value_meta.meta.offset,
             len: value_meta.meta.len,
             num_values: value_meta.meta.num_values,
@@ -542,27 +548,27 @@ impl VirtualReadSlotBuilder {
         Some((key_slot, value_slot))
     }
 
-    fn push_slot(&mut self, slot: VirtualReadSlot) -> VirtualReadSlotId {
-        let id = VirtualReadSlotId(self.slots.len() as u32);
+    fn push_slot(&mut self, slot: LegacyVirtualReadSlot) -> LegacyVirtualReadSlotId {
+        let id = LegacyVirtualReadSlotId(self.slots.len() as u32);
         self.slots.push(slot);
         id
     }
 }
 
 fn build_plans_for_node(
-    node: &VirtualColumnNode,
+    node: &LegacyVirtualColumnNode,
     source_column_id: ColumnId,
     segments: &[String],
-    virtual_meta: &VirtualColumnFileMeta,
-    block_meta: &VirtualBlockMeta,
+    virtual_meta: &LegacyVirtualColumnFileMeta,
+    block_meta: &LegacyVirtualBlockMeta,
     projected_virtual_schema: Option<&ProjectedVirtualSegmentSchema>,
     slot_builder: &mut VirtualReadSlotBuilder,
-) -> Result<Vec<VirtualFieldReadPlan>> {
+) -> Result<Vec<LegacyVirtualFieldReadPlan>> {
     let mut plans = Vec::new();
 
     if let Some(leaf) = node.leaf.as_ref() {
         match leaf {
-            VirtualColumnNameIndex::Column(leaf_index) => {
+            LegacyVirtualColumnNameIndex::Column(leaf_index) => {
                 let meta = virtual_meta
                     .column_metas
                     .get(*leaf_index as usize)
@@ -584,28 +590,28 @@ fn build_plans_for_node(
                     projected_virtual_schema,
                 )?;
                 let slot = slot_builder.add_parquet_column(meta, &column_meta);
-                plans.push(VirtualFieldReadPlan::Direct { slot });
+                plans.push(LegacyVirtualFieldReadPlan::Direct { slot });
             }
-            VirtualColumnNameIndex::Shared(index) => {
+            LegacyVirtualColumnNameIndex::Shared(index) => {
                 if let Some((key_slot, value_slot)) = slot_builder.add_shared_columns(
                     &virtual_meta.typed_shared_column_metas,
                     source_column_id,
-                    VirtualColumnSharedDataType::Jsonb,
+                    LegacyVirtualColumnSharedDataType::Jsonb,
                 ) {
-                    plans.push(VirtualFieldReadPlan::Shared {
+                    plans.push(LegacyVirtualFieldReadPlan::Shared {
                         key_slot,
                         value_slot,
                         index: *index,
                     });
                 }
             }
-            VirtualColumnNameIndex::TypedShared { data_type, index } => {
+            LegacyVirtualColumnNameIndex::TypedShared { data_type, index } => {
                 if let Some((key_slot, value_slot)) = slot_builder.add_shared_columns(
                     &virtual_meta.typed_shared_column_metas,
                     source_column_id,
                     *data_type,
                 ) {
-                    plans.push(VirtualFieldReadPlan::Shared {
+                    plans.push(LegacyVirtualFieldReadPlan::Shared {
                         key_slot,
                         value_slot,
                         index: *index,
@@ -615,7 +621,7 @@ fn build_plans_for_node(
         }
     }
 
-    let mut children: Vec<(u32, &VirtualColumnNode)> = node
+    let mut children: Vec<(u32, &LegacyVirtualColumnNode)> = node
         .children
         .iter()
         .map(|(id, child)| (*id, child))
@@ -645,13 +651,15 @@ fn build_plans_for_node(
         }
     }
     if !entries.is_empty() {
-        plans.push(VirtualFieldReadPlan::Object { entries });
+        plans.push(LegacyVirtualFieldReadPlan::Object { entries });
     }
 
     Ok(plans)
 }
 
-fn coalesce_read_plans(plans: Vec<VirtualFieldReadPlan>) -> Option<VirtualFieldReadPlan> {
+fn coalesce_read_plans(
+    plans: Vec<LegacyVirtualFieldReadPlan>,
+) -> Option<LegacyVirtualFieldReadPlan> {
     let mut unique = Vec::with_capacity(plans.len());
     for plan in plans {
         if !unique.contains(&plan) {
@@ -662,7 +670,7 @@ fn coalesce_read_plans(plans: Vec<VirtualFieldReadPlan>) -> Option<VirtualFieldR
     match plans.len() {
         0 => None,
         1 => plans.pop(),
-        _ => Some(VirtualFieldReadPlan::Coalesce { plans }),
+        _ => Some(LegacyVirtualFieldReadPlan::Coalesce { plans }),
     }
 }
 

@@ -1037,11 +1037,11 @@ pub(super) fn try_patch_turbo(
         compression: ws.table_compression.into(),
         inverted_index_size: None,
         inverted_index_metas: Some(Vec::new()),
-        virtual_path_statistics: None,
+        legacy_virtual_path_statistics: None,
         column_groups: Vec::new(),
+        legacy_virtual_block_meta: None,
         virtual_block_meta: None,
-        virtual_block_meta_v2: None,
-        virtual_layout_v2_empty: false,
+        virtual_layout_empty: false,
         create_on: Some(Utc::now()),
     };
 

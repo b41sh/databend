@@ -38,12 +38,12 @@ use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
 use databend_storages_common_table_meta::meta::ClusterKeyInfo;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::PartitionStatistics;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::SegmentStatistics;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 use log::info;
 use opendal::Operator;
 use tokio::sync::Semaphore;
@@ -53,10 +53,10 @@ use super::compact_planner::PlanSlot;
 use super::compact_planner::UnitPlan;
 use super::compact_planner::plan_unit;
 use crate::TableContext;
+use crate::io::LegacyVirtualColumnLayoutPlanner;
+use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::SegmentsIO;
 use crate::io::TableFileOwner;
-use crate::io::VirtualColumnLayoutPlanner;
-use crate::io::VirtualColumnLayoutPolicy;
 use crate::io::read::read_segment_stats;
 use crate::operations::CompactOptions;
 use crate::operations::TtlDrop;
@@ -116,7 +116,7 @@ pub struct BlockCompactMutator {
     pub cluster_key_info: Option<ClusterKeyInfo>,
     pub partition_key_count: usize,
     pub partition_key_id: Option<u32>,
-    pub virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    pub legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
     /// Named in the error of a missing segment file.
     file_owner: Arc<TableFileOwner>,
     pub ttl: Option<Arc<TtlDrop>>,
@@ -141,7 +141,7 @@ impl BlockCompactMutator {
             cluster_key_info,
             partition_key_count: 0,
             partition_key_id: None,
-            virtual_column_layout_policy: Default::default(),
+            legacy_virtual_column_layout_policy: Default::default(),
             file_owner,
             ttl: None,
             claimed_segments: HashSet::new(),
@@ -273,7 +273,7 @@ impl BlockCompactMutator {
                     self.partition_key_count,
                     self.partition_key_id,
                     self.thresholds,
-                    self.virtual_column_layout_policy,
+                    self.legacy_virtual_column_layout_policy,
                     units,
                     column_defaults,
                     self.ttl.clone(),
@@ -303,7 +303,7 @@ impl BlockCompactMutator {
         partition_key_count: usize,
         partition_key_id: Option<u32>,
         thresholds: BlockThresholds,
-        virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+        legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
         units: Vec<CompactLazyPartInfo>,
         column_defaults: Arc<ColumnDefaults>,
         ttl: Option<Arc<TtlDrop>>,
@@ -333,7 +333,7 @@ impl BlockCompactMutator {
             partition_key_count,
             partition_key_id,
             thresholds,
-            virtual_column_layout_policy,
+            legacy_virtual_column_layout_policy,
             column_defaults,
             newest_data_wait_secs,
             ttl,
@@ -800,7 +800,7 @@ struct UnitPlanner {
     partition_key_count: usize,
     partition_key_id: Option<u32>,
     thresholds: BlockThresholds,
-    virtual_column_layout_policy: VirtualColumnLayoutPolicy,
+    legacy_virtual_column_layout_policy: LegacyVirtualColumnLayoutPolicy,
     column_defaults: Arc<ColumnDefaults>,
     /// Age window for a trailing run to wait instead of absorbing a full block; 0 disables it.
     newest_data_wait_secs: u64,
@@ -1048,13 +1048,13 @@ impl UnitPlanner {
         plan: &UnitPlan,
         deleted_rows: u64,
     ) -> Result<Vec<PartInfoPtr>> {
-        let virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>> = segments
+        let virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>> = segments
             .iter()
             .map(|segment| {
                 segment
                     .info
                     .summary
-                    .virtual_segment_schema
+                    .legacy_virtual_segment_schema
                     .clone()
                     .map(Arc::new)
             })
@@ -1064,7 +1064,7 @@ impl UnitPlanner {
             let stats = segment_stats[seg].as_ref();
             RetainedBlockMeta {
                 block_meta: segments[seg].blocks[blk].clone(),
-                virtual_layout_v2: segments[seg]
+                virtual_layout: segments[seg]
                     .info
                     .summary
                     .virtual_layout_for_block(&segments[seg].blocks[blk])
@@ -1166,7 +1166,8 @@ impl UnitPlanner {
                 .ok_or_else(|| ErrorCode::Internal("compact task output without a segment"))?;
             let mut blocks = Vec::with_capacity(task.inputs.len());
             // The virtual column layout of the output, from the schemas of its inputs.
-            let mut planner = VirtualColumnLayoutPlanner::create(self.virtual_column_layout_policy);
+            let mut planner =
+                LegacyVirtualColumnLayoutPlanner::create(self.legacy_virtual_column_layout_policy);
             let mut grouped = HashMap::<usize, Vec<&BlockMeta>>::new();
             for &pos in &task.inputs {
                 let (seg, blk) = layout[pos];
@@ -1175,8 +1176,8 @@ impl UnitPlanner {
                 grouped.entry(seg).or_default().push(block.as_ref());
             }
             for (seg, blocks) in grouped {
-                planner.add_layouts_v2(
-                    segments[seg].info.summary.virtual_layouts_v2.as_ref(),
+                planner.add_shredded_layouts(
+                    segments[seg].info.summary.virtual_layouts.as_ref(),
                     blocks.iter().copied(),
                 );
                 planner.add_blocks(virtual_schemas[seg].as_deref(), blocks);
@@ -1252,7 +1253,7 @@ mod tests {
             partition_key_count: 0,
             partition_key_id: None,
             thresholds: BlockThresholds::new(100, 1 << 40, 1 << 40, 4),
-            virtual_column_layout_policy: Default::default(),
+            legacy_virtual_column_layout_policy: Default::default(),
             column_defaults: Arc::new(ColumnDefaults::default()),
             newest_data_wait_secs: 0,
             ttl: None,

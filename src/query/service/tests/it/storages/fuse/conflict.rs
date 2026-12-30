@@ -107,8 +107,8 @@ fn test_resolvable_delete_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -138,8 +138,8 @@ fn test_resolvable_delete_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -162,8 +162,8 @@ fn test_resolvable_delete_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -186,8 +186,8 @@ fn test_resolvable_delete_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -233,8 +233,8 @@ fn test_resolvable_delete_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
     assert_eq!(actual, expected);
@@ -277,8 +277,8 @@ fn test_resolvable_replace_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -308,8 +308,8 @@ fn test_resolvable_replace_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -332,8 +332,8 @@ fn test_resolvable_replace_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -356,8 +356,8 @@ fn test_resolvable_replace_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
 
@@ -408,8 +408,8 @@ fn test_resolvable_replace_conflict() {
         cluster_stats: None,
         partition_stats: None,
         virtual_block_count: None,
-        virtual_segment_schema: None,
-        virtual_layouts_v2: None,
+        legacy_virtual_segment_schema: None,
+        virtual_layouts: None,
         additional_stats_meta: None,
     };
     assert_eq!(actual, expected);

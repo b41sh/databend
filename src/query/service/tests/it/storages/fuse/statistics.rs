@@ -68,9 +68,9 @@ use databend_storages_common_table_meta::meta::ColumnMeta;
 use databend_storages_common_table_meta::meta::ColumnMetaV0;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Compression;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VectorDistanceType;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
 use databend_storages_common_table_meta::meta::column_oriented_segment::SegmentBuilder;
 use databend_storages_common_table_meta::meta::column_oriented_segment::VirtualBlockInput;
 use databend_storages_common_table_meta::meta::decode_column_hll;
@@ -292,7 +292,7 @@ fn test_generate_virtual_column_statistics_in_memory_size() -> anyhow::Result<()
             };
 
             let col_stats = ColumnStatistics::new(min, max, null_count, 10, Some(5));
-            let virtual_col_meta = VirtualColumnMeta {
+            let virtual_col_meta = LegacyVirtualColumnMeta {
                 offset: 0,
                 len: 100,
                 num_values: 10,

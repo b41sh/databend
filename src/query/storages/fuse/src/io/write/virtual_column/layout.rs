@@ -13,12 +13,12 @@
 // limitations under the License.
 
 use ahash::AHashMap;
-use databend_storages_common_table_meta::meta::VirtualLayoutNodeV2;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualPathStepV2;
-use databend_storages_common_table_meta::meta::VirtualSourceLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualLayoutNode;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualPathStep;
+use databend_storages_common_table_meta::meta::VirtualSourceLayout;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 
 use super::statistics::ROOT;
 use super::statistics::SourceStats;
@@ -29,7 +29,7 @@ use super::statistics::StatsNode;
 pub(super) enum SelectedShape {
     Object,
     List,
-    Scalar(VirtualTypedKindV2),
+    Scalar(VirtualTypedKind),
 }
 
 /// Builds the layout of the shredded nodes of each source.
@@ -41,18 +41,18 @@ pub(super) enum SelectedShape {
 /// of its children.
 pub(super) fn build_layout(
     mut sources: Vec<(&SourceStats, &AHashMap<u32, SelectedShape>)>,
-) -> VirtualLayoutV2 {
+) -> VirtualLayout {
     sources.sort_by_key(|(stats, _)| stats.source_column_id);
     let mut builder = LayoutBuilder::default();
     let mut layout_sources = Vec::with_capacity(sources.len());
     for (stats, shapes) in sources {
-        let root_node = builder.add_node(stats, shapes, ROOT, None, VirtualPathStepV2::Root);
-        layout_sources.push(VirtualSourceLayoutV2 {
+        let root_node = builder.add_node(stats, shapes, ROOT, None, VirtualPathStep::Root);
+        layout_sources.push(VirtualSourceLayout {
             source_column_id: stats.source_column_id,
             root_node,
         });
     }
-    let mut layout = VirtualLayoutV2 {
+    let mut layout = VirtualLayout {
         schema_fingerprint: [0; 16],
         leaf_count: builder.leaf_count,
         names: builder.names,
@@ -68,7 +68,7 @@ struct LayoutBuilder {
     leaf_count: u32,
     names: Vec<String>,
     name_ids: AHashMap<String, u32>,
-    nodes: Vec<VirtualLayoutNodeV2>,
+    nodes: Vec<VirtualLayoutNode>,
 }
 
 impl LayoutBuilder {
@@ -94,19 +94,20 @@ impl LayoutBuilder {
         shapes: &AHashMap<u32, SelectedShape>,
         node: u32,
         parent: Option<u32>,
-        step: VirtualPathStepV2,
+        step: VirtualPathStep,
     ) -> u32 {
         let selected = &shapes[&node];
         let id = self.nodes.len() as u32;
         let value_leaf = self.next_leaf();
         let (shape, typed_value_leaf) = match selected {
-            SelectedShape::Object => (VirtualNodeShapeV2::Object, None),
-            SelectedShape::List => (VirtualNodeShapeV2::List, None),
-            SelectedShape::Scalar(kind) => {
-                (VirtualNodeShapeV2::Scalar(kind.clone()), Some(self.next_leaf()))
-            }
+            SelectedShape::Object => (VirtualNodeShape::Object, None),
+            SelectedShape::List => (VirtualNodeShape::List, None),
+            SelectedShape::Scalar(kind) => (
+                VirtualNodeShape::Scalar(kind.clone()),
+                Some(self.next_leaf()),
+            ),
         };
-        self.nodes.push(VirtualLayoutNodeV2 {
+        self.nodes.push(VirtualLayoutNode {
             parent,
             step,
             shape,
@@ -122,17 +123,31 @@ impl LayoutBuilder {
                     .iter()
                     .filter(|(_, child)| shapes.contains_key(child))
                     .collect::<Vec<_>>();
-                fields.sort_unstable_by(|(left, _), (right, _)| left.as_bytes().cmp(right.as_bytes()));
+                fields.sort_unstable_by(|(left, _), (right, _)| {
+                    left.as_bytes().cmp(right.as_bytes())
+                });
                 for (name, child) in fields {
                     let name = self.name_id(name);
-                    self.add_node(stats, shapes, *child, Some(id), VirtualPathStepV2::Field(name));
+                    self.add_node(
+                        stats,
+                        shapes,
+                        *child,
+                        Some(id),
+                        VirtualPathStep::Field(name),
+                    );
                 }
             }
             SelectedShape::List => {
                 if let Some(element) = node_stats.element
                     && shapes.contains_key(&element)
                 {
-                    self.add_node(stats, shapes, element, Some(id), VirtualPathStepV2::ListElement);
+                    self.add_node(
+                        stats,
+                        shapes,
+                        element,
+                        Some(id),
+                        VirtualPathStep::ListElement,
+                    );
                 }
             }
             SelectedShape::Scalar(_) => (),

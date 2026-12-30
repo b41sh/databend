@@ -32,18 +32,18 @@ use databend_common_catalog::plan::VirtualColumnField;
 use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
-use databend_storages_common_pruner::VirtualBlockReadPlanV2;
-use databend_storages_common_pruner::VirtualProjectionV2;
-use databend_storages_common_pruner::VirtualReadNodeV2;
-use databend_storages_common_pruner::VirtualReadStepV2;
+use databend_storages_common_pruner::VirtualBlockReadPlan;
+use databend_storages_common_pruner::VirtualProjection;
+use databend_storages_common_pruner::VirtualReadNode;
+use databend_storages_common_pruner::VirtualReadStep;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::MetaEncoding;
 use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualPathStepV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
+use databend_storages_common_table_meta::meta::VirtualBlockMeta;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualPathStep;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use databend_storages_common_table_meta::meta::format::encode;
 use jsonb::keypath::OwnedKeyPath;
 use log::warn;
@@ -51,15 +51,15 @@ use log::warn;
 /// The read plan of the shredded sidecar of `block_meta`, or `None` if the
 /// block has none, if its sidecar does not match the layouts of its segment,
 /// or if no requested path has a shredded source.
-pub(super) fn plan_virtual_block_v2<'a>(
+pub(super) fn plan_virtual_block<'a>(
     fields: impl IntoIterator<Item = (&'a VirtualColumnField, &'a str)>,
     top_n_query_column_id: Option<ColumnId>,
     is_fallback_source: impl Fn(ColumnId) -> bool,
     ignorable_source_column_ids: &HashSet<ColumnId>,
     block_meta: &BlockMeta,
-    layouts: &[VirtualProjectionV2],
+    layouts: &[VirtualProjection],
 ) -> Option<VirtualBlockMetaIndex> {
-    let meta = block_meta.virtual_block_meta_v2.as_ref()?;
+    let meta = block_meta.virtual_block_meta.as_ref()?;
     let projection = layouts.get(meta.layout_index as usize)?;
     let layout = &projection.layout;
     let ranges = meta
@@ -113,7 +113,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
             // No array of the block has this element: stop here, so that only
             // a value kept whole in the `value` leaf of the list can answer.
             if let OwnedKeyPath::Index(index) = step
-                && layout.nodes[node as usize].shape == VirtualNodeShapeV2::List
+                && layout.nodes[node as usize].shape == VirtualNodeShape::List
                 && meta.list_index_out_of_bounds(node, *index)
             {
                 break;
@@ -187,20 +187,20 @@ pub(super) fn plan_virtual_block_v2<'a>(
             None => None,
         };
         let step = match &node.step {
-            VirtualPathStepV2::Root => {
+            VirtualPathStep::Root => {
                 let source = layout
                     .sources
                     .iter()
                     .find(|source| source.root_node == id as u32)?;
-                VirtualReadStepV2::Source(source.source_column_id)
+                VirtualReadStep::Source(source.source_column_id)
             }
-            VirtualPathStepV2::Field(name) => {
-                VirtualReadStepV2::Field(layout.names.get(*name as usize)?.clone())
+            VirtualPathStep::Field(name) => {
+                VirtualReadStep::Field(layout.names.get(*name as usize)?.clone())
             }
-            VirtualPathStepV2::ListElement => VirtualReadStepV2::ListElement,
+            VirtualPathStep::ListElement => VirtualReadStep::ListElement,
         };
         let read_typed = typed_only[id]
-            || (read_subtree[id] && matches!(node.shape, VirtualNodeShapeV2::Scalar(_)));
+            || (read_subtree[id] && matches!(node.shape, VirtualNodeShape::Scalar(_)));
         // A `value` leaf without a value in the block is not read, unless the
         // node would then read no leaf.
         let reads_below = read_typed || children[id].iter().any(|child| included[*child as usize]);
@@ -213,7 +213,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
             leaves.push(ranges.get(node.typed_value_leaf? as usize)?.clone());
         }
         plan_index[id] = Some(nodes.len() as u32);
-        nodes.push(VirtualReadNodeV2 {
+        nodes.push(VirtualReadNode {
             parent,
             step,
             shape: node.shape.clone(),
@@ -235,7 +235,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
             .difference(&fallback_source_column_ids)
             .copied()
             .collect(),
-        v2: Some(Box::new(VirtualBlockReadPlanV2 {
+        shredded: Some(Box::new(VirtualBlockReadPlan {
             location: meta.location.0.clone(),
             compression: meta.compression,
             nodes,
@@ -248,7 +248,7 @@ pub(super) fn plan_virtual_block_v2<'a>(
 
 // Temporary VC_DIAG: what a block stores for its shredded sidecar, and how
 // much of the encoded and in-memory block metadata that is.
-fn print_block_meta_v2(block_meta: &BlockMeta, meta: &VirtualBlockMetaV2) {
+fn print_block_meta(block_meta: &BlockMeta, meta: &VirtualBlockMeta) {
     let residual = meta.residual_key_hashes.as_ref();
     let key_hashes = residual.map_or(0, |keys| keys.key_hash_count());
     let any_key_nodes = residual.map(|keys| &keys.any_key_nodes);
@@ -284,7 +284,7 @@ fn print_block_meta_v2(block_meta: &BlockMeta, meta: &VirtualBlockMetaV2) {
 }
 
 // Temporary VC_DIAG: the shredded layouts that a segment stores in its summary.
-pub(super) fn print_segment_layouts_v2(summary: &Statistics, layouts: &VirtualSegmentLayoutsV2) {
+pub(super) fn print_segment_layouts(summary: &Statistics, layouts: &VirtualSegmentLayouts) {
     use std::fmt::Write as _;
 
     let mut lines = String::new();
@@ -309,12 +309,12 @@ pub(super) fn print_segment_layouts_v2(summary: &Statistics, layouts: &VirtualSe
         );
         for (id, node) in layout.nodes.iter().enumerate() {
             let step = match &node.step {
-                VirtualPathStepV2::Root => "<root>".to_string(),
-                VirtualPathStepV2::Field(name) => layout
+                VirtualPathStep::Root => "<root>".to_string(),
+                VirtualPathStep::Field(name) => layout
                     .names
                     .get(*name as usize)
                     .map_or_else(|| format!("<name {name}>"), |name| format!("{name:?}")),
-                VirtualPathStepV2::ListElement => "[*]".to_string(),
+                VirtualPathStep::ListElement => "[*]".to_string(),
             };
             let _ = writeln!(
                 lines,
@@ -365,8 +365,8 @@ fn cast_maps_json_null_to_sql_null(target: &TableDataType) -> bool {
 /// node is stored whole and is not an object, so no name selects in it,
 /// except the whole value of a source that could not be shredded, at its root.
 fn value_may_hold(
-    layout: &VirtualLayoutV2,
-    meta: &VirtualBlockMetaV2,
+    layout: &VirtualLayout,
+    meta: &VirtualBlockMeta,
     unshredded: bool,
     node: u32,
     step: &OwnedKeyPath,
@@ -380,8 +380,7 @@ fn value_may_hold(
     let OwnedKeyPath::Name(key) = step else {
         return true;
     };
-    if layout_node.shape != VirtualNodeShapeV2::Object
-        || (layout_node.parent.is_none() && unshredded)
+    if layout_node.shape != VirtualNodeShape::Object || (layout_node.parent.is_none() && unshredded)
     {
         return true;
     }

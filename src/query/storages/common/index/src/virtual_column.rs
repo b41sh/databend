@@ -25,9 +25,9 @@ use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use databend_storages_common_table_meta::meta::SingleColumnMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use parquet::file::metadata::ParquetMetaData;
 use serde::ser::SerializeMap;
 
@@ -71,7 +71,7 @@ pub type VirtualColumnStatsOfNames = HashMap<String, VirtualColumnStat>;
 #[derive(
     Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
-pub enum VirtualColumnSharedDataType {
+pub enum LegacyVirtualColumnSharedDataType {
     Boolean,
     UInt64,
     Int64,
@@ -81,30 +81,34 @@ pub enum VirtualColumnSharedDataType {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum VirtualColumnNameIndex {
+pub enum LegacyVirtualColumnNameIndex {
     // column_metas index
     Column(u32),
     // Legacy JSONB shared column index, index is shared map key index
     Shared(u32),
     // Typed shared column index, index is shared map key index within the typed bucket.
     TypedShared {
-        data_type: VirtualColumnSharedDataType,
+        data_type: LegacyVirtualColumnSharedDataType,
         index: u32,
     },
 }
 
-pub type VirtualColumnSharedColumnIds = HashMap<VirtualColumnSharedDataType, (u32, u32)>;
-pub type VirtualColumnSharedColumnIdMap = HashMap<u32, VirtualColumnSharedColumnIds>;
-pub type VirtualColumnSharedColumnMetas =
-    HashMap<VirtualColumnSharedDataType, (VirtualColumnIdWithMeta, VirtualColumnIdWithMeta)>;
-pub type VirtualColumnSharedColumnMetaMap = HashMap<u32, VirtualColumnSharedColumnMetas>;
+pub type LegacyVirtualColumnSharedColumnIds =
+    HashMap<LegacyVirtualColumnSharedDataType, (u32, u32)>;
+pub type LegacyVirtualColumnSharedColumnIdMap = HashMap<u32, LegacyVirtualColumnSharedColumnIds>;
+pub type LegacyVirtualColumnSharedColumnMetas = HashMap<
+    LegacyVirtualColumnSharedDataType,
+    (LegacyVirtualColumnIdWithMeta, LegacyVirtualColumnIdWithMeta),
+>;
+pub type LegacyVirtualColumnSharedColumnMetaMap =
+    HashMap<u32, LegacyVirtualColumnSharedColumnMetas>;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct VirtualColumnNode {
+pub struct LegacyVirtualColumnNode {
     // children: segment_id -> child node, where segment_id references string_table.
-    pub children: HashMap<u32, VirtualColumnNode>,
+    pub children: HashMap<u32, LegacyVirtualColumnNode>,
     // leaf: terminal node that maps to a virtual column or shared map entry.
-    pub leaf: Option<VirtualColumnNameIndex>,
+    pub leaf: Option<LegacyVirtualColumnNameIndex>,
 }
 
 // Compact metadata encoding for virtual column trie nodes:
@@ -226,42 +230,42 @@ impl<'de> serde::Deserialize<'de> for CompactVirtualColumnNode {
     }
 }
 
-impl From<&VirtualColumnNode> for CompactVirtualColumnNode {
-    fn from(node: &VirtualColumnNode) -> Self {
+impl From<&LegacyVirtualColumnNode> for CompactVirtualColumnNode {
+    fn from(node: &LegacyVirtualColumnNode) -> Self {
         let children = node
             .children
             .iter()
             .map(|(id, child)| (*id, CompactVirtualColumnNode::from(child)))
             .collect();
         let leaf = match node.leaf.as_ref() {
-            Some(VirtualColumnNameIndex::Column(index)) => {
+            Some(LegacyVirtualColumnNameIndex::Column(index)) => {
                 Some(CompactVirtualColumnLeaf::Column(*index))
             }
-            Some(VirtualColumnNameIndex::Shared(index)) => {
+            Some(LegacyVirtualColumnNameIndex::Shared(index)) => {
                 Some(CompactVirtualColumnLeaf::JsonbShared(*index))
             }
-            Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Boolean,
+            Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::Boolean,
                 index,
             }) => Some(CompactVirtualColumnLeaf::BooleanShared(*index)),
-            Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::UInt64,
+            Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::UInt64,
                 index,
             }) => Some(CompactVirtualColumnLeaf::UInt64Shared(*index)),
-            Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Int64,
+            Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::Int64,
                 index,
             }) => Some(CompactVirtualColumnLeaf::Int64Shared(*index)),
-            Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Float64,
+            Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::Float64,
                 index,
             }) => Some(CompactVirtualColumnLeaf::Float64Shared(*index)),
-            Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::String,
+            Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::String,
                 index,
             }) => Some(CompactVirtualColumnLeaf::StringShared(*index)),
-            Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Jsonb,
+            Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::Jsonb,
                 index,
             }) => Some(CompactVirtualColumnLeaf::JsonbShared(*index)),
             None => None,
@@ -271,7 +275,7 @@ impl From<&VirtualColumnNode> for CompactVirtualColumnNode {
 }
 
 impl CompactVirtualColumnNode {
-    fn into_virtual_column_node(self) -> Result<VirtualColumnNode> {
+    fn into_virtual_column_node(self) -> Result<LegacyVirtualColumnNode> {
         let children = self
             .children
             .into_iter()
@@ -279,35 +283,47 @@ impl CompactVirtualColumnNode {
             .collect::<Result<HashMap<_, _>>>()?;
 
         let leaf = self.leaf.map(|leaf| match leaf {
-            CompactVirtualColumnLeaf::Column(index) => VirtualColumnNameIndex::Column(index),
-            CompactVirtualColumnLeaf::JsonbShared(index) => VirtualColumnNameIndex::Shared(index),
-            CompactVirtualColumnLeaf::BooleanShared(index) => VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Boolean,
-                index,
-            },
-            CompactVirtualColumnLeaf::UInt64Shared(index) => VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::UInt64,
-                index,
-            },
-            CompactVirtualColumnLeaf::Int64Shared(index) => VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Int64,
-                index,
-            },
-            CompactVirtualColumnLeaf::Float64Shared(index) => VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Float64,
-                index,
-            },
-            CompactVirtualColumnLeaf::StringShared(index) => VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::String,
-                index,
-            },
+            CompactVirtualColumnLeaf::Column(index) => LegacyVirtualColumnNameIndex::Column(index),
+            CompactVirtualColumnLeaf::JsonbShared(index) => {
+                LegacyVirtualColumnNameIndex::Shared(index)
+            }
+            CompactVirtualColumnLeaf::BooleanShared(index) => {
+                LegacyVirtualColumnNameIndex::TypedShared {
+                    data_type: LegacyVirtualColumnSharedDataType::Boolean,
+                    index,
+                }
+            }
+            CompactVirtualColumnLeaf::UInt64Shared(index) => {
+                LegacyVirtualColumnNameIndex::TypedShared {
+                    data_type: LegacyVirtualColumnSharedDataType::UInt64,
+                    index,
+                }
+            }
+            CompactVirtualColumnLeaf::Int64Shared(index) => {
+                LegacyVirtualColumnNameIndex::TypedShared {
+                    data_type: LegacyVirtualColumnSharedDataType::Int64,
+                    index,
+                }
+            }
+            CompactVirtualColumnLeaf::Float64Shared(index) => {
+                LegacyVirtualColumnNameIndex::TypedShared {
+                    data_type: LegacyVirtualColumnSharedDataType::Float64,
+                    index,
+                }
+            }
+            CompactVirtualColumnLeaf::StringShared(index) => {
+                LegacyVirtualColumnNameIndex::TypedShared {
+                    data_type: LegacyVirtualColumnSharedDataType::String,
+                    index,
+                }
+            }
         });
-        Ok(VirtualColumnNode { children, leaf })
+        Ok(LegacyVirtualColumnNode { children, leaf })
     }
 }
 
 pub fn encode_compact_virtual_column_nodes(
-    nodes: &HashMap<u32, VirtualColumnNode>,
+    nodes: &HashMap<u32, LegacyVirtualColumnNode>,
 ) -> Result<String> {
     let compact_nodes = nodes
         .iter()
@@ -463,7 +479,7 @@ fn compact_string_table_needs_json(string_table: &[String]) -> bool {
 }
 
 pub fn encode_compact_virtual_column_shared_ids(
-    typed_shared_column_ids: &VirtualColumnSharedColumnIdMap,
+    typed_shared_column_ids: &LegacyVirtualColumnSharedColumnIdMap,
 ) -> Result<String> {
     let mut compact_ids: HashMap<u32, CompactVirtualColumnSharedIds> = HashMap::new();
 
@@ -471,12 +487,24 @@ pub fn encode_compact_virtual_column_shared_ids(
         let compact = compact_ids.entry(*source_id).or_default();
         for (data_type, ids) in typed_ids {
             let id = match data_type {
-                VirtualColumnSharedDataType::Boolean => CompactVirtualColumnSharedId::Boolean(*ids),
-                VirtualColumnSharedDataType::UInt64 => CompactVirtualColumnSharedId::UInt64(*ids),
-                VirtualColumnSharedDataType::Int64 => CompactVirtualColumnSharedId::Int64(*ids),
-                VirtualColumnSharedDataType::Float64 => CompactVirtualColumnSharedId::Float64(*ids),
-                VirtualColumnSharedDataType::String => CompactVirtualColumnSharedId::String(*ids),
-                VirtualColumnSharedDataType::Jsonb => CompactVirtualColumnSharedId::Jsonb(*ids),
+                LegacyVirtualColumnSharedDataType::Boolean => {
+                    CompactVirtualColumnSharedId::Boolean(*ids)
+                }
+                LegacyVirtualColumnSharedDataType::UInt64 => {
+                    CompactVirtualColumnSharedId::UInt64(*ids)
+                }
+                LegacyVirtualColumnSharedDataType::Int64 => {
+                    CompactVirtualColumnSharedId::Int64(*ids)
+                }
+                LegacyVirtualColumnSharedDataType::Float64 => {
+                    CompactVirtualColumnSharedId::Float64(*ids)
+                }
+                LegacyVirtualColumnSharedDataType::String => {
+                    CompactVirtualColumnSharedId::String(*ids)
+                }
+                LegacyVirtualColumnSharedDataType::Jsonb => {
+                    CompactVirtualColumnSharedId::Jsonb(*ids)
+                }
             };
             compact.insert(id);
         }
@@ -491,19 +519,19 @@ pub fn encode_compact_virtual_column_shared_ids(
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct VirtualColumnIdWithMeta {
+pub struct LegacyVirtualColumnIdWithMeta {
     pub parquet_column_id: u32,
     pub meta: SingleColumnMeta,
     pub data_type: DataType,
 }
 
-impl VirtualColumnIdWithMeta {
+impl LegacyVirtualColumnIdWithMeta {
     /// Converts Parquet footer metadata into compact block-level virtual column
     /// metadata. An unsupported physical type is treated as corrupted metadata.
-    pub fn to_virtual_column_meta(&self) -> Result<VirtualColumnMeta> {
-        let physical_type = VirtualColumnPhysicalType::try_from_data_type(&self.data_type)?;
+    pub fn to_virtual_column_meta(&self) -> Result<LegacyVirtualColumnMeta> {
+        let physical_type = LegacyVirtualColumnPhysicalType::try_from_data_type(&self.data_type)?;
         let (data_type, extended_physical_type) = physical_type.encode();
-        Ok(VirtualColumnMeta {
+        Ok(LegacyVirtualColumnMeta {
             offset: self.meta.offset,
             len: self.meta.len,
             num_values: self.meta.num_values,
@@ -515,30 +543,30 @@ impl VirtualColumnIdWithMeta {
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct VirtualColumnFileMeta {
+pub struct LegacyVirtualColumnFileMeta {
     // All unique path segment strings in this file.
     pub string_table: Vec<String>,
     // Column metadata for all virtual columns (offset/len/num_values + type + column id).
-    pub column_metas: Vec<VirtualColumnIdWithMeta>,
+    pub column_metas: Vec<LegacyVirtualColumnIdWithMeta>,
     // Sparse paths are stored in shared map columns grouped by value type:
     // source_id -> data_type -> (key column, value column).
     #[serde(default)]
-    pub typed_shared_column_metas: VirtualColumnSharedColumnMetaMap,
+    pub typed_shared_column_metas: LegacyVirtualColumnSharedColumnMetaMap,
     // Per source column trie: source_column_id -> root node.
-    pub virtual_column_nodes: HashMap<u32, VirtualColumnNode>,
+    pub virtual_column_nodes: HashMap<u32, LegacyVirtualColumnNode>,
 }
 
-impl TryFrom<&VirtualColumnFileMeta> for Vec<u8> {
+impl TryFrom<&LegacyVirtualColumnFileMeta> for Vec<u8> {
     type Error = ErrorCode;
 
-    fn try_from(value: &VirtualColumnFileMeta) -> std::result::Result<Self, Self::Error> {
+    fn try_from(value: &LegacyVirtualColumnFileMeta) -> std::result::Result<Self, Self::Error> {
         bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(|e| {
             ErrorCode::StorageOther(format!("failed to encode vector index meta {:?}", e))
         })
     }
 }
 
-impl TryFrom<Bytes> for VirtualColumnFileMeta {
+impl TryFrom<Bytes> for LegacyVirtualColumnFileMeta {
     type Error = ErrorCode;
 
     fn try_from(value: Bytes) -> std::result::Result<Self, Self::Error> {
@@ -564,7 +592,7 @@ impl TryFrom<Bytes> for VirtualColumnFileMeta {
 // - VIRTUAL_COLUMN_SHARED_COLUMN_IDS_KEY: compact shared/typed-shared column id mapping.
 // Legacy metadata keys are still accepted as a fallback for old virtual column files.
 // Column offsets/lengths/num_values and shared map columns are derived from parquet metadata.
-impl TryFrom<ParquetMetaData> for VirtualColumnFileMeta {
+impl TryFrom<ParquetMetaData> for LegacyVirtualColumnFileMeta {
     type Error = ErrorCode;
 
     fn try_from(meta: ParquetMetaData) -> std::result::Result<Self, Self::Error> {
@@ -645,7 +673,7 @@ impl TryFrom<ParquetMetaData> for VirtualColumnFileMeta {
             };
             let data_type = data_type_from_path(&data_schema, chunk_meta.column_path().parts())?;
             let parquet_column_id = column_idx as u32;
-            column_metas.push(VirtualColumnIdWithMeta {
+            column_metas.push(LegacyVirtualColumnIdWithMeta {
                 parquet_column_id,
                 meta: res,
                 data_type,
@@ -723,13 +751,15 @@ fn get_compact_virtual_column_string_table(encoded_meta: &str) -> Result<Vec<Str
     Ok(encoded_meta.split('\0').map(str::to_string).collect())
 }
 
-fn get_virtual_column_nodes(encoded_meta: &str) -> Result<HashMap<u32, VirtualColumnNode>> {
+fn get_virtual_column_nodes(encoded_meta: &str) -> Result<HashMap<u32, LegacyVirtualColumnNode>> {
     serde_json::from_str(encoded_meta).map_err(|e| {
         ErrorCode::StorageOther(format!("failed to decode virtual column nodes {:?}", e))
     })
 }
 
-fn get_compact_virtual_column_nodes(encoded_meta: &str) -> Result<HashMap<u32, VirtualColumnNode>> {
+fn get_compact_virtual_column_nodes(
+    encoded_meta: &str,
+) -> Result<HashMap<u32, LegacyVirtualColumnNode>> {
     let compact_nodes: HashMap<u32, CompactVirtualColumnNode> = serde_json::from_str(encoded_meta)
         .map_err(|e| {
             ErrorCode::StorageOther(format!(
@@ -745,7 +775,7 @@ fn get_compact_virtual_column_nodes(encoded_meta: &str) -> Result<HashMap<u32, V
 
 fn get_legacy_virtual_column_shared_ids(
     encoded_meta: &str,
-) -> Result<VirtualColumnSharedColumnIdMap> {
+) -> Result<LegacyVirtualColumnSharedColumnIdMap> {
     let shared_ids: HashMap<u32, (u32, u32)> = serde_json::from_str(encoded_meta).map_err(|e| {
         ErrorCode::StorageOther(format!(
             "failed to decode virtual column shared ids {:?}",
@@ -757,7 +787,7 @@ fn get_legacy_virtual_column_shared_ids(
         .map(|(source_id, ids)| {
             (
                 source_id,
-                HashMap::from([(VirtualColumnSharedDataType::Jsonb, ids)]),
+                HashMap::from([(LegacyVirtualColumnSharedDataType::Jsonb, ids)]),
             )
         })
         .collect())
@@ -765,7 +795,7 @@ fn get_legacy_virtual_column_shared_ids(
 
 fn get_compact_virtual_column_shared_ids(
     encoded_meta: &str,
-) -> Result<VirtualColumnSharedColumnIdMap> {
+) -> Result<LegacyVirtualColumnSharedColumnIdMap> {
     let compact_ids: HashMap<u32, CompactVirtualColumnSharedIds> =
         serde_json::from_str(encoded_meta).map_err(|e| {
             ErrorCode::StorageOther(format!(
@@ -780,22 +810,22 @@ fn get_compact_virtual_column_shared_ids(
         for id in ids.ids {
             match id {
                 CompactVirtualColumnSharedId::Jsonb(jsonb) => {
-                    typed_ids.insert(VirtualColumnSharedDataType::Jsonb, jsonb);
+                    typed_ids.insert(LegacyVirtualColumnSharedDataType::Jsonb, jsonb);
                 }
                 CompactVirtualColumnSharedId::Boolean(boolean) => {
-                    typed_ids.insert(VirtualColumnSharedDataType::Boolean, boolean);
+                    typed_ids.insert(LegacyVirtualColumnSharedDataType::Boolean, boolean);
                 }
                 CompactVirtualColumnSharedId::UInt64(uint64) => {
-                    typed_ids.insert(VirtualColumnSharedDataType::UInt64, uint64);
+                    typed_ids.insert(LegacyVirtualColumnSharedDataType::UInt64, uint64);
                 }
                 CompactVirtualColumnSharedId::Int64(int64) => {
-                    typed_ids.insert(VirtualColumnSharedDataType::Int64, int64);
+                    typed_ids.insert(LegacyVirtualColumnSharedDataType::Int64, int64);
                 }
                 CompactVirtualColumnSharedId::Float64(float64) => {
-                    typed_ids.insert(VirtualColumnSharedDataType::Float64, float64);
+                    typed_ids.insert(LegacyVirtualColumnSharedDataType::Float64, float64);
                 }
                 CompactVirtualColumnSharedId::String(string) => {
-                    typed_ids.insert(VirtualColumnSharedDataType::String, string);
+                    typed_ids.insert(LegacyVirtualColumnSharedDataType::String, string);
                 }
             }
         }
@@ -940,13 +970,13 @@ mod tests {
         let root = nodes.get(&5).unwrap();
         assert_column_leaf(root, 4, 4);
         assert_shared_leaf(root, 6, 25);
-        assert_typed_shared_leaf(root, 7, VirtualColumnSharedDataType::Boolean, 325);
+        assert_typed_shared_leaf(root, 7, LegacyVirtualColumnSharedDataType::Boolean, 325);
 
         let shared_ids = get_legacy_virtual_column_shared_ids(r#"{"5":[125,126]}"#)?;
         assert_eq!(
             shared_ids
                 .get(&5)
-                .and_then(|ids| ids.get(&VirtualColumnSharedDataType::Jsonb)),
+                .and_then(|ids| ids.get(&LegacyVirtualColumnSharedDataType::Jsonb)),
             Some(&(125, 126))
         );
 
@@ -956,23 +986,23 @@ mod tests {
     #[test]
     fn test_encode_compact_virtual_column_nodes_omits_empty_children_and_shortens_leaf()
     -> Result<()> {
-        let mut child = VirtualColumnNode {
+        let mut child = LegacyVirtualColumnNode {
             children: HashMap::new(),
-            leaf: Some(VirtualColumnNameIndex::Column(4)),
+            leaf: Some(LegacyVirtualColumnNameIndex::Column(4)),
         };
-        child.children.insert(8, VirtualColumnNode {
+        child.children.insert(8, LegacyVirtualColumnNode {
             children: HashMap::new(),
-            leaf: Some(VirtualColumnNameIndex::Shared(25)),
+            leaf: Some(LegacyVirtualColumnNameIndex::Shared(25)),
         });
-        child.children.insert(9, VirtualColumnNode {
+        child.children.insert(9, LegacyVirtualColumnNode {
             children: HashMap::new(),
-            leaf: Some(VirtualColumnNameIndex::TypedShared {
-                data_type: VirtualColumnSharedDataType::Jsonb,
+            leaf: Some(LegacyVirtualColumnNameIndex::TypedShared {
+                data_type: LegacyVirtualColumnSharedDataType::Jsonb,
                 index: 26,
             }),
         });
 
-        let mut root = VirtualColumnNode {
+        let mut root = LegacyVirtualColumnNode {
             children: HashMap::new(),
             leaf: None,
         };
@@ -1017,11 +1047,11 @@ mod tests {
 
         assert_column_leaf(root, 10, 1);
         assert_shared_leaf(root, 11, 2);
-        assert_typed_shared_leaf(root, 12, VirtualColumnSharedDataType::Boolean, 3);
-        assert_typed_shared_leaf(root, 13, VirtualColumnSharedDataType::UInt64, 4);
-        assert_typed_shared_leaf(root, 14, VirtualColumnSharedDataType::Int64, 5);
-        assert_typed_shared_leaf(root, 15, VirtualColumnSharedDataType::Float64, 6);
-        assert_typed_shared_leaf(root, 16, VirtualColumnSharedDataType::String, 7);
+        assert_typed_shared_leaf(root, 12, LegacyVirtualColumnSharedDataType::Boolean, 3);
+        assert_typed_shared_leaf(root, 13, LegacyVirtualColumnSharedDataType::UInt64, 4);
+        assert_typed_shared_leaf(root, 14, LegacyVirtualColumnSharedDataType::Int64, 5);
+        assert_typed_shared_leaf(root, 15, LegacyVirtualColumnSharedDataType::Float64, 6);
+        assert_typed_shared_leaf(root, 16, LegacyVirtualColumnSharedDataType::String, 7);
 
         Ok(())
     }
@@ -1035,12 +1065,12 @@ mod tests {
     #[test]
     fn test_encode_decode_compact_virtual_column_shared_ids() -> Result<()> {
         let mut typed_ids = HashMap::new();
-        typed_ids.insert(VirtualColumnSharedDataType::Jsonb, (10, 11));
-        typed_ids.insert(VirtualColumnSharedDataType::Boolean, (12, 13));
-        typed_ids.insert(VirtualColumnSharedDataType::UInt64, (14, 15));
-        typed_ids.insert(VirtualColumnSharedDataType::Int64, (16, 17));
-        typed_ids.insert(VirtualColumnSharedDataType::Float64, (18, 19));
-        typed_ids.insert(VirtualColumnSharedDataType::String, (20, 21));
+        typed_ids.insert(LegacyVirtualColumnSharedDataType::Jsonb, (10, 11));
+        typed_ids.insert(LegacyVirtualColumnSharedDataType::Boolean, (12, 13));
+        typed_ids.insert(LegacyVirtualColumnSharedDataType::UInt64, (14, 15));
+        typed_ids.insert(LegacyVirtualColumnSharedDataType::Int64, (16, 17));
+        typed_ids.insert(LegacyVirtualColumnSharedDataType::Float64, (18, 19));
+        typed_ids.insert(LegacyVirtualColumnSharedDataType::String, (20, 21));
         let mut typed_shared_column_ids = HashMap::new();
         typed_shared_column_ids.insert(1, typed_ids);
 
@@ -1061,35 +1091,35 @@ mod tests {
         Ok(())
     }
 
-    fn assert_column_leaf(root: &VirtualColumnNode, child_id: u32, expected_index: u32) {
+    fn assert_column_leaf(root: &LegacyVirtualColumnNode, child_id: u32, expected_index: u32) {
         let child = root.children.get(&child_id).unwrap();
         assert!(child.children.is_empty());
         assert!(matches!(
             child.leaf,
-            Some(VirtualColumnNameIndex::Column(index)) if index == expected_index
+            Some(LegacyVirtualColumnNameIndex::Column(index)) if index == expected_index
         ));
     }
 
-    fn assert_shared_leaf(root: &VirtualColumnNode, child_id: u32, expected_index: u32) {
+    fn assert_shared_leaf(root: &LegacyVirtualColumnNode, child_id: u32, expected_index: u32) {
         let child = root.children.get(&child_id).unwrap();
         assert!(child.children.is_empty());
         assert!(matches!(
             child.leaf,
-            Some(VirtualColumnNameIndex::Shared(index)) if index == expected_index
+            Some(LegacyVirtualColumnNameIndex::Shared(index)) if index == expected_index
         ));
     }
 
     fn assert_typed_shared_leaf(
-        root: &VirtualColumnNode,
+        root: &LegacyVirtualColumnNode,
         child_id: u32,
-        expected_data_type: VirtualColumnSharedDataType,
+        expected_data_type: LegacyVirtualColumnSharedDataType,
         expected_index: u32,
     ) {
         let child = root.children.get(&child_id).unwrap();
         assert!(child.children.is_empty());
         assert!(matches!(
             child.leaf,
-            Some(VirtualColumnNameIndex::TypedShared { data_type, index })
+            Some(LegacyVirtualColumnNameIndex::TypedShared { data_type, index })
                 if data_type == expected_data_type && index == expected_index
         ));
     }

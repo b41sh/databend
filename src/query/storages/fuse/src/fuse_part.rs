@@ -44,7 +44,7 @@ use databend_storages_common_cache::size::scalar;
 use databend_storages_common_cache::size::vec;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
-use databend_storages_common_pruner::VirtualReadStepV2;
+use databend_storages_common_pruner::VirtualReadStep;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnGroupBloomMeta;
@@ -202,11 +202,11 @@ fn block_meta_index(b: &BlockMetaIndex) -> usize {
                 + btree_map(&v.fields, |_, _| 0)
                 + vec(&v.read_slots, none)
                 + hash_map(&v.virtual_column_stats, |_, s| column_statistics(s))
-                + option(&v.v2, |p| {
+                + option(&v.shredded, |p| {
                     std::mem::size_of_val(&**p)
                         + p.location.capacity()
                         + vec(&p.nodes, |n| match &n.step {
-                            VirtualReadStepV2::Field(name) => name.capacity(),
+                            VirtualReadStep::Field(name) => name.capacity(),
                             _ => 0,
                         })
                         + vec(&p.leaves, none)

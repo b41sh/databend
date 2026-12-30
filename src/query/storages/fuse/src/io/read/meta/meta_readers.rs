@@ -35,9 +35,9 @@ use databend_storages_common_cache::kinds::table;
 use databend_storages_common_cache::kinds::vector;
 use databend_storages_common_cache::kinds::virtual_column;
 use databend_storages_common_index::BloomIndexMeta;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
 use databend_storages_common_index::SpatialIndexMeta;
 use databend_storages_common_index::VectorIndexMeta;
-use databend_storages_common_index::VirtualColumnFileMeta;
 use databend_storages_common_table_meta::meta::CompactSegmentInfo;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::SegmentInfoVersion;
@@ -263,8 +263,8 @@ index_meta_reader!(SpatialIndexMeta, spatial::Meta, |meta| {
 index_meta_reader!(VectorIndexMeta, vector::Meta, |meta| {
     VectorIndexMeta::Legacy(SpatialIndexMeta::try_from(meta)?)
 });
-index_meta_reader!(VirtualColumnFileMeta, virtual_column::Meta, |meta| {
-    VirtualColumnFileMeta::try_from(meta)?
+index_meta_reader!(LegacyVirtualColumnFileMeta, virtual_column::Meta, |meta| {
+    LegacyVirtualColumnFileMeta::try_from(meta)?
 });
 
 /// The whole object at `path`, through the disk cache under the kind `D`.

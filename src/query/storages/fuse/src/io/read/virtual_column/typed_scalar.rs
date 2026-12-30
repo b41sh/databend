@@ -30,17 +30,17 @@ use databend_common_expression::types::NumberColumn;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::date::check_date;
 use databend_common_expression::types::timestamp::check_timestamp;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 
 /// Return the source column for `cast_to_target_type`. Only bypass Variant
 /// when the conversion preserves its result, including errors and TRY_CAST.
 /// The caller has ruled out residual values and list indexing.
 pub(super) fn read_typed_scalar(
-    kind: &VirtualTypedKindV2,
+    kind: &VirtualTypedKind,
     array: &ArrayRef,
     target: &DataType,
 ) -> Result<Option<Column>> {
-    use VirtualTypedKindV2 as Kind;
+    use VirtualTypedKind as Kind;
 
     let mismatch = || {
         ErrorCode::Internal(format!(

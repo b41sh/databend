@@ -23,16 +23,16 @@ use databend_common_sql::executor::physical_plans::MutationKind;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use parking_lot::Mutex;
 
 use super::JsonPathStatisticsBuilder;
+use super::LegacyVirtualColumnBuilder;
 use super::VirtualColumnBuilder;
-use super::VirtualColumnBuilderV2;
 use super::VirtualColumnFormat;
-use super::VirtualColumnLayoutPlannerV2;
+use super::VirtualColumnLayoutPlanner;
 use super::VirtualColumnState;
-use super::VirtualLayoutPolicyV2;
+use super::VirtualLayoutPolicy;
 use super::WriteSettings;
 use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
@@ -49,13 +49,13 @@ use crate::operations::virtual_column_source_fields;
 /// values, until `REFRESH VIRTUAL COLUMN ... OVERWRITE` plans a new one.
 #[derive(Clone)]
 pub enum VirtualBlockBuilder {
-    Legacy(Box<VirtualColumnBuilder>),
+    Legacy(Box<LegacyVirtualColumnBuilder>),
     Variant {
         schema: TableSchemaRef,
         offsets: Vec<usize>,
-        policy: VirtualLayoutPolicyV2,
+        policy: VirtualLayoutPolicy,
         batches: Vec<DataBlock>,
-        layout: Arc<Mutex<Option<Arc<VirtualLayoutV2>>>>,
+        layout: Arc<Mutex<Option<Arc<VirtualLayout>>>>,
     },
 }
 
@@ -72,13 +72,13 @@ impl VirtualBlockBuilder {
         {
             return (None, None);
         }
-        let policy = table.virtual_column_layout_policy();
+        let policy = table.legacy_virtual_column_layout_policy();
         match (table.virtual_column_format(), kind) {
             (
                 VirtualColumnFormat::Legacy,
                 MutationKind::Recluster | MutationKind::Compact | MutationKind::Refresh,
             ) => (
-                VirtualColumnBuilder::try_create(schema, policy)
+                LegacyVirtualColumnBuilder::try_create(schema, policy)
                     .ok()
                     .map(|b| Self::Legacy(Box::new(b))),
                 None,
@@ -88,7 +88,7 @@ impl VirtualBlockBuilder {
                 let builder = (!offsets.is_empty()).then(|| Self::Variant {
                     schema,
                     offsets,
-                    policy: table.virtual_layout_policy_v2(),
+                    policy: table.virtual_layout_policy(),
                     batches: Vec::new(),
                     layout: Arc::default(),
                 });
@@ -187,7 +187,7 @@ impl VirtualBlockBuilder {
             None => {
                 // Planned without the lock: writers of other blocks may plan
                 // at the same time, and the first one to finish is kept.
-                let mut planner = VirtualColumnLayoutPlannerV2::try_create(schema.clone(), policy)?;
+                let mut planner = VirtualColumnLayoutPlanner::try_create(schema.clone(), policy)?;
                 for batch in &batches {
                     planner.add_block(batch)?;
                 }
@@ -200,7 +200,7 @@ impl VirtualBlockBuilder {
                     .clone()
             }
         };
-        let mut builder = VirtualColumnBuilderV2::try_create(schema, layout.clone())?;
+        let mut builder = VirtualColumnBuilder::try_create(schema, layout.clone())?;
         for batch in batches {
             builder.add_block(&batch)?;
         }

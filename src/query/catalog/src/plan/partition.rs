@@ -29,10 +29,10 @@ use databend_common_metrics::cluster::metrics_inc_partition_placement;
 use databend_meta_client::types::NodeInfo;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::BlockTopN;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::RawBlockHLL;
 use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::VirtualLayout;
 use parking_lot::RwLock;
 use rand::prelude::SliceRandom;
 use rand::thread_rng;
@@ -649,13 +649,13 @@ pub struct RetainedBlockMeta {
     /// Local index into the enclosing container's `virtual_schemas`.
     pub virtual_schema_index: usize,
     /// Resolved before the block loses its source segment's layout table.
-    pub virtual_layout_v2: Option<Arc<VirtualLayoutV2>>,
+    pub virtual_layout: Option<Arc<VirtualLayout>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct ReclusterInfoSideCar {
     pub merged_blocks: Vec<RetainedBlockMeta>,
-    pub virtual_schemas: Vec<Option<Arc<VirtualSegmentSchema>>>,
+    pub virtual_schemas: Vec<Option<Arc<LegacyVirtualSegmentSchema>>>,
     pub removed_segment_indexes: Vec<usize>,
     pub removed_statistics: Statistics,
     /// Initial count from planning, before workers report their deletions.

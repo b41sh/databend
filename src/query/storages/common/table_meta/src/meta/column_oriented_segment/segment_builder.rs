@@ -44,14 +44,14 @@ use crate::meta::ClusterKeyInfo;
 use crate::meta::ClusterStatistics;
 use crate::meta::ColumnStatistics;
 use crate::meta::DraftVirtualBlockMeta;
+use crate::meta::LegacyVirtualBlockMeta;
+use crate::meta::LegacyVirtualSegmentSchema;
 use crate::meta::Location;
 use crate::meta::MetaEncoding;
 use crate::meta::PartitionStatistics;
 use crate::meta::Statistics;
-use crate::meta::VirtualBlockMeta;
-use crate::meta::VirtualLayoutV2;
-use crate::meta::VirtualSegmentLayoutsBuilderV2;
-use crate::meta::VirtualSegmentSchema;
+use crate::meta::VirtualLayout;
+use crate::meta::VirtualSegmentLayoutsBuilder;
 use crate::meta::format::encode;
 use crate::meta::merge_column_statistics;
 use crate::meta::reduce_cluster_statistics;
@@ -70,14 +70,14 @@ pub enum VirtualBlockInput {
     Draft(DraftVirtualBlockMeta),
     /// A compact/recluster survivor whose old layout index is segment-local.
     Retained {
-        schema: Option<Arc<VirtualSegmentSchema>>,
-        layout: Option<Arc<VirtualLayoutV2>>,
+        schema: Option<Arc<LegacyVirtualSegmentSchema>>,
+        layout: Option<Arc<VirtualLayout>>,
     },
     /// A surviving block from an existing segment. Its persisted path indexes
     /// and direct column ids must be interpreted through the original schema.
     Existing {
         /// `None` represents legacy or unavailable segment schema metadata.
-        schema: Option<Arc<VirtualSegmentSchema>>,
+        schema: Option<Arc<LegacyVirtualSegmentSchema>>,
     },
 }
 
@@ -87,7 +87,7 @@ impl VirtualBlockInput {
     pub fn register_layout(
         &mut self,
         block: &mut Arc<BlockMeta>,
-        layouts: &mut VirtualSegmentLayoutsBuilderV2,
+        layouts: &mut VirtualSegmentLayoutsBuilder,
     ) -> Result<()> {
         match self {
             Self::Draft(draft) => {
@@ -95,7 +95,7 @@ impl VirtualBlockInput {
                     let (meta, layout) = *shredded;
                     // A sidecar that was just written matches its layout.
                     meta.validate_layout(&layout, block.row_count)?;
-                    Arc::make_mut(block).virtual_block_meta_v2 = Some(meta);
+                    Arc::make_mut(block).virtual_block_meta = Some(meta);
                     // Dropped only if the layout table of the segment is
                     // full: the block then reads its source columns, and
                     // vacuum removes the sidecar that nothing refers to.
@@ -133,7 +133,7 @@ pub struct ColumnOrientedSegmentBuilder {
     bloom_filter_index_size: Vec<u64>,
     inverted_index_size: Vec<Option<u64>>,
     inverted_index_metas: Vec<Option<Vec<u8>>>,
-    virtual_block_meta: Vec<Option<VirtualBlockMeta>>,
+    legacy_virtual_block_meta: Vec<Option<LegacyVirtualBlockMeta>>,
     compression: Vec<u8>,
     create_on: Vec<Option<i64>>,
     column_stats: HashMap<ColumnId, ColStatBuilder>,
@@ -239,7 +239,8 @@ impl SegmentBuilder for ColumnOrientedSegmentBuilder {
                 .map(|metas| encode(&MetaEncoding::MessagePack, metas))
                 .transpose()?,
         );
-        self.virtual_block_meta.push(block_meta.virtual_block_meta);
+        self.legacy_virtual_block_meta
+            .push(block_meta.legacy_virtual_block_meta);
         self.compression.push(block_meta.compression.to_u8());
         self.create_on
             .push(block_meta.create_on.map(|t| t.timestamp()));
@@ -358,7 +359,7 @@ impl SegmentBuilder for ColumnOrientedSegmentBuilder {
             bloom_filter_index_size: Vec::with_capacity(initial_capacity),
             inverted_index_size: Vec::with_capacity(initial_capacity),
             inverted_index_metas: Vec::with_capacity(initial_capacity),
-            virtual_block_meta: Vec::with_capacity(initial_capacity),
+            legacy_virtual_block_meta: Vec::with_capacity(initial_capacity),
             compression: Vec::with_capacity(initial_capacity),
             create_on: Vec::with_capacity(initial_capacity),
             column_stats,
@@ -402,9 +403,9 @@ impl ColumnOrientedSegmentBuilder {
                 .sum::<u64>();
 
         let mut virtual_block_count = 0;
-        for virtual_block_meta in self.virtual_block_meta.iter().flatten() {
+        for legacy_virtual_block_meta in self.legacy_virtual_block_meta.iter().flatten() {
             virtual_block_count += 1;
-            index_size += virtual_block_meta.virtual_column_size;
+            index_size += legacy_virtual_block_meta.virtual_column_size;
         }
 
         let col_stats = self
@@ -436,8 +437,8 @@ impl ColumnOrientedSegmentBuilder {
             cluster_stats,
             partition_stats,
             virtual_block_count: Some(virtual_block_count),
-            virtual_segment_schema: None,
-            virtual_layouts_v2: None,
+            legacy_virtual_segment_schema: None,
+            virtual_layouts: None,
             additional_stats_meta,
         })
     }

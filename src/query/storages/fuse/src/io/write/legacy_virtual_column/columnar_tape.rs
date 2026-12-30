@@ -45,8 +45,8 @@ use databend_common_expression::types::i256;
 use databend_common_expression::types::number::F64;
 use databend_common_expression::types::string::StringColumnBuilder;
 use databend_common_functions::BUILTIN_FUNCTIONS;
-use databend_storages_common_index::VirtualColumnSharedDataType;
-use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
+use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use jsonb::ExtensionValue;
 use jsonb::LeafKind;
 use jsonb::LeafSpan;
@@ -145,15 +145,15 @@ impl InferredTypeState {
         }
     }
 
-    pub(super) fn physical_type(&self, has_json_null: bool) -> VirtualColumnPhysicalType {
+    pub(super) fn physical_type(&self, has_json_null: bool) -> LegacyVirtualColumnPhysicalType {
         if has_json_null {
-            return VirtualColumnPhysicalType::Jsonb;
+            return LegacyVirtualColumnPhysicalType::Jsonb;
         }
         match self {
             Self::Typed(dt) => {
-                data_type_to_physical_type(dt).unwrap_or(VirtualColumnPhysicalType::Jsonb)
+                data_type_to_physical_type(dt).unwrap_or(LegacyVirtualColumnPhysicalType::Jsonb)
             }
-            Self::Unseen | Self::FallbackJsonb => VirtualColumnPhysicalType::Jsonb,
+            Self::Unseen | Self::FallbackJsonb => LegacyVirtualColumnPhysicalType::Jsonb,
         }
     }
 }
@@ -350,7 +350,7 @@ fn fill_sparse_values<T: Clone + Default>(
 }
 
 pub(super) fn direct_column_table_type(
-    physical_type: &VirtualColumnPhysicalType,
+    physical_type: &LegacyVirtualColumnPhysicalType,
 ) -> Result<TableDataType> {
     let data_type = DataType::from(&physical_type.table_data_type()).wrap_nullable();
     infer_schema_type(&data_type)
@@ -359,14 +359,14 @@ pub(super) fn direct_column_table_type(
 pub(super) fn build_direct_column(
     total_rows: usize,
     tape: &PathTape,
-    physical_type: &VirtualColumnPhysicalType,
+    physical_type: &LegacyVirtualColumnPhysicalType,
     bufs: &[Buffer<u8>],
 ) -> Result<(Column, TableDataType)> {
     let data_type = DataType::from(&physical_type.table_data_type()).wrap_nullable();
     let table_type = direct_column_table_type(physical_type)?;
 
     let column = match physical_type {
-        VirtualColumnPhysicalType::Jsonb => {
+        LegacyVirtualColumnPhysicalType::Jsonb => {
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
             let est: usize = tape.cells.iter().map(|c| c.span.jsonb_len()).sum();
             let mut builder = BinaryColumnBuilder::with_capacity(total_rows, est);
@@ -386,7 +386,7 @@ pub(super) fn build_direct_column(
             }
             Column::Variant(builder.build()).wrap_nullable(Some(validity.into()))
         }
-        VirtualColumnPhysicalType::Boolean => {
+        LegacyVirtualColumnPhysicalType::Boolean => {
             let mut values = MutableBitmap::from_len_zeroed(total_rows);
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
             for &cell in &tape.cells {
@@ -398,19 +398,19 @@ pub(super) fn build_direct_column(
             }
             Column::Boolean(values.into()).wrap_nullable(Some(validity.into()))
         }
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64) => {
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64) => {
             let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, number_u64);
             Column::Number(NumberColumn::UInt64(vals.into())).wrap_nullable(Some(valid))
         }
-        VirtualColumnPhysicalType::Number(NumberDataType::Int64) => {
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int64) => {
             let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, number_i64);
             Column::Number(NumberColumn::Int64(vals.into())).wrap_nullable(Some(valid))
         }
-        VirtualColumnPhysicalType::Number(NumberDataType::Float64) => {
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::Float64) => {
             let (vals, valid) = fill_sparse_values(total_rows, &tape.cells, bufs, number_f64);
             Column::Number(NumberColumn::Float64(vals.into())).wrap_nullable(Some(valid))
         }
-        VirtualColumnPhysicalType::String => {
+        LegacyVirtualColumnPhysicalType::String => {
             let mut builder = StringColumnBuilder::with_capacity(total_rows);
             let mut validity = MutableBitmap::from_len_zeroed(total_rows);
             let mut next_row = 0usize;
@@ -464,7 +464,7 @@ pub(super) fn build_direct_column(
 /// Preserves ascending `key_name_index` order within every row without
 /// per-row `HashMap` or `Vec` allocations.
 pub(super) fn build_shared_map_column(
-    data_type: VirtualColumnSharedDataType,
+    data_type: LegacyVirtualColumnSharedDataType,
     shared_path_ids: &[usize],
     tapes: &[PathTape],
     total_rows: usize,
@@ -505,7 +505,7 @@ pub(super) fn build_shared_map_column(
 
     let keys_col = Column::Number(NumberColumn::UInt32(keys.into()));
     let values_col = match data_type {
-        VirtualColumnSharedDataType::Boolean => {
+        LegacyVirtualColumnSharedDataType::Boolean => {
             let mut bits = MutableBitmap::from_len_zeroed(total_entries);
             for (i, cell) in gathered.iter().enumerate() {
                 if cell.span.kind() == LeafKind::True {
@@ -514,35 +514,35 @@ pub(super) fn build_shared_map_column(
             }
             Column::Boolean(bits.into())
         }
-        VirtualColumnSharedDataType::UInt64 => Column::Number(NumberColumn::UInt64(
+        LegacyVirtualColumnSharedDataType::UInt64 => Column::Number(NumberColumn::UInt64(
             gathered
                 .iter()
                 .map(|c| number_u64(c.number(bufs)))
                 .collect::<Vec<_>>()
                 .into(),
         )),
-        VirtualColumnSharedDataType::Int64 => Column::Number(NumberColumn::Int64(
+        LegacyVirtualColumnSharedDataType::Int64 => Column::Number(NumberColumn::Int64(
             gathered
                 .iter()
                 .map(|c| number_i64(c.number(bufs)))
                 .collect::<Vec<_>>()
                 .into(),
         )),
-        VirtualColumnSharedDataType::Float64 => Column::Number(NumberColumn::Float64(
+        LegacyVirtualColumnSharedDataType::Float64 => Column::Number(NumberColumn::Float64(
             gathered
                 .iter()
                 .map(|c| number_f64(c.number(bufs)))
                 .collect::<Vec<_>>()
                 .into(),
         )),
-        VirtualColumnSharedDataType::String => {
+        LegacyVirtualColumnSharedDataType::String => {
             let mut builder = StringColumnBuilder::with_capacity(total_entries);
             for &cell in &gathered {
                 builder.put_and_commit(cell.as_str(bufs));
             }
             Column::String(builder.build())
         }
-        VirtualColumnSharedDataType::Jsonb => {
+        LegacyVirtualColumnSharedDataType::Jsonb => {
             let est: usize = gathered.iter().map(|c| c.span.jsonb_len()).sum();
             let mut builder = BinaryColumnBuilder::with_capacity(total_entries, est);
             for &cell in &gathered {
@@ -560,32 +560,32 @@ pub(super) fn build_shared_map_column(
 }
 
 pub(super) fn shared_data_type_from_variant_type(
-    value_type: &VirtualColumnPhysicalType,
-) -> VirtualColumnSharedDataType {
+    value_type: &LegacyVirtualColumnPhysicalType,
+) -> LegacyVirtualColumnSharedDataType {
     match value_type {
-        VirtualColumnPhysicalType::Boolean => VirtualColumnSharedDataType::Boolean,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64) => {
-            VirtualColumnSharedDataType::UInt64
+        LegacyVirtualColumnPhysicalType::Boolean => LegacyVirtualColumnSharedDataType::Boolean,
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64) => {
+            LegacyVirtualColumnSharedDataType::UInt64
         }
-        VirtualColumnPhysicalType::Number(NumberDataType::Int64) => {
-            VirtualColumnSharedDataType::Int64
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int64) => {
+            LegacyVirtualColumnSharedDataType::Int64
         }
-        VirtualColumnPhysicalType::Number(NumberDataType::Float64) => {
-            VirtualColumnSharedDataType::Float64
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::Float64) => {
+            LegacyVirtualColumnSharedDataType::Float64
         }
-        VirtualColumnPhysicalType::String => VirtualColumnSharedDataType::String,
-        _ => VirtualColumnSharedDataType::Jsonb,
+        LegacyVirtualColumnPhysicalType::String => LegacyVirtualColumnSharedDataType::String,
+        _ => LegacyVirtualColumnSharedDataType::Jsonb,
     }
 }
 
-pub(super) fn shared_value_data_type(data_type: VirtualColumnSharedDataType) -> DataType {
+pub(super) fn shared_value_data_type(data_type: LegacyVirtualColumnSharedDataType) -> DataType {
     match data_type {
-        VirtualColumnSharedDataType::Boolean => DataType::Boolean,
-        VirtualColumnSharedDataType::UInt64 => DataType::Number(NumberDataType::UInt64),
-        VirtualColumnSharedDataType::Int64 => DataType::Number(NumberDataType::Int64),
-        VirtualColumnSharedDataType::Float64 => DataType::Number(NumberDataType::Float64),
-        VirtualColumnSharedDataType::String => DataType::String,
-        VirtualColumnSharedDataType::Jsonb => DataType::Variant,
+        LegacyVirtualColumnSharedDataType::Boolean => DataType::Boolean,
+        LegacyVirtualColumnSharedDataType::UInt64 => DataType::Number(NumberDataType::UInt64),
+        LegacyVirtualColumnSharedDataType::Int64 => DataType::Number(NumberDataType::Int64),
+        LegacyVirtualColumnSharedDataType::Float64 => DataType::Number(NumberDataType::Float64),
+        LegacyVirtualColumnSharedDataType::String => DataType::String,
+        LegacyVirtualColumnSharedDataType::Jsonb => DataType::Variant,
     }
 }
 
@@ -621,19 +621,19 @@ pub(super) fn merge_virtual_data_types(left: DataType, right: DataType) -> Optio
 
 pub(super) fn data_type_to_physical_type(
     data_type: &DataType,
-) -> Option<VirtualColumnPhysicalType> {
+) -> Option<LegacyVirtualColumnPhysicalType> {
     match data_type.remove_nullable() {
-        DataType::Variant => Some(VirtualColumnPhysicalType::Jsonb),
-        DataType::Boolean => Some(VirtualColumnPhysicalType::Boolean),
-        DataType::Number(n) => Some(VirtualColumnPhysicalType::Number(n)),
-        DataType::Decimal(s) => Some(VirtualColumnPhysicalType::Decimal(s.into())),
-        DataType::String => Some(VirtualColumnPhysicalType::String),
-        DataType::Binary => Some(VirtualColumnPhysicalType::Binary),
-        DataType::Date => Some(VirtualColumnPhysicalType::Date),
-        DataType::Timestamp => Some(VirtualColumnPhysicalType::Timestamp),
-        DataType::TimestampTz => Some(VirtualColumnPhysicalType::TimestampTz),
-        DataType::Interval => Some(VirtualColumnPhysicalType::Interval),
-        DataType::Array(inner) => Some(VirtualColumnPhysicalType::Array(Box::new(
+        DataType::Variant => Some(LegacyVirtualColumnPhysicalType::Jsonb),
+        DataType::Boolean => Some(LegacyVirtualColumnPhysicalType::Boolean),
+        DataType::Number(n) => Some(LegacyVirtualColumnPhysicalType::Number(n)),
+        DataType::Decimal(s) => Some(LegacyVirtualColumnPhysicalType::Decimal(s.into())),
+        DataType::String => Some(LegacyVirtualColumnPhysicalType::String),
+        DataType::Binary => Some(LegacyVirtualColumnPhysicalType::Binary),
+        DataType::Date => Some(LegacyVirtualColumnPhysicalType::Date),
+        DataType::Timestamp => Some(LegacyVirtualColumnPhysicalType::Timestamp),
+        DataType::TimestampTz => Some(LegacyVirtualColumnPhysicalType::TimestampTz),
+        DataType::Interval => Some(LegacyVirtualColumnPhysicalType::Interval),
+        DataType::Array(inner) => Some(LegacyVirtualColumnPhysicalType::Array(Box::new(
             data_type_to_physical_type(&inner)?,
         ))),
         _ => None,
@@ -651,7 +651,7 @@ mod tests {
     use databend_common_expression::types::DecimalSize;
     use databend_common_expression::types::NumberDataType;
     use databend_common_expression::types::i256;
-    use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
+    use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 
     use super::super::path_trie::JsonbPathTrie;
     use super::super::path_trie::visit_raw_jsonb_object_leaves;
@@ -729,7 +729,7 @@ mod tests {
         assert_eq!(result, Some(DataType::Decimal(expected_size)));
         assert_eq!(
             data_type_to_physical_type(result.as_ref().unwrap()),
-            Some(VirtualColumnPhysicalType::Decimal(
+            Some(LegacyVirtualColumnPhysicalType::Decimal(
                 DecimalDataType::Decimal256(expected_size)
             ))
         );
@@ -800,7 +800,10 @@ mod tests {
         ] {
             state.observe(scalar.as_ref().infer_data_type());
         }
-        assert_eq!(state.physical_type(false), VirtualColumnPhysicalType::Jsonb);
+        assert_eq!(
+            state.physical_type(false),
+            LegacyVirtualColumnPhysicalType::Jsonb
+        );
     }
 
     #[test]
@@ -833,7 +836,7 @@ mod tests {
         let size = DecimalSize::new(18, 3).unwrap();
         assert_eq!(
             data_type_to_physical_type(&DataType::Decimal(size)),
-            Some(VirtualColumnPhysicalType::Decimal(
+            Some(LegacyVirtualColumnPhysicalType::Decimal(
                 DecimalDataType::Decimal64(size)
             ))
         );
@@ -875,28 +878,28 @@ mod tests {
         };
 
         for (name, expected_ty) in [
-            ("b", VirtualColumnPhysicalType::Boolean),
+            ("b", LegacyVirtualColumnPhysicalType::Boolean),
             (
                 "u",
-                VirtualColumnPhysicalType::Number(NumberDataType::UInt64),
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64),
             ),
             (
                 "i",
-                VirtualColumnPhysicalType::Number(NumberDataType::Int64),
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Int64),
             ),
             (
                 "d",
-                VirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal128(
+                LegacyVirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal128(
                     DecimalSize::new(19, 2).unwrap(),
                 )),
             ),
             (
                 "f",
-                VirtualColumnPhysicalType::Number(NumberDataType::Float64),
+                LegacyVirtualColumnPhysicalType::Number(NumberDataType::Float64),
             ),
-            ("s", VirtualColumnPhysicalType::String),
-            ("m", VirtualColumnPhysicalType::Jsonb),
-            ("arr", VirtualColumnPhysicalType::Jsonb),
+            ("s", LegacyVirtualColumnPhysicalType::String),
+            ("m", LegacyVirtualColumnPhysicalType::Jsonb),
+            ("arr", LegacyVirtualColumnPhysicalType::Jsonb),
         ] {
             let tape = &tapes[pid_of(name)];
             let phys = tape.type_state.physical_type(tape.has_json_null);
@@ -935,7 +938,7 @@ mod tests {
 
         let shared_pids = [pid_of("m"), pid_of("arr")];
         let map_col = build_shared_map_column(
-            VirtualColumnSharedDataType::Jsonb,
+            LegacyVirtualColumnSharedDataType::Jsonb,
             &shared_pids,
             &tapes,
             3,
@@ -990,13 +993,13 @@ mod tests {
             .unwrap();
         }
         let phys = tape.type_state.physical_type(tape.has_json_null);
-        assert!(matches!(phys, VirtualColumnPhysicalType::Decimal(_)));
+        assert!(matches!(phys, LegacyVirtualColumnPhysicalType::Decimal(_)));
         let (col, _) = build_direct_column(2, &tape, &phys, &bufs).unwrap();
         assert_eq!(col.len(), 2);
 
         for ((s, e), expected) in [
-            (r2, VirtualColumnPhysicalType::Date),
-            (r3, VirtualColumnPhysicalType::Timestamp),
+            (r2, LegacyVirtualColumnPhysicalType::Date),
+            (r3, LegacyVirtualColumnPhysicalType::Timestamp),
         ] {
             let mut t = PathTape::default();
             visit_raw_jsonb_object_leaves(&shared.as_slice()[s..e], &mut trie, |_, leaf| {
@@ -1055,12 +1058,12 @@ mod tests {
         };
 
         for (dt, p0, p1) in [
-            (VirtualColumnSharedDataType::Boolean, "b1", "b2"),
-            (VirtualColumnSharedDataType::UInt64, "u1", "u2"),
-            (VirtualColumnSharedDataType::Int64, "i1", "i2"),
-            (VirtualColumnSharedDataType::Float64, "f1", "f2"),
-            (VirtualColumnSharedDataType::String, "s1", "s2"),
-            (VirtualColumnSharedDataType::Jsonb, "j1", "j2"),
+            (LegacyVirtualColumnSharedDataType::Boolean, "b1", "b2"),
+            (LegacyVirtualColumnSharedDataType::UInt64, "u1", "u2"),
+            (LegacyVirtualColumnSharedDataType::Int64, "i1", "i2"),
+            (LegacyVirtualColumnSharedDataType::Float64, "f1", "f2"),
+            (LegacyVirtualColumnSharedDataType::String, "s1", "s2"),
+            (LegacyVirtualColumnSharedDataType::Jsonb, "j1", "j2"),
         ] {
             let pids = [pid_of(p0), pid_of(p1)];
             let col = build_shared_map_column(dt, &pids, &tapes, 5, &bufs);
@@ -1078,31 +1081,31 @@ mod tests {
             assert_eq!(keys, &[0, 1, expected_row3_key], "{dt:?}");
 
             match dt {
-                VirtualColumnSharedDataType::Boolean => {
+                LegacyVirtualColumnSharedDataType::Boolean => {
                     let v = kv[1].as_boolean().unwrap();
                     assert_eq!(
                         (v.get_bit(0), v.get_bit(1), v.get_bit(2)),
                         (true, false, true)
                     );
                 }
-                VirtualColumnSharedDataType::UInt64 => {
+                LegacyVirtualColumnSharedDataType::UInt64 => {
                     let v = kv[1].as_number().unwrap().as_u_int64().unwrap().as_slice();
                     assert_eq!(v, &[10, 20, 99]);
                 }
-                VirtualColumnSharedDataType::Int64 => {
+                LegacyVirtualColumnSharedDataType::Int64 => {
                     let v = kv[1].as_number().unwrap().as_int64().unwrap().as_slice();
                     assert_eq!(v, &[-5, -9, -1]);
                 }
-                VirtualColumnSharedDataType::Float64 => {
+                LegacyVirtualColumnSharedDataType::Float64 => {
                     let v = kv[1].as_number().unwrap().as_float64().unwrap().as_slice();
                     assert_eq!(v.len(), 3);
                     assert_eq!((v[0].0, v[1].0, v[2].0), (1.5e10, -2.5e10, 3.0e10));
                 }
-                VirtualColumnSharedDataType::String => {
+                LegacyVirtualColumnSharedDataType::String => {
                     let v: Vec<&str> = kv[1].as_string().unwrap().iter().collect();
                     assert_eq!(v, vec!["a", "b", "z"]);
                 }
-                VirtualColumnSharedDataType::Jsonb => {
+                LegacyVirtualColumnSharedDataType::Jsonb => {
                     let v = kv[1].as_variant().unwrap();
                     assert_eq!(
                         jsonb::from_slice(v.index(0).unwrap()).unwrap().to_string(),
@@ -1169,7 +1172,7 @@ mod tests {
         let p_missing = t_missing.type_state.physical_type(t_missing.has_json_null);
         assert_eq!(
             p_missing,
-            VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+            LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
         );
         let (c_missing, _) = build_direct_column(4, &t_missing, &p_missing, &bufs).unwrap();
         let n_missing = c_missing.as_nullable().unwrap();
@@ -1194,7 +1197,7 @@ mod tests {
         let t_jnull = build_tape(&[(0, r_u7), (1, r_jnull), (2, r_empty)]);
         assert!(t_jnull.has_json_null);
         let p_jnull = t_jnull.type_state.physical_type(t_jnull.has_json_null);
-        assert_eq!(p_jnull, VirtualColumnPhysicalType::Jsonb);
+        assert_eq!(p_jnull, LegacyVirtualColumnPhysicalType::Jsonb);
         let (c_jnull, _) = build_direct_column(3, &t_jnull, &p_jnull, &bufs).unwrap();
         let n_jnull = c_jnull.as_nullable().unwrap();
         assert_eq!(
@@ -1213,7 +1216,7 @@ mod tests {
         let p_u64_i64 = t_u64_i64.type_state.physical_type(t_u64_i64.has_json_null);
         assert_eq!(
             p_u64_i64,
-            VirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal128(
+            LegacyVirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal128(
                 DecimalSize::new(20, 0).unwrap()
             ))
         );
@@ -1247,7 +1250,7 @@ mod tests {
         let p_nan = t_nan.type_state.physical_type(t_nan.has_json_null);
         assert_eq!(
             p_nan,
-            VirtualColumnPhysicalType::Number(NumberDataType::Float64)
+            LegacyVirtualColumnPhysicalType::Number(NumberDataType::Float64)
         );
         let (c_nan, _) = build_direct_column(1, &t_nan, &p_nan, &bufs).unwrap();
         assert!(
@@ -1266,7 +1269,7 @@ mod tests {
 
         let t_bin = build_tape(&[(0, r_bin)]);
         let p_bin = t_bin.type_state.physical_type(t_bin.has_json_null);
-        assert_eq!(p_bin, VirtualColumnPhysicalType::Binary);
+        assert_eq!(p_bin, LegacyVirtualColumnPhysicalType::Binary);
         let (c_bin, _) = build_direct_column(1, &t_bin, &p_bin, &bufs).unwrap();
         assert_eq!(
             c_bin
@@ -1282,7 +1285,7 @@ mod tests {
 
         let t_mixed = build_tape(&[(0, r_bin), (1, r_u7)]);
         let p_mixed = t_mixed.type_state.physical_type(t_mixed.has_json_null);
-        assert_eq!(p_mixed, VirtualColumnPhysicalType::Jsonb);
+        assert_eq!(p_mixed, LegacyVirtualColumnPhysicalType::Jsonb);
         let (c_mixed, _) = build_direct_column(2, &t_mixed, &p_mixed, &bufs).unwrap();
         assert_eq!(
             jsonb::from_slice(

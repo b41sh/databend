@@ -40,11 +40,11 @@ use databend_storages_common_index::InvertedIndexMeta;
 use databend_storages_common_index::InvertedIndexPayloadBytes;
 use databend_storages_common_index::InvertedIndexSearcher;
 use databend_storages_common_index::InvertedIndexTermInfo;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
 use databend_storages_common_index::SpatialIndexFile;
 use databend_storages_common_index::SpatialIndexMeta;
 use databend_storages_common_index::VectorIndexFile;
 use databend_storages_common_index::VectorIndexMeta;
-use databend_storages_common_index::VirtualColumnFileMeta;
 use databend_storages_common_index::filters::FilterImpl;
 use parquet::file::metadata::ParquetMetaData;
 
@@ -130,7 +130,7 @@ pub struct IndexMetaCache {
     pub bloom: MemCache<Arc<BloomIndexMeta>>,
     pub vector: MemCache<Arc<VectorIndexMeta>>,
     pub spatial: MemCache<Arc<SpatialIndexMeta>>,
-    pub virtual_column: MemCache<Arc<VirtualColumnFileMeta>>,
+    pub virtual_column: MemCache<Arc<LegacyVirtualColumnFileMeta>>,
 }
 
 impl IndexMetaCache {

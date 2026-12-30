@@ -477,11 +477,11 @@ impl StreamBlockBuilder {
                 .as_ref()
                 .map(|v| v.ngram_size)
                 .unwrap_or_default(),
-            virtual_path_statistics: None,
-            virtual_block_meta_v2: None,
-            virtual_layout_v2_empty: false,
-            column_groups: Vec::new(),
+            legacy_virtual_path_statistics: None,
             virtual_block_meta: None,
+            virtual_layout_empty: false,
+            column_groups: Vec::new(),
+            legacy_virtual_block_meta: None,
         };
         // Vector/spatial statistics already live in the block meta above; the pending output
         // only carries payloads awaiting upload.

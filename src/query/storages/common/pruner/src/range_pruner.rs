@@ -106,13 +106,13 @@ fn build_virtual_col_stats(
 ) -> Option<VirtualColumnStatsOfNames> {
     let virtual_refs = virtual_refs.filter(|refs| !refs.is_empty())?;
     let schema = projected_virtual_schema?;
-    let shredded = block_meta.virtual_block_meta_v2.as_ref().and_then(|meta| {
-        let projection = schema.layouts_v2.get(meta.layout_index as usize)?;
+    let shredded = block_meta.virtual_block_meta.as_ref().and_then(|meta| {
+        let projection = schema.layouts.get(meta.layout_index as usize)?;
         meta.validate_layout(&projection.layout, block_meta.row_count)
             .ok()?;
         Some((projection, meta))
     });
-    if shredded.is_none() && block_meta.virtual_block_meta.is_none() {
+    if shredded.is_none() && block_meta.legacy_virtual_block_meta.is_none() {
         return None;
     }
 
@@ -139,7 +139,7 @@ fn build_virtual_col_stats(
             }
             continue;
         }
-        let virtual_meta = block_meta.virtual_block_meta.as_ref()?;
+        let virtual_meta = block_meta.legacy_virtual_block_meta.as_ref()?;
         let Some(projected_field) =
             schema.get(virtual_ref.source_column_id, &virtual_ref.encoded_path)
         else {

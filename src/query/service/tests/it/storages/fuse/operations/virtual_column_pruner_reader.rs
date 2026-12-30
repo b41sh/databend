@@ -32,22 +32,22 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VariantType;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::TableContext;
-use databend_common_storages_fuse::io::VirtualColumnBuilder;
-use databend_common_storages_fuse::io::VirtualColumnLayoutPolicy;
+use databend_common_storages_fuse::io::LegacyVirtualColumnBuilder;
+use databend_common_storages_fuse::io::LegacyVirtualColumnLayoutPolicy;
 use databend_common_storages_fuse::io::VirtualColumnReader;
 use databend_common_storages_fuse::pruning::VirtualColumnPruner;
 use databend_query::test_kits::*;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
+use databend_storages_common_pruner::LegacyVirtualColumnSharedDataType;
+use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
+use databend_storages_common_pruner::LegacyVirtualReadSlot;
 use databend_storages_common_pruner::ProjectedVirtualPath;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
-use databend_storages_common_pruner::VirtualColumnSharedDataType;
-use databend_storages_common_pruner::VirtualFieldReadPlan;
-use databend_storages_common_pruner::VirtualReadSlot;
-use databend_storages_common_table_meta::meta::VirtualBlockMeta;
-use databend_storages_common_table_meta::meta::VirtualSegmentColumnPath;
-use databend_storages_common_table_meta::meta::VirtualSegmentPath;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentPath;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use jsonb::OwnedJsonb;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
@@ -92,7 +92,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
     );
 
     let mut builder =
-        VirtualColumnBuilder::try_create(schema.clone(), VirtualColumnLayoutPolicy {
+        LegacyVirtualColumnBuilder::try_create(schema.clone(), LegacyVirtualColumnLayoutPolicy {
             // Keep common paths direct while forcing the sparse paths below into
             // typed shared columns so this test covers both read-plan forms.
             max_direct_columns: 10,
@@ -156,7 +156,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let virtual_block_meta = VirtualBlockMeta {
+    let legacy_virtual_block_meta = LegacyVirtualBlockMeta {
         virtual_column_metas: HashMap::new(),
         virtual_column_size: state
             .draft_virtual_block_meta
@@ -182,7 +182,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
     )?
     .expect("virtual column pruner");
     let virtual_block_meta_index = pruner
-        .prune_virtual_columns(&Some(virtual_block_meta), None, None)
+        .prune_virtual_columns(&Some(legacy_virtual_block_meta), None, None)
         .await?
         .expect("virtual block meta index");
 
@@ -206,11 +206,11 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         );
     }
     for data_type in [
-        VirtualColumnSharedDataType::Boolean,
-        VirtualColumnSharedDataType::UInt64,
-        VirtualColumnSharedDataType::Int64,
-        VirtualColumnSharedDataType::String,
-        VirtualColumnSharedDataType::Jsonb,
+        LegacyVirtualColumnSharedDataType::Boolean,
+        LegacyVirtualColumnSharedDataType::UInt64,
+        LegacyVirtualColumnSharedDataType::Int64,
+        LegacyVirtualColumnSharedDataType::String,
+        LegacyVirtualColumnSharedDataType::Jsonb,
     ] {
         assert!(
             shared_data_types.contains(&data_type),
@@ -228,7 +228,10 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         .fields
         .get(&info_column_id)
         .expect("user.info plan");
-    assert!(matches!(info_plan, VirtualFieldReadPlan::Object { .. }));
+    assert!(matches!(
+        info_plan,
+        LegacyVirtualFieldReadPlan::Object { .. }
+    ));
 
     let tags0_plan = virtual_block_meta_index
         .fields
@@ -236,7 +239,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         .expect("tags[0] plan");
     assert!(matches!(
         tags0_plan,
-        VirtualFieldReadPlan::FromParent { suffix_path, .. } if suffix_path == "{0}"
+        LegacyVirtualFieldReadPlan::FromParent { suffix_path, .. } if suffix_path == "{0}"
     ));
 
     let sparse_jsonb_arr0_plan = virtual_block_meta_index
@@ -245,10 +248,10 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         .expect("sparse_jsonb_arr[0] plan");
     assert!(matches!(
         sparse_jsonb_arr0_plan,
-        VirtualFieldReadPlan::FromParent { parent, suffix_path }
+        LegacyVirtualFieldReadPlan::FromParent { parent, suffix_path }
             if suffix_path == "{0}"
                 && shared_plan_data_type(parent, &virtual_block_meta_index.read_slots)
-                    == Some(VirtualColumnSharedDataType::Jsonb)
+                    == Some(LegacyVirtualColumnSharedDataType::Jsonb)
     ));
 
     assert!(
@@ -268,7 +271,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         .expect("user.extra plan");
     assert_eq!(
         shared_plan_data_type(extra_plan, &virtual_block_meta_index.read_slots),
-        Some(VirtualColumnSharedDataType::String)
+        Some(LegacyVirtualColumnSharedDataType::String)
     );
 
     let source_schema = DataSchema::from(schema.as_ref());
@@ -404,7 +407,7 @@ async fn test_virtual_column_pruner_reads_block_meta_direct() -> anyhow::Result<
         ],
         4,
     );
-    let mut builder = VirtualColumnBuilder::try_create(schema.clone(), Default::default())?;
+    let mut builder = LegacyVirtualColumnBuilder::try_create(schema.clone(), Default::default())?;
     builder.add_block(&block)?;
     let state = builder.finalize(&write_settings, &location)?;
     let draft_columns = state
@@ -418,16 +421,16 @@ async fn test_virtual_column_pruner_reads_block_meta_direct() -> anyhow::Result<
         .find(|meta| meta.name == "kind")
         .unwrap();
     let segment_column_id = 7;
-    let virtual_block_meta = VirtualBlockMeta {
+    let legacy_virtual_block_meta = LegacyVirtualBlockMeta {
         virtual_column_metas: HashMap::from([(segment_column_id, draft_meta.column_meta.clone())]),
         virtual_column_size: draft_columns.virtual_column_size,
         virtual_location: draft_columns.virtual_location.clone(),
         virtual_columns_complete: true,
     };
-    let segment_schema = VirtualSegmentSchema {
-        column_paths: vec![VirtualSegmentColumnPath {
+    let segment_schema = LegacyVirtualSegmentSchema {
+        column_paths: vec![LegacyVirtualSegmentColumnPath {
             source_column_id,
-            paths: vec![VirtualSegmentPath {
+            paths: vec![LegacyVirtualSegmentPath {
                 path: "kind".to_string(),
                 column_id: segment_column_id,
             }],
@@ -465,13 +468,13 @@ async fn test_virtual_column_pruner_reads_block_meta_direct() -> anyhow::Result<
     .unwrap();
     let index = pruner
         .prune_virtual_columns(
-            &Some(virtual_block_meta),
+            &Some(legacy_virtual_block_meta),
             Some(&projected_segment_schema),
             None,
         )
         .await?
         .unwrap();
-    let VirtualFieldReadPlan::Direct { slot } = &index.fields[&query_column_id] else {
+    let LegacyVirtualFieldReadPlan::Direct { slot } = &index.fields[&query_column_id] else {
         panic!("expected direct block-meta read plan");
     };
     let read_slot = &index.read_slots[slot.as_usize()];
@@ -554,41 +557,41 @@ fn format_virtual_column_name(source: &str, key_paths: &OwnedKeyPaths) -> String
     name
 }
 
-fn collect_plan_kinds(plan: &VirtualFieldReadPlan, kinds: &mut HashSet<&'static str>) {
+fn collect_plan_kinds(plan: &LegacyVirtualFieldReadPlan, kinds: &mut HashSet<&'static str>) {
     match plan {
-        VirtualFieldReadPlan::Direct { .. } => {
+        LegacyVirtualFieldReadPlan::Direct { .. } => {
             kinds.insert("Direct");
         }
-        VirtualFieldReadPlan::FromParent { parent, .. } => {
+        LegacyVirtualFieldReadPlan::FromParent { parent, .. } => {
             kinds.insert("FromParent");
             collect_plan_kinds(parent, kinds);
         }
-        VirtualFieldReadPlan::Shared { .. } => {
+        LegacyVirtualFieldReadPlan::Shared { .. } => {
             kinds.insert("Shared");
         }
-        VirtualFieldReadPlan::Coalesce { plans } => {
+        LegacyVirtualFieldReadPlan::Coalesce { plans } => {
             kinds.insert("Coalesce");
             for child in plans {
                 collect_plan_kinds(child, kinds);
             }
         }
-        VirtualFieldReadPlan::Object { entries } => {
+        LegacyVirtualFieldReadPlan::Object { entries } => {
             kinds.insert("Object");
             for (_, child) in entries {
                 collect_plan_kinds(child, kinds);
             }
         }
-        VirtualFieldReadPlan::Missing => {
+        LegacyVirtualFieldReadPlan::Missing => {
             kinds.insert("Missing");
         }
     }
 }
 
 fn shared_plan_data_type(
-    plan: &VirtualFieldReadPlan,
-    read_slots: &[VirtualReadSlot],
-) -> Option<VirtualColumnSharedDataType> {
-    let VirtualFieldReadPlan::Shared { value_slot, .. } = plan else {
+    plan: &LegacyVirtualFieldReadPlan,
+    read_slots: &[LegacyVirtualReadSlot],
+) -> Option<LegacyVirtualColumnSharedDataType> {
+    let LegacyVirtualFieldReadPlan::Shared { value_slot, .. } = plan else {
         return None;
     };
     match read_slots
@@ -596,41 +599,43 @@ fn shared_plan_data_type(
         .data_type
         .remove_nullable()
     {
-        DataType::Boolean => Some(VirtualColumnSharedDataType::Boolean),
-        DataType::Number(NumberDataType::UInt64) => Some(VirtualColumnSharedDataType::UInt64),
-        DataType::Number(NumberDataType::Int64) => Some(VirtualColumnSharedDataType::Int64),
-        DataType::Number(NumberDataType::Float64) => Some(VirtualColumnSharedDataType::Float64),
-        DataType::String => Some(VirtualColumnSharedDataType::String),
-        DataType::Variant => Some(VirtualColumnSharedDataType::Jsonb),
+        DataType::Boolean => Some(LegacyVirtualColumnSharedDataType::Boolean),
+        DataType::Number(NumberDataType::UInt64) => Some(LegacyVirtualColumnSharedDataType::UInt64),
+        DataType::Number(NumberDataType::Int64) => Some(LegacyVirtualColumnSharedDataType::Int64),
+        DataType::Number(NumberDataType::Float64) => {
+            Some(LegacyVirtualColumnSharedDataType::Float64)
+        }
+        DataType::String => Some(LegacyVirtualColumnSharedDataType::String),
+        DataType::Variant => Some(LegacyVirtualColumnSharedDataType::Jsonb),
         _ => None,
     }
 }
 
 fn collect_shared_data_types(
-    plan: &VirtualFieldReadPlan,
-    read_slots: &[VirtualReadSlot],
-    data_types: &mut HashSet<VirtualColumnSharedDataType>,
+    plan: &LegacyVirtualFieldReadPlan,
+    read_slots: &[LegacyVirtualReadSlot],
+    data_types: &mut HashSet<LegacyVirtualColumnSharedDataType>,
 ) {
     match plan {
-        VirtualFieldReadPlan::Shared { .. } => {
+        LegacyVirtualFieldReadPlan::Shared { .. } => {
             if let Some(data_type) = shared_plan_data_type(plan, read_slots) {
                 data_types.insert(data_type);
             }
         }
-        VirtualFieldReadPlan::FromParent { parent, .. } => {
+        LegacyVirtualFieldReadPlan::FromParent { parent, .. } => {
             collect_shared_data_types(parent, read_slots, data_types);
         }
-        VirtualFieldReadPlan::Coalesce { plans } => {
+        LegacyVirtualFieldReadPlan::Coalesce { plans } => {
             for child in plans {
                 collect_shared_data_types(child, read_slots, data_types);
             }
         }
-        VirtualFieldReadPlan::Object { entries } => {
+        LegacyVirtualFieldReadPlan::Object { entries } => {
             for (_, child) in entries {
                 collect_shared_data_types(child, read_slots, data_types);
             }
         }
-        VirtualFieldReadPlan::Missing | VirtualFieldReadPlan::Direct { .. } => {}
+        LegacyVirtualFieldReadPlan::Missing | LegacyVirtualFieldReadPlan::Direct { .. } => {}
     }
 }
 

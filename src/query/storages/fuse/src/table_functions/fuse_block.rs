@@ -147,10 +147,10 @@ impl TableMetaFunc for FuseBlock {
                     spatial_index_size.push(block.spatial_index_size);
                     virtual_column_size.push(block.virtual_column_size());
                     virtual_column_v2_size
-                        .push(block.virtual_block_meta_v2.as_ref().map(|m| m.file_size));
+                        .push(block.virtual_block_meta.as_ref().map(|m| m.file_size));
                     virtual_column_v1_size.push(
                         block
-                            .virtual_block_meta
+                            .legacy_virtual_block_meta
                             .as_ref()
                             .map(|m| m.virtual_column_size),
                     );

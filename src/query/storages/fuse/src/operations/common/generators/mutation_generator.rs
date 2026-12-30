@@ -246,8 +246,8 @@ impl SnapshotGenerator for MutationGenerator {
 
                 let mut new_segments = previous.segments().to_vec();
                 let mut new_summary = previous.summary();
-                new_summary.virtual_segment_schema = None;
-                new_summary.virtual_layouts_v2 = None;
+                new_summary.legacy_virtual_segment_schema = None;
+                new_summary.virtual_layouts = None;
                 new_summary.virtual_col_stats = None;
                 new_summary.spatial_stats = None;
                 if !self.expected_stored_columns.is_empty() {

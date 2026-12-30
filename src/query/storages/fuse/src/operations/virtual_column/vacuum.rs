@@ -364,21 +364,24 @@ async fn prepare_vacuum_virtual_column_mutations(
         for (offset, segment) in segments.into_iter().enumerate() {
             let segment_idx = base_segment_idx + offset;
             for (block_idx, block_meta) in segment?.block_metas()?.into_iter().enumerate() {
-                let is_legacy = block_meta.virtual_block_meta.as_ref().is_some_and(|vbm| {
-                    !vbm.virtual_location.0.is_empty()
-                        && TableMetaLocationGenerator::is_legacy_virtual_block_location(
-                            &vbm.virtual_location.0,
-                        )
-                });
+                let is_legacy = block_meta
+                    .legacy_virtual_block_meta
+                    .as_ref()
+                    .is_some_and(|vbm| {
+                        !vbm.virtual_location.0.is_empty()
+                            && TableMetaLocationGenerator::is_legacy_virtual_block_location(
+                                &vbm.virtual_location.0,
+                            )
+                    });
                 let detach_variant = disabled
                     && block_meta
-                        .virtual_block_meta_v2
+                        .virtual_block_meta
                         .as_ref()
                         .is_some_and(|meta| meta.authoritative_sources.is_empty());
                 let clear_disabled = disabled
-                    && (block_meta.virtual_block_meta.is_some()
+                    && (block_meta.legacy_virtual_block_meta.is_some()
                         || detach_variant
-                        || block_meta.virtual_path_statistics.is_some());
+                        || block_meta.legacy_virtual_path_statistics.is_some());
                 if !is_legacy && !clear_disabled {
                     continue;
                 }
@@ -387,12 +390,12 @@ async fn prepare_vacuum_virtual_column_mutations(
                 }
 
                 let mut new_block_meta = Arc::unwrap_or_clone(block_meta);
-                new_block_meta.virtual_block_meta = None;
+                new_block_meta.legacy_virtual_block_meta = None;
                 if disabled {
-                    new_block_meta.virtual_path_statistics = None;
+                    new_block_meta.legacy_virtual_path_statistics = None;
                 }
                 if detach_variant {
-                    new_block_meta.virtual_block_meta_v2 = None;
+                    new_block_meta.virtual_block_meta = None;
                 }
 
                 // `TableMutationAggregator::inherit_existing_on_refresh` preserves existing

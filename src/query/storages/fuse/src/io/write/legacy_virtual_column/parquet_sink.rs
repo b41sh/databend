@@ -42,16 +42,16 @@ use databend_storages_common_blocks::ColumnarParquetOptions;
 use databend_storages_common_blocks::ColumnarParquetWriter;
 use databend_storages_common_blocks::SerializedParquet;
 use databend_storages_common_index::Index;
+use databend_storages_common_index::LegacyVirtualColumnNameIndex;
+use databend_storages_common_index::LegacyVirtualColumnNode;
+use databend_storages_common_index::LegacyVirtualColumnSharedColumnIdMap;
+use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
 use databend_storages_common_index::RangeIndex;
-use databend_storages_common_index::VirtualColumnNameIndex;
-use databend_storages_common_index::VirtualColumnNode;
-use databend_storages_common_index::VirtualColumnSharedColumnIdMap;
-use databend_storages_common_index::VirtualColumnSharedDataType;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
-use databend_storages_common_table_meta::meta::DraftVirtualColumnMeta;
+use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use jsonb::keypath::OwnedKeyPath;
 use jsonb::keypath::OwnedKeyPaths;
 use parquet::file::metadata::KeyValue;
@@ -75,24 +75,24 @@ use crate::io::write::stream::ColumnStatsOps;
 use crate::io::write::stream::create_column_ndv_estimator;
 use crate::io::write::stream::create_column_stats_builder;
 
-type DirectColumnMapping = Option<(ColumnId, String, VirtualColumnPhysicalType)>;
+type DirectColumnMapping = Option<(ColumnId, String, LegacyVirtualColumnPhysicalType)>;
 
 enum PlannedCol {
     Direct {
         source_idx: usize,
         pid: usize,
-        physical_type: VirtualColumnPhysicalType,
+        physical_type: LegacyVirtualColumnPhysicalType,
     },
     SharedMap {
         source_idx: usize,
-        shared_dt: VirtualColumnSharedDataType,
+        shared_dt: LegacyVirtualColumnSharedDataType,
         pids: Vec<usize>,
     },
 }
 
 pub(super) struct WrittenVirtualSidecar {
     pub(super) data: opendal::Buffer,
-    pub(super) metas: Vec<DraftVirtualColumnMeta>,
+    pub(super) metas: Vec<DraftLegacyVirtualColumnMeta>,
     pub(super) num_fields: usize,
     pub(super) has_shared_paths: bool,
 }
@@ -224,7 +224,7 @@ impl VirtualSidecarPlan {
         let (mut mappings, mut virtual_fields, mut columns) = (Vec::new(), Vec::new(), Vec::new());
         let (mut string_table, mut string_table_index) = (Vec::new(), HashMap::new());
         let mut virtual_column_nodes = HashMap::new();
-        let mut typed_shared_column_ids: VirtualColumnSharedColumnIdMap = HashMap::new();
+        let mut typed_shared_column_ids: LegacyVirtualColumnSharedColumnIdMap = HashMap::new();
         let (mut has_shared_paths, mut leaf_index) = (false, 0u32);
 
         for (source_idx, (source_field, tapes)) in
@@ -240,12 +240,12 @@ impl VirtualSidecarPlan {
             sorted_paths.sort_by(|a, b| a.0.cmp(&b.0));
 
             let mut shared_by_type: BTreeMap<
-                VirtualColumnSharedDataType,
+                LegacyVirtualColumnSharedDataType,
                 Vec<(OwnedKeyPaths, usize)>,
             > = BTreeMap::new();
             let node = virtual_column_nodes
                 .entry(source_field.column_id)
-                .or_insert_with(|| VirtualColumnNode {
+                .or_insert_with(|| LegacyVirtualColumnNode {
                     children: HashMap::new(),
                     leaf: None,
                 });
@@ -274,7 +274,7 @@ impl VirtualSidecarPlan {
                     insert_virtual_column_node(
                         node,
                         &path,
-                        VirtualColumnNameIndex::Column(leaf_index),
+                        LegacyVirtualColumnNameIndex::Column(leaf_index),
                         &mut string_table,
                         &mut string_table_index,
                     );
@@ -324,10 +324,10 @@ impl VirtualSidecarPlan {
                 mappings.extend([None, None]);
 
                 for (shared_index, (shared_path, _)) in shared_values.into_iter().enumerate() {
-                    let leaf = if matches!(shared_dt, VirtualColumnSharedDataType::Jsonb) {
-                        VirtualColumnNameIndex::Shared(shared_index as u32)
+                    let leaf = if matches!(shared_dt, LegacyVirtualColumnSharedDataType::Jsonb) {
+                        LegacyVirtualColumnNameIndex::Shared(shared_index as u32)
                     } else {
-                        VirtualColumnNameIndex::TypedShared {
+                        LegacyVirtualColumnNameIndex::TypedShared {
                             data_type: shared_dt,
                             index: shared_index as u32,
                         }
@@ -390,9 +390,9 @@ fn compute_direct_column_stat(col: &Column, field_dt: &DataType) -> ColumnStatis
 }
 
 fn insert_virtual_column_node(
-    root: &mut VirtualColumnNode,
+    root: &mut LegacyVirtualColumnNode,
     path: &OwnedKeyPaths,
-    leaf: VirtualColumnNameIndex,
+    leaf: LegacyVirtualColumnNameIndex,
     string_table: &mut Vec<String>,
     string_table_index: &mut HashMap<String, u32>,
 ) {
@@ -413,7 +413,7 @@ fn insert_virtual_column_node(
         current = current
             .children
             .entry(segment_id)
-            .or_insert_with(|| VirtualColumnNode {
+            .or_insert_with(|| LegacyVirtualColumnNode {
                 children: HashMap::new(),
                 leaf: None,
             });
@@ -424,16 +424,16 @@ fn insert_virtual_column_node(
 fn shared_column_name(
     source_column_id: ColumnId,
     source_name: &str,
-    data_type: VirtualColumnSharedDataType,
+    data_type: LegacyVirtualColumnSharedDataType,
     parquet_column_id: u32,
 ) -> String {
     let tag = match data_type {
-        VirtualColumnSharedDataType::Boolean => "bool",
-        VirtualColumnSharedDataType::UInt64 => "uint64",
-        VirtualColumnSharedDataType::Int64 => "int64",
-        VirtualColumnSharedDataType::Float64 => "float64",
-        VirtualColumnSharedDataType::String => "string",
-        VirtualColumnSharedDataType::Jsonb => "jsonb",
+        LegacyVirtualColumnSharedDataType::Boolean => "bool",
+        LegacyVirtualColumnSharedDataType::UInt64 => "uint64",
+        LegacyVirtualColumnSharedDataType::Int64 => "int64",
+        LegacyVirtualColumnSharedDataType::Float64 => "float64",
+        LegacyVirtualColumnSharedDataType::String => "string",
+        LegacyVirtualColumnSharedDataType::Jsonb => "jsonb",
     };
     format!("{source_column_id}_{source_name}__shared_{tag}_{parquet_column_id}__")
 }
@@ -442,7 +442,7 @@ fn file_meta_to_virtual_column_metas(
     file_meta: ParquetMetaData,
     virtual_column_mappings: Vec<DirectColumnMapping>,
     mut columns_statistics: StatisticsOfColumns,
-) -> Result<Vec<DraftVirtualColumnMeta>> {
+) -> Result<Vec<DraftLegacyVirtualColumnMeta>> {
     if file_meta.row_groups().len() != 1 {
         return Err(ErrorCode::ParquetFileInvalid(format!(
             "invalid parquet file, expects only one row group, but got {}",
@@ -470,11 +470,11 @@ fn file_meta_to_virtual_column_metas(
         };
         let (offset, len) = chunk_meta.byte_range();
         let (data_type, extended_physical_type) = physical_type.encode();
-        metas.push(DraftVirtualColumnMeta {
+        metas.push(DraftLegacyVirtualColumnMeta {
             source_column_id,
             name,
             data_type: physical_type,
-            column_meta: VirtualColumnMeta {
+            column_meta: LegacyVirtualColumnMeta {
                 offset,
                 len,
                 num_values: chunk_meta.num_values() as u64,

@@ -422,8 +422,11 @@ async fn set_segment_format(
                     .await?;
                 for segment in segments {
                     let segment = segment?;
-                    let virtual_schema =
-                        segment.summary.virtual_segment_schema.clone().map(Arc::new);
+                    let virtual_schema = segment
+                        .summary
+                        .legacy_virtual_segment_schema
+                        .clone()
+                        .map(Arc::new);
                     for block in segment.blocks {
                         if block.is_split() {
                             return Err(ErrorCode::Unimplemented(

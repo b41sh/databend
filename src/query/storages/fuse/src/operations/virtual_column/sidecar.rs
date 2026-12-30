@@ -27,21 +27,21 @@ use databend_common_metrics::storage::metrics_inc_block_virtual_column_write_num
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
-use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
+use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use opendal::Operator;
 
+use crate::io::LegacyVirtualColumnBuilder;
 use crate::io::TableMetaLocationGenerator;
-use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnState;
-use crate::io::VirtualColumnStateV2;
-use crate::io::VirtualWritePlanV2;
+use crate::io::VirtualSidecar;
+use crate::io::VirtualWritePlan;
 use crate::io::WriteSettings;
 use crate::io::write_data;
 
 /// Builds a `_vb_v2` sidecar from a decoded Variant `DataBlock`, dropping the
 /// source block before Parquet serialization to keep peak RSS bounded.
-pub(crate) fn build_virtual_column_state(
-    builder_template: &VirtualColumnBuilder,
+pub(crate) fn build_legacy_virtual_column_state(
+    builder_template: &LegacyVirtualColumnBuilder,
     segment_layouts: &HashMap<usize, Arc<VirtualColumnLayout>>,
     segment_idx: usize,
     write_settings: &WriteSettings,
@@ -69,7 +69,7 @@ pub(crate) fn build_virtual_column_state(
 /// Writes non-empty serialized `_vb_v2` Parquet bytes to object storage,
 /// records write metrics, and returns the finalized draft metadata.
 #[async_backtrace::framed]
-pub(crate) async fn write_virtual_column_sidecar(
+pub(crate) async fn write_legacy_virtual_column_sidecar(
     operator: &Operator,
     state: VirtualColumnState,
 ) -> Result<DraftVirtualBlockMeta> {
@@ -88,8 +88,8 @@ pub(crate) async fn write_virtual_column_sidecar(
 /// Shreds a decoded Variant `DataBlock` into a `_vb_variant` sidecar of the
 /// layout planned for its segment. `plan` caches the write plan of the last
 /// layout: the blocks of a segment share one.
-pub(crate) fn build_virtual_column_state_v2(
-    plan: &mut Option<VirtualWritePlanV2>,
+pub(crate) fn build_virtual_column_sidecar(
+    plan: &mut Option<VirtualWritePlan>,
     source_schema: &TableSchemaRef,
     segment_layouts: &HashMap<usize, Arc<VirtualColumnLayout>>,
     segment_idx: usize,
@@ -97,7 +97,7 @@ pub(crate) fn build_virtual_column_state_v2(
     location_generator: &TableMetaLocationGenerator,
     table_meta_timestamps: Option<TableMetaTimestamps>,
     block: DataBlock,
-) -> Result<VirtualColumnStateV2> {
+) -> Result<VirtualSidecar> {
     let layout = segment_layouts
         .get(&segment_idx)
         .and_then(|layout| layout.shredded.clone())
@@ -108,7 +108,7 @@ pub(crate) fn build_virtual_column_state_v2(
         })?;
     let plan = match &*plan {
         Some(cached) if cached.matches(&layout) => cached,
-        _ => plan.insert(VirtualWritePlanV2::try_create(source_schema, layout)?),
+        _ => plan.insert(VirtualWritePlan::try_create(source_schema, layout)?),
     };
     let mut builder = plan.builder();
     builder.add_block(&block)?;
@@ -120,10 +120,10 @@ pub(crate) fn build_virtual_column_state_v2(
 /// Writes a serialized `_vb_variant` sidecar to object storage, records write
 /// metrics, and returns the metadata to attach to its block.
 #[async_backtrace::framed]
-pub(crate) async fn write_virtual_column_sidecar_v2(
+pub(crate) async fn write_virtual_column_sidecar(
     operator: &Operator,
-    state: VirtualColumnStateV2,
-) -> Result<VirtualBlockMetaV2> {
+    state: VirtualSidecar,
+) -> Result<VirtualBlockMeta> {
     let start = Instant::now();
     write_data(state.data, operator, &state.meta.location.0).await?;
     metrics_inc_block_virtual_column_write_nums(1);
@@ -134,7 +134,7 @@ pub(crate) async fn write_virtual_column_sidecar_v2(
 
 #[cfg(test)]
 mod tests {
-    use databend_common_catalog::plan::VirtualColumnPath;
+    use databend_common_catalog::plan::LegacyVirtualColumnPath;
     use databend_common_expression::FromData;
     use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
@@ -143,7 +143,7 @@ mod tests {
     use opendal::services::Memory;
 
     use super::*;
-    use crate::io::VirtualColumnLayoutPolicy;
+    use crate::io::LegacyVirtualColumnLayoutPolicy;
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_build_and_write_virtual_column_sidecar_non_empty_and_empty() -> Result<()> {
@@ -152,11 +152,11 @@ mod tests {
             TableDataType::Variant,
         )]));
         let col_id = schema.fields[0].column_id;
-        let policy = VirtualColumnLayoutPolicy {
+        let policy = LegacyVirtualColumnLayoutPolicy {
             max_direct_columns: 1,
             max_path_statistics: 8,
         };
-        let template = VirtualColumnBuilder::try_create(schema, policy)?;
+        let template = LegacyVirtualColumnBuilder::try_create(schema, policy)?;
         let jb = |s: &str| s.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
         let write_settings = WriteSettings::default();
         let operator = Operator::new(Memory::default())?.finish();
@@ -165,7 +165,7 @@ mod tests {
         let layouts = HashMap::from([(
             0usize,
             Arc::new(VirtualColumnLayout {
-                direct_paths: vec![VirtualColumnPath {
+                direct_paths: vec![LegacyVirtualColumnPath {
                     source_column_id: col_id,
                     path: "cold".to_string(),
                 }],
@@ -177,7 +177,7 @@ mod tests {
             jb(r#"{"hot":2}"#),
         ])]);
         let clone_location_generator = TableMetaLocationGenerator::new("1/200".to_string());
-        let state = build_virtual_column_state(
+        let state = build_legacy_virtual_column_state(
             &template,
             &layouts,
             0,
@@ -187,7 +187,7 @@ mod tests {
             None,
             block,
         )?;
-        let draft = write_virtual_column_sidecar(&operator, state).await?;
+        let draft = write_legacy_virtual_column_sidecar(&operator, state).await?;
         let vc = draft.virtual_columns.unwrap();
         assert_eq!(vc.virtual_column_metas.len(), 1);
         assert_eq!(vc.virtual_column_metas[0].name, "cold");
@@ -202,7 +202,7 @@ mod tests {
         // 2. Empty / scalar-only Variant block writes zero objects to storage.
         let scalar_block =
             DataBlock::new_from_columns(vec![VariantType::from_data(vec![jb("[1,2]")])]);
-        let empty_state = build_virtual_column_state(
+        let empty_state = build_legacy_virtual_column_state(
             &template,
             &layouts,
             99,
@@ -213,7 +213,7 @@ mod tests {
             scalar_block,
         )?;
         assert!(empty_state.data.is_empty());
-        let empty_draft = write_virtual_column_sidecar(&operator, empty_state).await?;
+        let empty_draft = write_legacy_virtual_column_sidecar(&operator, empty_state).await?;
         assert!(empty_draft.virtual_columns.is_none());
         assert!(empty_draft.is_authoritative_empty());
         Ok(())

@@ -41,13 +41,13 @@ use databend_common_expression::TableSchemaRef;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::BlockVirtualState;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::ExtendedBlockMeta;
-use databend_storages_common_table_meta::meta::VirtualBlockMeta;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::LegacyBlockVirtualState;
+use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use futures::future::Either;
 use futures_util::StreamExt;
 use log::debug;
@@ -61,13 +61,13 @@ use crate::FuseStorageFormat;
 use crate::FuseTable;
 use crate::io::BlockReader;
 use crate::io::JsonPathStatisticsBuilder;
+use crate::io::LegacyVirtualColumnLayoutPlanner;
+use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::TableFileOwner;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::VirtualColumnFormat;
 use crate::io::VirtualColumnLayoutPlanner;
-use crate::io::VirtualColumnLayoutPlannerV2;
-use crate::io::VirtualColumnLayoutPolicy;
-use crate::io::VirtualLayoutPolicyV2;
+use crate::io::VirtualLayoutPolicy;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 
@@ -108,21 +108,21 @@ fn equidistant_sample_indices(total: usize, max_samples: usize) -> Vec<usize> {
 }
 
 #[inline]
-fn is_valid_v2_sidecar(meta: &VirtualBlockMeta) -> bool {
+fn is_valid_legacy_sidecar(meta: &LegacyVirtualBlockMeta) -> bool {
     meta.virtual_column_size > 0
         && !TableMetaLocationGenerator::is_legacy_virtual_block_location(&meta.virtual_location.0)
 }
 
 #[inline]
 fn has_persisted_virtual_metadata(bm: &BlockMeta, overwrite: bool) -> bool {
-    match bm.virtual_state() {
-        BlockVirtualState::Uninspected => false,
-        BlockVirtualState::EmptyPaths => !overwrite,
-        BlockVirtualState::PathStatsOnly(_) => true,
-        BlockVirtualState::Sidecar {
+    match bm.legacy_virtual_state() {
+        LegacyBlockVirtualState::Uninspected => false,
+        LegacyBlockVirtualState::EmptyPaths => !overwrite,
+        LegacyBlockVirtualState::PathStatsOnly(_) => true,
+        LegacyBlockVirtualState::Sidecar {
             meta,
             path_statistics,
-        } => is_valid_v2_sidecar(meta) || path_statistics.is_some_and(|s| !s.is_empty()),
+        } => is_valid_legacy_sidecar(meta) || path_statistics.is_some_and(|s| !s.is_empty()),
     }
 }
 
@@ -156,19 +156,21 @@ pub(crate) fn exceeds_segment_limit(
 }
 
 #[inline]
-fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
-    match block_meta.virtual_state() {
-        BlockVirtualState::Uninspected | BlockVirtualState::PathStatsOnly(_) => true,
-        BlockVirtualState::EmptyPaths => overwrite,
-        BlockVirtualState::Sidecar { meta, .. } => overwrite || !is_valid_v2_sidecar(meta),
+fn needs_legacy_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
+    match block_meta.legacy_virtual_state() {
+        LegacyBlockVirtualState::Uninspected | LegacyBlockVirtualState::PathStatsOnly(_) => true,
+        LegacyBlockVirtualState::EmptyPaths => overwrite,
+        LegacyBlockVirtualState::Sidecar { meta, .. } => {
+            overwrite || !is_valid_legacy_sidecar(meta)
+        }
     }
 }
 
 /// Whether a block needs a shredded sidecar: it has none, and no refresh
 /// has found its segment to have nothing worth shredding.
 #[inline]
-fn needs_sidecar_refresh_v2(block_meta: &BlockMeta, overwrite: bool) -> bool {
-    overwrite || (block_meta.virtual_block_meta_v2.is_none() && !block_meta.virtual_layout_v2_empty)
+fn needs_sidecar_refresh(block_meta: &BlockMeta, overwrite: bool) -> bool {
+    overwrite || (block_meta.virtual_block_meta.is_none() && !block_meta.virtual_layout_empty)
 }
 
 /// Whether a refresh builds the sidecar of a block, in the format of the table.
@@ -179,13 +181,13 @@ pub(crate) fn needs_virtual_refresh(
     overwrite: bool,
 ) -> bool {
     match format {
-        VirtualColumnFormat::Legacy => needs_sidecar_refresh(block_meta, overwrite),
-        VirtualColumnFormat::Variant => needs_sidecar_refresh_v2(block_meta, overwrite),
+        VirtualColumnFormat::Legacy => needs_legacy_sidecar_refresh(block_meta, overwrite),
+        VirtualColumnFormat::Variant => needs_sidecar_refresh(block_meta, overwrite),
     }
 }
 
 #[inline]
-fn empty_virtual_paths_mutation(
+fn empty_legacy_paths_mutation(
     index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
 ) -> Option<MutationLogEntry> {
@@ -203,15 +205,15 @@ fn empty_virtual_paths_mutation(
 /// A metadata-only replacement that marks a block as having nothing worth
 /// shredding, so that later refreshes skip it. `None` if it is marked.
 #[inline]
-fn empty_layout_v2_mutation(
+fn empty_layout_mutation(
     index: BlockMetaIndex,
     block_meta: Arc<BlockMeta>,
 ) -> Option<MutationLogEntry> {
-    if block_meta.virtual_layout_v2_empty {
+    if block_meta.virtual_layout_empty {
         return None;
     }
     let mut block_meta = Arc::unwrap_or_clone(block_meta);
-    block_meta.virtual_layout_v2_empty = true;
+    block_meta.virtual_layout_empty = true;
     // Without a draft, a refresh keeps the virtual metadata, the HLLs and the
     // Top-N of the block it replaces.
     Some(MutationLogEntry::ReplacedBlock {
@@ -234,8 +236,8 @@ pub(crate) fn empty_virtual_mutation(
     block_meta: Arc<BlockMeta>,
 ) -> Option<MutationLogEntry> {
     match format {
-        VirtualColumnFormat::Legacy => empty_virtual_paths_mutation(index, block_meta),
-        VirtualColumnFormat::Variant => empty_layout_v2_mutation(index, block_meta),
+        VirtualColumnFormat::Legacy => empty_legacy_paths_mutation(index, block_meta),
+        VirtualColumnFormat::Variant => empty_layout_mutation(index, block_meta),
     }
 }
 
@@ -462,9 +464,9 @@ pub(crate) struct SegmentPlanner {
     operator: Operator,
     file_owner: Arc<TableFileOwner>,
     source_schema: TableSchemaRef,
-    layout_policy: VirtualColumnLayoutPolicy,
+    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
     format: VirtualColumnFormat,
-    layout_policy_v2: VirtualLayoutPolicyV2,
+    layout_policy: VirtualLayoutPolicy,
     /// Created when a segment is first sampled: it binds every column's default,
     /// which a refresh that samples nothing must not depend on.
     reader: Mutex<Option<Arc<BlockReader>>>,
@@ -483,9 +485,9 @@ pub(crate) struct SegmentPlanner {
 /// The blocks of one segment to plan a layout for.
 pub(crate) struct VcLayoutJob {
     pub segment_idx: usize,
-    pub virtual_segment_schema: Option<VirtualSegmentSchema>,
+    pub legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
     /// The layouts of the shredded sidecars of the segment.
-    pub virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+    pub virtual_layouts: Option<VirtualSegmentLayouts>,
     pub all_blocks: Arc<Vec<Arc<BlockMeta>>>,
     /// The blocks to refresh, if not all of them.
     pub sample_pool: Option<Vec<Arc<BlockMeta>>>,
@@ -510,9 +512,9 @@ impl SegmentPlanner {
             operator: fuse_table.get_operator(),
             file_owner: fuse_table.file_owner(),
             source_schema,
-            layout_policy: fuse_table.virtual_column_layout_policy(),
+            legacy_layout_policy: fuse_table.legacy_virtual_column_layout_policy(),
             format: fuse_table.virtual_column_format(),
-            layout_policy_v2: fuse_table.virtual_layout_policy_v2(),
+            layout_policy: fuse_table.virtual_layout_policy(),
             reader: Mutex::new(None),
             read_settings: ReadSettings::from_ctx(&ctx)?,
             sample_budget: SampleBudget::for_query(
@@ -570,9 +572,9 @@ impl SegmentPlanner {
                     let pool = job.sample_pool.as_deref();
                     let r = match p.format {
                         VirtualColumnFormat::Legacy => {
-                            p.build_layout(
+                            p.build_legacy_layout(
                                 seg_idx,
-                                job.virtual_segment_schema.as_ref(),
+                                job.legacy_virtual_segment_schema.as_ref(),
                                 &job.all_blocks,
                                 pool,
                                 workers,
@@ -581,10 +583,10 @@ impl SegmentPlanner {
                             .await?
                         }
                         VirtualColumnFormat::Variant => {
-                            p.build_layout_v2(
+                            p.build_layout(
                                 seg_idx,
-                                job.virtual_segment_schema.as_ref(),
-                                job.virtual_layouts_v2.as_ref(),
+                                job.legacy_virtual_segment_schema.as_ref(),
+                                job.virtual_layouts.as_ref(),
                                 pool.unwrap_or(job.all_blocks.as_slice()),
                                 workers,
                                 job.force_overwrite,
@@ -622,19 +624,19 @@ impl SegmentPlanner {
         Ok(reader.insert(created).clone())
     }
 
-    async fn build_layout(
+    async fn build_legacy_layout(
         &self,
         segment_idx: usize,
-        virtual_segment_schema: Option<&VirtualSegmentSchema>,
+        legacy_virtual_segment_schema: Option<&LegacyVirtualSegmentSchema>,
         block_metas: &[Arc<BlockMeta>],
         sample_pool_override: Option<&[Arc<BlockMeta>]>,
         sample_workers: usize,
         force_overwrite: bool,
     ) -> Result<VcLayoutResult> {
         let overwrite = self.overwrite || force_overwrite;
-        let mut planner = VirtualColumnLayoutPlanner::create(self.layout_policy);
+        let mut planner = LegacyVirtualColumnLayoutPlanner::create(self.legacy_layout_policy);
         planner.add_blocks(
-            virtual_segment_schema,
+            legacy_virtual_segment_schema,
             block_metas.iter().map(AsRef::as_ref),
         );
 
@@ -655,7 +657,7 @@ impl SegmentPlanner {
                 self.read_settings,
                 self.storage_format,
                 &self.source_schema,
-                self.layout_policy,
+                self.legacy_layout_policy,
                 sample_workers,
                 &mut planner,
                 &self.presample,
@@ -678,16 +680,16 @@ impl SegmentPlanner {
     /// every selected block is returned as empty, as every one of them would
     /// have got the layout. Without any sampled row, a missing layout says
     /// nothing about the blocks.
-    async fn build_layout_v2(
+    async fn build_layout(
         &self,
         segment_idx: usize,
-        virtual_schema: Option<&VirtualSegmentSchema>,
-        virtual_layouts: Option<&VirtualSegmentLayoutsV2>,
+        virtual_schema: Option<&LegacyVirtualSegmentSchema>,
+        virtual_layouts: Option<&VirtualSegmentLayouts>,
         selected: &[Arc<BlockMeta>],
         sample_workers: usize,
         force_overwrite: bool,
     ) -> Result<VcLayoutResult> {
-        let shredded = |layout: VirtualLayoutV2| VirtualColumnLayout {
+        let shredded = |layout: VirtualLayout| VirtualColumnLayout {
             direct_paths: Vec::new(),
             shredded: Some(Arc::new(layout)),
         };
@@ -699,7 +701,7 @@ impl SegmentPlanner {
                 let [layout] = layouts.layouts.as_slice() else {
                     return None;
                 };
-                (layout.leaf_count as usize <= self.layout_policy_v2.max_leaves
+                (layout.leaf_count as usize <= self.layout_policy.max_leaves
                     && layout.sources.len() == self.source_column_ids.len()
                     && self
                         .source_column_ids
@@ -712,10 +714,8 @@ impl SegmentPlanner {
             return Ok((Some(shredded(layout.clone())), HashMap::new()));
         }
 
-        let mut planner = VirtualColumnLayoutPlannerV2::try_create(
-            self.source_schema.clone(),
-            self.layout_policy_v2,
-        )?;
+        let mut planner =
+            VirtualColumnLayoutPlanner::try_create(self.source_schema.clone(), self.layout_policy)?;
         let reader = self.block_reader()?;
         // The reader's defaults follow the projection, i.e. `source_column_ids`.
         let default_scalar_bytes: Vec<usize> = reader
@@ -776,7 +776,7 @@ impl SegmentPlanner {
             segment_idx
         );
         if virtual_schema.is_some() && inspected < selected.len() {
-            let mut paths = VirtualColumnLayoutPlanner::create(self.layout_policy);
+            let mut paths = LegacyVirtualColumnLayoutPlanner::create(self.legacy_layout_policy);
             paths.add_blocks(virtual_schema, selected.iter().map(AsRef::as_ref));
             planner.apply_path_counts(&paths);
         }
@@ -804,13 +804,13 @@ fn admit_sampled_block(
     location: String,
     block: DataBlock,
     source_schema: &TableSchemaRef,
-    layout_policy: VirtualColumnLayoutPolicy,
-    planner: &mut VirtualColumnLayoutPlanner,
+    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
+    planner: &mut LegacyVirtualColumnLayoutPlanner,
     sampled_rows: &mut u64,
     presample: &Mutex<PresampleCache>,
 ) -> Result<Option<ProgressValues>> {
     let mut path_builder =
-        JsonPathStatisticsBuilder::try_create(source_schema.clone(), layout_policy)?;
+        JsonPathStatisticsBuilder::try_create(source_schema.clone(), legacy_layout_policy)?;
     path_builder.add_block(&block)?;
     let rows = block.num_rows() as u64;
     *sampled_rows += rows;
@@ -839,8 +839,8 @@ async fn consume_compressed_samples<T, R, Fut>(
     fetch_compressed: impl FnMut(T) -> Fut,
     decode_one: impl FnMut(R) -> Result<(String, DataBlock)>,
     source_schema: &TableSchemaRef,
-    layout_policy: VirtualColumnLayoutPolicy,
-    planner: &mut VirtualColumnLayoutPlanner,
+    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
+    planner: &mut LegacyVirtualColumnLayoutPlanner,
     sampled_rows: &mut u64,
     presample: &Mutex<PresampleCache>,
     sampled_empty: &mut HashMap<String, ProgressValues>,
@@ -862,7 +862,7 @@ where
                 loc.clone(),
                 block,
                 source_schema,
-                layout_policy,
+                legacy_layout_policy,
                 planner,
                 sampled_rows,
                 presample,
@@ -927,9 +927,9 @@ async fn sample_legacy_segment_layout(
     read_settings: ReadSettings,
     storage_format: FuseStorageFormat,
     source_schema: &TableSchemaRef,
-    layout_policy: VirtualColumnLayoutPolicy,
+    legacy_layout_policy: LegacyVirtualColumnLayoutPolicy,
     workers: usize,
-    planner: &mut VirtualColumnLayoutPlanner,
+    planner: &mut LegacyVirtualColumnLayoutPlanner,
     presample: &Mutex<PresampleCache>,
     sample_budget: &SampleBudget,
     source_column_ids: &[ColumnId],
@@ -976,7 +976,7 @@ async fn sample_legacy_segment_layout(
         fetch_one,
         decode_one,
         source_schema,
-        layout_policy,
+        legacy_layout_policy,
         planner,
         &mut sampled_rows,
         presample,
@@ -1007,7 +1007,7 @@ async fn sample_legacy_segment_layout(
             fetch_one,
             decode_one,
             source_schema,
-            layout_policy,
+            legacy_layout_policy,
             planner,
             &mut sampled_rows,
             presample,
@@ -1032,11 +1032,11 @@ mod tests {
     use databend_common_expression::ComputedExpr;
     use databend_common_expression::TableField;
     use databend_storages_common_table_meta::meta::Compression;
-    use databend_storages_common_table_meta::meta::VirtualBlockMeta;
+    use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
 
     use super::*;
 
-    fn test_block_meta(virtual_block_meta: Option<VirtualBlockMeta>) -> BlockMeta {
+    fn test_block_meta(legacy_virtual_block_meta: Option<LegacyVirtualBlockMeta>) -> BlockMeta {
         BlockMeta::new(
             10,
             1,
@@ -1054,7 +1054,7 @@ mod tests {
             None,
             None,
             None,
-            virtual_block_meta,
+            legacy_virtual_block_meta,
             Compression::Lz4,
             None,
         )
@@ -1086,40 +1086,40 @@ mod tests {
 
     #[test]
     fn test_needs_sidecar_refresh_and_limits() {
-        use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
+        use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
 
         let missing = test_block_meta(None);
-        assert!(needs_sidecar_refresh(&missing, false));
+        assert!(needs_legacy_sidecar_refresh(&missing, false));
 
-        let empty_v2 = test_block_meta(Some(VirtualBlockMeta {
+        let empty_v2 = test_block_meta(Some(LegacyVirtualBlockMeta {
             virtual_column_metas: HashMap::new(),
             virtual_column_size: 0,
             virtual_location: ("1/_vb_v2/block.parquet".to_string(), 0),
             virtual_columns_complete: true,
         }));
-        assert!(needs_sidecar_refresh(&empty_v2, false));
+        assert!(needs_legacy_sidecar_refresh(&empty_v2, false));
 
-        let legacy_v1 = test_block_meta(Some(VirtualBlockMeta {
+        let legacy_v1 = test_block_meta(Some(LegacyVirtualBlockMeta {
             virtual_column_metas: HashMap::new(),
             virtual_column_size: 128,
             virtual_location: ("1/_vb/block.parquet".to_string(), 0),
             virtual_columns_complete: true,
         }));
-        assert!(needs_sidecar_refresh(&legacy_v1, false));
+        assert!(needs_legacy_sidecar_refresh(&legacy_v1, false));
 
-        let fresh_v2 = test_block_meta(Some(VirtualBlockMeta {
+        let fresh_v2 = test_block_meta(Some(LegacyVirtualBlockMeta {
             virtual_column_metas: HashMap::new(),
             virtual_column_size: 128,
             virtual_location: ("1/_vb_v2/block.parquet".to_string(), 0),
             virtual_columns_complete: true,
         }));
-        assert!(!needs_sidecar_refresh(&fresh_v2, false));
-        assert!(needs_sidecar_refresh(&fresh_v2, true));
+        assert!(!needs_legacy_sidecar_refresh(&fresh_v2, false));
+        assert!(needs_legacy_sidecar_refresh(&fresh_v2, true));
 
         let mut authoritative_empty = test_block_meta(None);
-        authoritative_empty.virtual_path_statistics = Some(HashMap::new());
-        assert!(!needs_sidecar_refresh(&authoritative_empty, false));
-        assert!(needs_sidecar_refresh(&authoritative_empty, true));
+        authoritative_empty.legacy_virtual_path_statistics = Some(HashMap::new());
+        assert!(!needs_legacy_sidecar_refresh(&authoritative_empty, false));
+        assert!(needs_legacy_sidecar_refresh(&authoritative_empty, true));
 
         assert!(equidistant_sample_indices(0, 8).is_empty());
         assert_eq!(equidistant_sample_indices(1, 8), vec![0]);
@@ -1143,8 +1143,8 @@ mod tests {
         let empty_stats = Arc::new(authoritative_empty);
         let with_v2 = Arc::new(fresh_v2);
         let mut with_stats_bm = test_block_meta(None);
-        with_stats_bm.virtual_path_statistics =
-            Some(HashMap::from([(0, VirtualColumnPathStatistics {
+        with_stats_bm.legacy_virtual_path_statistics =
+            Some(HashMap::from([(0, LegacyVirtualColumnPathStatistics {
                 path_statistics_complete: true,
                 path_counts: vec![(0, 5)],
             })]));
@@ -1193,21 +1193,21 @@ mod tests {
 
         use databend_common_expression::FromData;
         use databend_common_expression::types::VariantType;
-        use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
-        use databend_storages_common_table_meta::meta::VirtualSegmentColumnPath;
-        use databend_storages_common_table_meta::meta::VirtualSegmentPath;
-        use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+        use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
+        use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
+        use databend_storages_common_table_meta::meta::LegacyVirtualSegmentPath;
+        use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 
         let schema = Arc::new(TableSchema::new(vec![TableField::new(
             "v",
             TableDataType::Variant,
         )]));
         let col_id = schema.fields[0].column_id;
-        let policy = VirtualColumnLayoutPolicy {
+        let policy = LegacyVirtualColumnLayoutPolicy {
             max_direct_columns: 1,
             max_path_statistics: 16,
         };
-        let mut streaming_planner = VirtualColumnLayoutPlanner::create(policy);
+        let mut streaming_planner = LegacyVirtualColumnLayoutPlanner::create(policy);
         let big_val = format!(r#"{{"a":"{}"}}"#, "z".repeat(64 * 1024))
             .parse::<jsonb::OwnedJsonb>()
             .unwrap()
@@ -1295,15 +1295,15 @@ mod tests {
         assert_eq!(live_decoded_bytes.load(Ordering::SeqCst), 0);
 
         // Mixed segment samples only untracked blocks so persisted counts are never double-counted.
-        let vschema = VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+        let vschema = LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: col_id,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a".to_string(),
                         column_id: 100,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "b".to_string(),
                         column_id: 101,
                     },
@@ -1313,18 +1313,20 @@ mod tests {
         let mut persisted_bm = test_block_meta(None);
         persisted_bm.row_count = 10;
         persisted_bm.location = ("1/b/persisted.parquet".to_string(), 0);
-        persisted_bm.virtual_path_statistics =
-            Some(HashMap::from([(col_id, VirtualColumnPathStatistics {
+        persisted_bm.legacy_virtual_path_statistics = Some(HashMap::from([(
+            col_id,
+            LegacyVirtualColumnPathStatistics {
                 path_statistics_complete: true,
                 path_counts: vec![(100, 6), (101, 10)],
-            })]));
+            },
+        )]));
         let mut untracked_bm = test_block_meta(None);
         untracked_bm.row_count = 10;
         untracked_bm.location = ("1/b/untracked.parquet".to_string(), 0);
 
         let mixed_blocks = vec![Arc::new(persisted_bm), Arc::new(untracked_bm)];
         assert!(needs_legacy_segment_sampling(&mixed_blocks, false));
-        let mut planner = VirtualColumnLayoutPlanner::create(policy);
+        let mut planner = LegacyVirtualColumnLayoutPlanner::create(policy);
         planner.add_blocks(Some(&vschema), mixed_blocks.iter().map(AsRef::as_ref));
         let mut sample_pb = JsonPathStatisticsBuilder::try_create(schema.clone(), policy)?;
         let jb = |s: &str| s.parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
@@ -1339,7 +1341,7 @@ mod tests {
         assert_eq!(layout.direct_paths[0].path, "a");
 
         // Opposite async completion order produces identical direct paths under a 1-path cap.
-        let one_cap_policy = VirtualColumnLayoutPolicy {
+        let one_cap_policy = LegacyVirtualColumnLayoutPolicy {
             max_direct_columns: 1,
             max_path_statistics: 1,
         };
@@ -1379,7 +1381,7 @@ mod tests {
             ))
             .buffered(2);
 
-            let mut p = VirtualColumnLayoutPlanner::create(one_cap_policy);
+            let mut p = LegacyVirtualColumnLayoutPlanner::create(one_cap_policy);
             let mut rows = 0u64;
             let cache = Mutex::new(PresampleCache::new(MAX_PRESAMPLED_BYTES));
             while let Some((loc, blk)) = ordered_stream.next().await {
@@ -1501,12 +1503,12 @@ mod tests {
             "v",
             TableDataType::Variant,
         )]));
-        let policy = VirtualColumnLayoutPolicy {
+        let policy = LegacyVirtualColumnLayoutPolicy {
             max_direct_columns: 1,
             max_path_statistics: 16,
         };
         let payload = "{\"k\":1}".parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
-        let mut planner = VirtualColumnLayoutPlanner::create(policy);
+        let mut planner = LegacyVirtualColumnLayoutPlanner::create(policy);
         let mut rows = 0;
         let cache = Mutex::new(PresampleCache::new(0));
 

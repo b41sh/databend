@@ -12,21 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Virtual column write-path engine: JSONB path trie filled by the leaf visitors
-//! of `jsonb`, zero-copy `TapeCell` columnar tape & type inference, streaming
-//! Parquet sidecar builder, and bounded JSON path frequency statistics collector.
+//! Shredded Parquet Variant virtual columns (`virtual_column_format = 'variant'`).
+//!
+//! Step 1 plans a segment-local [`VirtualLayout`] from the observed shapes and
+//! scalar types of the source Variant values, including the fields inside arrays.
+//! Step 2 shreds the rows of a block into a sidecar of that layout and describes
+//! its leaves in a [`VirtualBlockMeta`]. Residual values are stored as Jsonb.
+//!
+//! [`VirtualLayout`]: databend_storages_common_table_meta::meta::VirtualLayout
+//! [`VirtualBlockMeta`]: databend_storages_common_table_meta::meta::VirtualBlockMeta
 
 mod builder;
-mod columnar_tape;
-mod parquet_sink;
-mod path_statistics;
-mod path_trie;
-mod variant_column;
+mod columns;
+mod layout;
+mod leaf_meta;
+mod leaf_tape;
+mod planner;
+mod policy;
+mod residual_keys;
+mod schema;
+mod shredder;
+mod statistics;
 
-pub use builder::VirtualColumnBuildMode;
 pub use builder::VirtualColumnBuilder;
-pub use builder::VirtualColumnState;
-pub use path_statistics::JsonPathStatisticsBuilder;
-pub(in crate::io::write) use path_trie::canonicalize_noncanonical_jsonb;
-pub(in crate::io::write) use variant_column::extract_variant_fields;
-pub(in crate::io::write) use variant_column::fast_variant_column;
+pub use builder::VirtualSidecar;
+pub(crate) use builder::VirtualWritePlan;
+pub use planner::VirtualColumnLayoutPlanner;
+pub use policy::VirtualColumnFormat;
+pub use policy::VirtualLayoutPolicy;
+/// The sidecar schema pieces that readers rebuild the read leaves with.
+pub(crate) use schema::ELEMENT;
+pub(crate) use schema::TYPED_VALUE;
+pub(crate) use schema::VALUE;
+pub(crate) use schema::typed_data_type;
+
+// TODO(virtual-column): INSERT does not write shredded sidecars yet.

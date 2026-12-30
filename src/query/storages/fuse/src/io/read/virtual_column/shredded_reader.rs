@@ -71,11 +71,11 @@ use databend_storages_common_cache::CacheKind;
 use databend_storages_common_cache::DiskCachedStorage;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings;
-use databend_storages_common_pruner::VirtualBlockReadPlanV2;
-use databend_storages_common_pruner::VirtualReadNodeV2;
-use databend_storages_common_pruner::VirtualReadStepV2;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_pruner::VirtualBlockReadPlan;
+use databend_storages_common_pruner::VirtualReadNode;
+use databend_storages_common_pruner::VirtualReadStep;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 use jsonb::RawJsonb;
 use jsonb::keypath::KeyPath;
 use jsonb::keypath::OwnedKeyPaths;
@@ -91,21 +91,21 @@ use parquet::schema::types::SchemaDescPtr;
 
 use super::VirtualColumnReader;
 use super::VirtualParquetSchemaCache;
-use super::typed_scalar_v2::read_typed_scalar;
+use super::typed_scalar::read_typed_scalar;
 use crate::BlockReadResult;
 use crate::io::read::block::parquet::RowGroupImplBuilder;
-use crate::io::write::VIRTUAL_V2_ELEMENT;
-use crate::io::write::VIRTUAL_V2_TYPED_VALUE;
-use crate::io::write::VIRTUAL_V2_VALUE;
-use crate::io::write::virtual_v2_typed_data_type;
+use crate::io::write::VIRTUAL_ELEMENT;
+use crate::io::write::VIRTUAL_TYPED_VALUE;
+use crate::io::write::VIRTUAL_VALUE;
+use crate::io::write::virtual_typed_data_type;
 
 impl VirtualColumnReader {
     /// Reads the leaves of `plan` with merged range reads. `None` if the read
     /// fails; the caller then reads the source columns.
-    pub(super) async fn read_v2_by_merge_io(
+    pub(super) async fn read_shredded_by_merge_io(
         &self,
         read_settings: &ReadSettings,
-        plan: &VirtualBlockReadPlanV2,
+        plan: &VirtualBlockReadPlan,
     ) -> Option<BlockReadResult> {
         let ranges: Vec<(ColumnId, Range<u64>)> = plan
             .leaves
@@ -157,7 +157,7 @@ impl VirtualColumnReader {
 }
 
 /// The read nodes of a sidecar, decoded.
-pub(super) struct DecodedSidecarV2 {
+pub(super) struct DecodedSidecar {
     /// By the index of their root in the plan.
     roots: HashMap<u32, DecodedRoot>,
     num_rows: usize,
@@ -178,7 +178,7 @@ struct DecodedNode {
 enum DecodedTyped {
     /// Not read.
     None,
-    Scalar(VirtualTypedKindV2, ArrayRef),
+    Scalar(VirtualTypedKind, ArrayRef),
     /// The fields read, in byte order of their names.
     Object {
         nulls: Option<NullBuffer>,
@@ -192,8 +192,8 @@ enum DecodedTyped {
 
 /// Only the ordered projection determines the schema. Ranges, compression,
 /// row selection and field IDs remain specific to each block.
-pub(super) struct ProjectedSchemaV2 {
-    pub(super) nodes: Vec<VirtualReadNodeV2>,
+pub(super) struct ProjectedSchema {
+    pub(super) nodes: Vec<VirtualReadNode>,
     children: Vec<Vec<u32>>,
     roots: Vec<u32>,
     arrow: Arc<Schema>,
@@ -201,8 +201,8 @@ pub(super) struct ProjectedSchemaV2 {
     levels: FieldLevels,
 }
 
-impl ProjectedSchemaV2 {
-    pub(super) fn try_new(plan: &VirtualBlockReadPlanV2) -> Result<Self> {
+impl ProjectedSchema {
+    pub(super) fn try_new(plan: &VirtualBlockReadPlan) -> Result<Self> {
         let children = plan_children(&plan.nodes);
         let mut roots = Vec::new();
         let mut fields = Vec::new();
@@ -210,7 +210,7 @@ impl ProjectedSchemaV2 {
             if node.parent.is_some() {
                 continue;
             }
-            let VirtualReadStepV2::Source(id) = node.step else {
+            let VirtualReadStep::Source(id) = node.step else {
                 return Err(invalid_plan("a root is not a source"));
             };
             roots.push(index as u32);
@@ -233,23 +233,23 @@ impl ProjectedSchemaV2 {
 }
 
 /// Decodes the leaves of `plan` in `data`, keeping the rows of `selection`.
-pub(super) fn decode_sidecar_v2(
-    plan: &VirtualBlockReadPlanV2,
+pub(super) fn decode_sidecar(
+    plan: &VirtualBlockReadPlan,
     data: &BlockReadResult,
     num_rows: usize,
     selection: Option<RowSelection>,
     cache: Option<&mut VirtualParquetSchemaCache>,
-) -> Result<DecodedSidecarV2> {
+) -> Result<DecodedSidecar> {
     // No leaf is read when no queried path can have a value in the block.
     if plan.nodes.is_empty() {
-        return Ok(DecodedSidecarV2 {
+        return Ok(DecodedSidecar {
             roots: HashMap::new(),
             num_rows: selection.as_ref().map_or(num_rows, RowSelection::row_count),
         });
     }
     let schema = match cache {
-        Some(cache) => cache.projected_v2(plan)?,
-        None => Arc::new(ProjectedSchemaV2::try_new(plan)?),
+        Some(cache) => cache.projected(plan)?,
+        None => Arc::new(ProjectedSchema::try_new(plan)?),
     };
     if schema.parquet.num_columns() != plan.leaves.len() {
         return Err(invalid_plan("the leaves differ from the nodes"));
@@ -302,13 +302,13 @@ pub(super) fn decode_sidecar_v2(
             node: decode_node(plan, &schema.children, *index, group)?,
         });
     }
-    Ok(DecodedSidecarV2 {
+    Ok(DecodedSidecar {
         roots: decoded,
         num_rows: batch.num_rows(),
     })
 }
 
-fn plan_children(nodes: &[VirtualReadNodeV2]) -> Vec<Vec<u32>> {
+fn plan_children(nodes: &[VirtualReadNode]) -> Vec<Vec<u32>> {
     let mut children = vec![Vec::new(); nodes.len()];
     for (index, node) in nodes.iter().enumerate() {
         if let Some(parent) = node.parent {
@@ -322,34 +322,28 @@ fn plan_children(nodes: &[VirtualReadNodeV2]) -> Vec<Vec<u32>> {
 /// sidecar schema has it: nullable leaves and typed values, required object
 /// fields and list elements.
 fn group_type(
-    plan: &VirtualBlockReadPlanV2,
+    plan: &VirtualBlockReadPlan,
     children: &[Vec<u32>],
     index: u32,
 ) -> Result<ArrowDataType> {
     let node = &plan.nodes[index as usize];
     let mut fields = Vec::with_capacity(2);
     if node.read_value {
-        fields.push(Field::new(
-            VIRTUAL_V2_VALUE,
-            ArrowDataType::LargeBinary,
-            true,
-        ));
+        fields.push(Field::new(VIRTUAL_VALUE, ArrowDataType::LargeBinary, true));
     }
     let node_children = &children[index as usize];
     let typed = match &node.shape {
         // Keep the on-disk STRING annotation, but decode directly into the
         // view representation used by Databend's StringColumn.
-        VirtualNodeShapeV2::Scalar(VirtualTypedKindV2::String) if node.read_typed => {
+        VirtualNodeShape::Scalar(VirtualTypedKind::String) if node.read_typed => {
             Some(ArrowDataType::Utf8View)
         }
-        VirtualNodeShapeV2::Scalar(kind) if node.read_typed => {
-            Some(virtual_v2_typed_data_type(kind))
-        }
-        VirtualNodeShapeV2::Object if !node_children.is_empty() => {
+        VirtualNodeShape::Scalar(kind) if node.read_typed => Some(virtual_typed_data_type(kind)),
+        VirtualNodeShape::Object if !node_children.is_empty() => {
             let fields = node_children
                 .iter()
                 .map(|child| {
-                    let VirtualReadStepV2::Field(name) = &plan.nodes[*child as usize].step else {
+                    let VirtualReadStep::Field(name) = &plan.nodes[*child as usize].step else {
                         return Err(invalid_plan("an object child is not a field"));
                     };
                     Ok(Field::new(name, group_type(plan, children, *child)?, false))
@@ -357,21 +351,17 @@ fn group_type(
                 .collect::<Result<Vec<_>>>()?;
             Some(ArrowDataType::Struct(Fields::from(fields)))
         }
-        VirtualNodeShapeV2::List if !node_children.is_empty() => {
+        VirtualNodeShape::List if !node_children.is_empty() => {
             let &[element] = node_children.as_slice() else {
                 return Err(invalid_plan("a list must have one element node"));
             };
-            let element = Field::new(
-                VIRTUAL_V2_ELEMENT,
-                group_type(plan, children, element)?,
-                false,
-            );
+            let element = Field::new(VIRTUAL_ELEMENT, group_type(plan, children, element)?, false);
             Some(ArrowDataType::List(Arc::new(element)))
         }
         _ => None,
     };
     if let Some(typed) = typed {
-        fields.push(Field::new(VIRTUAL_V2_TYPED_VALUE, typed, true));
+        fields.push(Field::new(VIRTUAL_TYPED_VALUE, typed, true));
     }
     if fields.is_empty() {
         return Err(invalid_plan("a node reads no leaf"));
@@ -380,7 +370,7 @@ fn group_type(
 }
 
 fn decode_node(
-    plan: &VirtualBlockReadPlanV2,
+    plan: &VirtualBlockReadPlan,
     children: &[Vec<u32>],
     index: u32,
     group: &StructArray,
@@ -388,29 +378,29 @@ fn decode_node(
     let value = match plan.nodes[index as usize].read_value {
         true => Some(
             group
-                .column_by_name(VIRTUAL_V2_VALUE)
+                .column_by_name(VIRTUAL_VALUE)
                 .and_then(|value| value.as_binary_opt::<i64>())
                 .ok_or_else(|| invalid_plan("a node has no value"))?
                 .clone(),
         ),
         false => None,
     };
-    let Some(typed) = group.column_by_name(VIRTUAL_V2_TYPED_VALUE) else {
+    let Some(typed) = group.column_by_name(VIRTUAL_TYPED_VALUE) else {
         return Ok(DecodedNode {
             value,
             typed: DecodedTyped::None,
         });
     };
     let typed = match &plan.nodes[index as usize].shape {
-        VirtualNodeShapeV2::Scalar(kind) => DecodedTyped::Scalar(kind.clone(), typed.clone()),
-        VirtualNodeShapeV2::Object => {
+        VirtualNodeShape::Scalar(kind) => DecodedTyped::Scalar(kind.clone(), typed.clone()),
+        VirtualNodeShape::Object => {
             let object = typed
                 .as_struct_opt()
                 .ok_or_else(|| invalid_plan("an object is not a struct"))?;
             let fields = children[index as usize]
                 .iter()
                 .map(|child| {
-                    let VirtualReadStepV2::Field(name) = &plan.nodes[*child as usize].step else {
+                    let VirtualReadStep::Field(name) = &plan.nodes[*child as usize].step else {
                         return Err(invalid_plan("an object child is not a field"));
                     };
                     let group = object
@@ -425,7 +415,7 @@ fn decode_node(
                 fields,
             }
         }
-        VirtualNodeShapeV2::List => {
+        VirtualNodeShape::List => {
             let array = typed
                 .as_list_opt::<i32>()
                 .ok_or_else(|| invalid_plan("a list is not a list"))?
@@ -447,7 +437,7 @@ fn decode_node(
     Ok(DecodedNode { value, typed })
 }
 
-impl DecodedSidecarV2 {
+impl DecodedSidecar {
     pub(super) fn num_rows(&self) -> usize {
         self.num_rows
     }
@@ -706,7 +696,7 @@ fn write_list(element: &DecodedNode, positions: Range<usize>, out: &mut Vec<u8>)
 /// Writes the typed value of `kind` at `row` as the Jsonb value it was
 /// shredded from.
 fn write_scalar(
-    kind: &VirtualTypedKindV2,
+    kind: &VirtualTypedKind,
     array: &ArrayRef,
     row: usize,
     out: &mut Vec<u8>,
@@ -725,15 +715,15 @@ fn write_scalar(
             .ok_or_else(mismatch)
     };
     let written = match kind {
-        VirtualTypedKindV2::Boolean => {
+        VirtualTypedKind::Boolean => {
             let value = array.as_boolean_opt().ok_or_else(mismatch)?.value(row);
             jsonb::write_jsonb_to(out, |writer| writer.boolean(value))
         }
-        VirtualTypedKindV2::String => {
+        VirtualTypedKind::String => {
             let value = array.as_string_view_opt().ok_or_else(mismatch)?.value(row);
             jsonb::write_jsonb_to(out, |writer| writer.string(value))
         }
-        VirtualTypedKindV2::Binary => {
+        VirtualTypedKind::Binary => {
             let value = array
                 .as_binary_opt::<i64>()
                 .ok_or_else(mismatch)?
@@ -741,7 +731,7 @@ fn write_scalar(
             jsonb::write_jsonb_to(out, |writer| writer.binary(value))
         }
         // A non-negative integer was a UInt64, as the Jsonb encoder writes zero.
-        VirtualTypedKindV2::Integer => {
+        VirtualTypedKind::Integer => {
             let value = int64()?;
             if value < 0 {
                 jsonb::write_jsonb_to(out, |writer| writer.int64(value))
@@ -749,51 +739,51 @@ fn write_scalar(
                 jsonb::write_jsonb_to(out, |writer| writer.uint64(value as u64))
             }
         }
-        VirtualTypedKindV2::Int64 => {
+        VirtualTypedKind::Int64 => {
             let value = int64()?;
             jsonb::write_jsonb_to(out, |writer| writer.int64(value))
         }
-        VirtualTypedKindV2::UInt64 => {
+        VirtualTypedKind::UInt64 => {
             let value = int64()?;
             jsonb::write_jsonb_to(out, |writer| writer.uint64(value as u64))
         }
-        VirtualTypedKindV2::Float64 => {
+        VirtualTypedKind::Float64 => {
             let value = array
                 .as_primitive_opt::<Float64Type>()
                 .ok_or_else(mismatch)?
                 .value(row);
             jsonb::write_jsonb_to(out, |writer| writer.float64(value))
         }
-        VirtualTypedKindV2::Decimal64 { scale } => {
+        VirtualTypedKind::Decimal64 { scale } => {
             let value = array
                 .as_primitive_opt::<Decimal64Type>()
                 .ok_or_else(mismatch)?
                 .value(row);
             jsonb::write_jsonb_to(out, |writer| writer.decimal64(*scale, value))
         }
-        VirtualTypedKindV2::Decimal128 { scale } => {
+        VirtualTypedKind::Decimal128 { scale } => {
             let value = array
                 .as_primitive_opt::<Decimal128Type>()
                 .ok_or_else(mismatch)?
                 .value(row);
             jsonb::write_jsonb_to(out, |writer| writer.decimal128(*scale, value))
         }
-        VirtualTypedKindV2::Date => {
+        VirtualTypedKind::Date => {
             let value = array
                 .as_primitive_opt::<Date32Type>()
                 .ok_or_else(mismatch)?
                 .value(row);
             jsonb::write_jsonb_to(out, |writer| writer.date(value))
         }
-        VirtualTypedKindV2::Timestamp => {
+        VirtualTypedKind::Timestamp => {
             let value = micros()?;
             jsonb::write_jsonb_to(out, |writer| writer.timestamp(value))
         }
-        VirtualTypedKindV2::TimestampNtz => {
+        VirtualTypedKind::TimestampNtz => {
             let value = micros()?;
             jsonb::write_jsonb_to(out, |writer| writer.timestamp_ntz(value))
         }
-        VirtualTypedKindV2::TimestampTz { offset } => {
+        VirtualTypedKind::TimestampTz { offset } => {
             let value = micros()?;
             jsonb::write_jsonb_to(out, |writer| writer.timestamp_tz(value, *offset))
         }

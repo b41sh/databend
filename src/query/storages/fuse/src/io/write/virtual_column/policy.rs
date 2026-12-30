@@ -12,19 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES;
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
-use crate::DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES;
+use crate::MAX_VIRTUAL_COLUMN_LEAVES;
 use crate::MAX_VIRTUAL_COLUMN_PATH_STATISTICS;
-use crate::MAX_VIRTUAL_COLUMN_V2_LEAVES;
 use crate::VIRTUAL_COLUMN_FORMAT_VARIANT;
 
 /// Storage format of the virtual columns of a table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VirtualColumnFormat {
-    /// Direct and shared columns, described by `VirtualBlockMeta`.
+    /// Direct and shared columns, described by `LegacyVirtualBlockMeta`.
     #[default]
     Legacy,
-    /// Shredded Parquet Variant, described by `VirtualBlockMetaV2`.
+    /// Shredded Parquet Variant, described by `VirtualBlockMeta`.
     Variant,
 }
 
@@ -41,12 +41,12 @@ impl VirtualColumnFormat {
     }
 }
 
-/// Bounds of [`super::VirtualColumnLayoutPlannerV2`].
+/// Bounds of [`super::VirtualColumnLayoutPlanner`].
 ///
 /// Ratios are in basis points (1/10000), so that a layout does not depend on
 /// floating point rounding.
 #[derive(Clone, Copy, Debug)]
-pub struct VirtualLayoutPolicyV2 {
+pub struct VirtualLayoutPolicy {
     /// Parquet leaves of one sidecar, including the residual `value` leaves.
     /// Every block of a segment records an entry per leaf.
     pub max_leaves: usize,
@@ -63,10 +63,10 @@ pub struct VirtualLayoutPolicyV2 {
     pub min_kind_share_bp: u64,
 }
 
-impl Default for VirtualLayoutPolicyV2 {
+impl Default for VirtualLayoutPolicy {
     fn default() -> Self {
         Self {
-            max_leaves: DEFAULT_VIRTUAL_COLUMN_V2_MAX_LEAVES,
+            max_leaves: DEFAULT_VIRTUAL_COLUMN_MAX_LEAVES,
             max_path_statistics: DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS,
             max_depth: 32,
             max_key_bytes: 1024,
@@ -76,13 +76,13 @@ impl Default for VirtualLayoutPolicyV2 {
     }
 }
 
-impl VirtualLayoutPolicyV2 {
+impl VirtualLayoutPolicy {
     /// Clamps the configurable limits to their hard bounds; zero selects the
     /// hard bound, as the legacy policy does.
     pub fn new(max_leaves: usize, max_path_statistics: usize) -> Self {
         let clamp = |value: usize, max: usize| if value == 0 { max } else { value.min(max) };
         Self {
-            max_leaves: clamp(max_leaves, MAX_VIRTUAL_COLUMN_V2_LEAVES),
+            max_leaves: clamp(max_leaves, MAX_VIRTUAL_COLUMN_LEAVES),
             max_path_statistics: clamp(max_path_statistics, MAX_VIRTUAL_COLUMN_PATH_STATISTICS),
             ..Self::default()
         }

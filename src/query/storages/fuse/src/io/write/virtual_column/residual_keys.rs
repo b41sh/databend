@@ -22,7 +22,7 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
-use databend_storages_common_table_meta::meta::VirtualResidualKeysV2;
+use databend_storages_common_table_meta::meta::VirtualResidualKeys;
 
 /// Distinct keys recorded for one node.
 const MAX_KEYS_PER_NODE: usize = 64;
@@ -38,7 +38,7 @@ pub(super) struct ResidualKeysCollector {
 }
 
 enum NodeKeys {
-    /// Their [`VirtualResidualKeysV2::key_hash`].
+    /// Their [`VirtualResidualKeys::key_hash`].
     Hashes(HashSet<u32>),
     /// Too many keys to record.
     Any,
@@ -55,7 +55,7 @@ impl ResidualKeysCollector {
         let NodeKeys::Hashes(hashes) = keys else {
             return;
         };
-        let hash = VirtualResidualKeysV2::key_hash(node, key);
+        let hash = VirtualResidualKeys::key_hash(node, key);
         if hashes.contains(&hash) {
             return;
         }
@@ -66,7 +66,7 @@ impl ResidualKeysCollector {
         hashes.insert(hash);
     }
 
-    pub(super) fn finish(mut self) -> VirtualResidualKeysV2 {
+    pub(super) fn finish(mut self) -> VirtualResidualKeys {
         let key_count = |keys: &Option<NodeKeys>| match keys {
             Some(NodeKeys::Hashes(hashes)) => hashes.len(),
             _ => 0,
@@ -96,8 +96,8 @@ impl ResidualKeysCollector {
         // Keys of different nodes may share a hash.
         hashes.sort_unstable();
         hashes.dedup();
-        VirtualResidualKeysV2 {
-            key_hashes: VirtualResidualKeysV2::encode_key_hashes(&hashes),
+        VirtualResidualKeys {
+            key_hashes: VirtualResidualKeys::encode_key_hashes(&hashes),
             any_key_nodes,
         }
     }

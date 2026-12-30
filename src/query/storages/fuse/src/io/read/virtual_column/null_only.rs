@@ -30,9 +30,9 @@ use databend_common_expression::Value;
 use databend_common_expression::types::AnyType;
 use databend_common_expression::types::DataType;
 use databend_common_expression::types::binary::BinaryColumn;
-use databend_storages_common_pruner::VirtualFieldReadPlan;
-use databend_storages_common_pruner::VirtualReadSlot;
-use databend_storages_common_pruner::VirtualReadSlotId;
+use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
+use databend_storages_common_pruner::LegacyVirtualReadSlot;
+use databend_storages_common_pruner::LegacyVirtualReadSlotId;
 
 use super::plan_eval::eval_read_plan;
 use super::plan_eval::load_shared_map_column;
@@ -68,15 +68,15 @@ impl RowValidity {
 }
 
 pub(super) fn eval_null_only_variant_plan(
-    plan: &VirtualFieldReadPlan,
+    plan: &LegacyVirtualFieldReadPlan,
     record_batch: Option<&RecordBatch>,
     orig_schema: &TableSchema,
-    read_slots: &[VirtualReadSlot],
+    read_slots: &[LegacyVirtualReadSlot],
     func_ctx: &FunctionContext,
     num_rows: usize,
 ) -> Result<(Value<AnyType>, DataType)> {
     let output_type = DataType::Nullable(Box::new(DataType::Variant));
-    if matches!(plan, VirtualFieldReadPlan::Missing) {
+    if matches!(plan, LegacyVirtualFieldReadPlan::Missing) {
         return Ok((Value::Scalar(Scalar::Null), output_type));
     }
     let record_batch = record_batch.ok_or_else(|| {
@@ -104,16 +104,16 @@ pub(super) fn eval_null_only_variant_plan(
 }
 
 fn eval_validity(
-    plan: &VirtualFieldReadPlan,
+    plan: &LegacyVirtualFieldReadPlan,
     record_batch: &RecordBatch,
     orig_schema: &TableSchema,
-    read_slots: &[VirtualReadSlot],
+    read_slots: &[LegacyVirtualReadSlot],
     func_ctx: &FunctionContext,
     num_rows: usize,
 ) -> Result<RowValidity> {
     match plan {
-        VirtualFieldReadPlan::Missing => Ok(RowValidity::AllNull),
-        VirtualFieldReadPlan::Direct { slot } => {
+        LegacyVirtualFieldReadPlan::Missing => Ok(RowValidity::AllNull),
+        LegacyVirtualFieldReadPlan::Direct { slot } => {
             let slot_name = slot.0.to_string();
             let array = record_batch.column_by_name(&slot_name).ok_or_else(|| {
                 ErrorCode::Internal(format!(
@@ -133,7 +133,7 @@ fn eval_validity(
                 _ => RowValidity::Bitmap(Bitmap::from_null_buffer(array.nulls().unwrap().clone())),
             })
         }
-        VirtualFieldReadPlan::Shared {
+        LegacyVirtualFieldReadPlan::Shared {
             key_slot, index, ..
         } => {
             let (col, dt) = load_shared_map_column(*key_slot, record_batch, orig_schema)?;
@@ -143,7 +143,7 @@ fn eval_validity(
                 num_rows,
             ))
         }
-        VirtualFieldReadPlan::Coalesce { plans } => {
+        LegacyVirtualFieldReadPlan::Coalesce { plans } => {
             if plans.is_empty() {
                 return Err(ErrorCode::Internal("virtual coalesce read plan is empty"));
             }
@@ -166,14 +166,15 @@ fn eval_validity(
             }
             Ok(acc)
         }
-        VirtualFieldReadPlan::Object { entries } => {
+        LegacyVirtualFieldReadPlan::Object { entries } => {
             if entries.is_empty() {
                 return Err(ErrorCode::Internal("virtual object read plan is empty"));
             }
             let mut acc = RowValidity::AllNull;
-            let mut shared_groups: BTreeMap<VirtualReadSlotId, HashSet<u32>> = BTreeMap::new();
+            let mut shared_groups: BTreeMap<LegacyVirtualReadSlotId, HashSet<u32>> =
+                BTreeMap::new();
             for (_, child) in entries {
-                if let VirtualFieldReadPlan::Shared {
+                if let LegacyVirtualFieldReadPlan::Shared {
                     key_slot, index, ..
                 } = child
                 {
@@ -211,7 +212,7 @@ fn eval_validity(
             }
             Ok(acc)
         }
-        VirtualFieldReadPlan::FromParent {
+        LegacyVirtualFieldReadPlan::FromParent {
             parent,
             suffix_path,
         } => {
@@ -332,39 +333,39 @@ mod tests {
             schema.add_internal_field(&id.to_string(), ty, id);
         }
 
-        let eval = |p: &VirtualFieldReadPlan| -> Result<Vec<bool>> {
+        let eval = |p: &LegacyVirtualFieldReadPlan| -> Result<Vec<bool>> {
             let (v, _) = eval_null_only_variant_plan(p, Some(&batch), &schema, &[], &func_ctx, 4)?;
             Ok(validity_vec(&v, 4))
         };
-        let d0 = VirtualFieldReadPlan::Direct {
-            slot: VirtualReadSlotId(0),
+        let d0 = LegacyVirtualFieldReadPlan::Direct {
+            slot: LegacyVirtualReadSlotId(0),
         };
-        let d1 = VirtualFieldReadPlan::Direct {
-            slot: VirtualReadSlotId(1),
+        let d1 = LegacyVirtualFieldReadPlan::Direct {
+            slot: LegacyVirtualReadSlotId(1),
         };
-        let sh7 = VirtualFieldReadPlan::Shared {
-            key_slot: VirtualReadSlotId(2),
-            value_slot: VirtualReadSlotId(3),
+        let sh7 = LegacyVirtualFieldReadPlan::Shared {
+            key_slot: LegacyVirtualReadSlotId(2),
+            value_slot: LegacyVirtualReadSlotId(3),
             index: 7,
         };
-        let sh8 = VirtualFieldReadPlan::Shared {
-            key_slot: VirtualReadSlotId(2),
-            value_slot: VirtualReadSlotId(3),
+        let sh8 = LegacyVirtualFieldReadPlan::Shared {
+            key_slot: LegacyVirtualReadSlotId(2),
+            value_slot: LegacyVirtualReadSlotId(3),
             index: 8,
         };
 
-        assert_eq!(eval(&VirtualFieldReadPlan::Missing)?, [
+        assert_eq!(eval(&LegacyVirtualFieldReadPlan::Missing)?, [
             false, false, false, false
         ]);
         assert_eq!(eval(&d0)?, [true, false, true, false]);
         // Single-key Shared(7) uses last-write-wins: row 0 `[(7,"x"), (7,NULL)]` -> false.
         assert_eq!(eval(&sh7)?, [false, false, false, true]);
-        let coalesce = VirtualFieldReadPlan::Coalesce {
+        let coalesce = LegacyVirtualFieldReadPlan::Coalesce {
             plans: vec![d0.clone(), d1],
         };
         assert_eq!(eval(&coalesce)?, [true, true, true, false]);
         // Object keeps any non-null entry (`build_object_column`), so row 0 is true.
-        let obj = VirtualFieldReadPlan::Object {
+        let obj = LegacyVirtualFieldReadPlan::Object {
             entries: vec![
                 ("a".into(), d0),
                 ("b".into(), sh7.clone()),
@@ -372,7 +373,7 @@ mod tests {
             ],
         };
         assert_eq!(eval(&obj)?, [true, false, true, true]);
-        let all_valid = VirtualFieldReadPlan::Coalesce {
+        let all_valid = LegacyVirtualFieldReadPlan::Coalesce {
             plans: vec![coalesce, sh7],
         };
         assert_eq!(eval(&all_valid)?, [true, true, true, true]);

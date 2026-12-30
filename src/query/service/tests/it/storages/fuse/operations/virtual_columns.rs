@@ -119,10 +119,10 @@ async fn test_fuse_do_refresh_virtual_column() -> anyhow::Result<()> {
 
         let block_metas = segment_info.block_metas()?;
         for block_meta in block_metas {
-            assert!(block_meta.virtual_block_meta.is_some());
-            let virtual_block_meta = block_meta.virtual_block_meta.clone().unwrap();
+            assert!(block_meta.legacy_virtual_block_meta.is_some());
+            let legacy_virtual_block_meta = block_meta.legacy_virtual_block_meta.clone().unwrap();
 
-            let virtual_loc = virtual_block_meta.virtual_location.0;
+            let virtual_loc = legacy_virtual_block_meta.virtual_location.0;
             assert!(dal.exists(&virtual_loc).await?);
 
             let schema = read_parquet_schema_async_rs(dal, &virtual_loc, None)
@@ -194,15 +194,15 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
     let mut seg_info = SegmentInfo::try_from(seg.as_ref())?;
     let original_virtual_segment_schema = seg_info
         .summary
-        .virtual_segment_schema
+        .legacy_virtual_segment_schema
         .clone()
-        .expect("segment should have virtual_segment_schema");
+        .expect("segment should have legacy_virtual_segment_schema");
     let mut blocks = seg_info.blocks.clone();
     let mut bm = Arc::unwrap_or_clone(blocks[0].clone());
     let vbm = bm
-        .virtual_block_meta
+        .legacy_virtual_block_meta
         .as_mut()
-        .expect("block should have virtual_block_meta");
+        .expect("block should have legacy_virtual_block_meta");
     vbm.virtual_location.0 = vbm.virtual_location.0.replace(
         FUSE_TBL_VIRTUAL_BLOCK_PREFIX,
         FUSE_TBL_VIRTUAL_BLOCK_PREFIX_V1,
@@ -265,7 +265,10 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
         )
         .await?;
     assert_eq!(
-        tampered_segment.summary.virtual_segment_schema.as_ref(),
+        tampered_segment
+            .summary
+            .legacy_virtual_segment_schema
+            .as_ref(),
         Some(&original_virtual_segment_schema)
     );
 
@@ -276,7 +279,7 @@ async fn test_fuse_do_vacuum_virtual_column_prepares_legacy_block_commit() -> an
             .read(&(loc.to_string(), *ver), &CachePolicy::BYPASS)
             .await?;
         for bm in seg.block_metas()? {
-            if let Some(vbm) = &bm.virtual_block_meta
+            if let Some(vbm) = &bm.legacy_virtual_block_meta
                 && TableMetaLocationGenerator::is_legacy_virtual_block_location(
                     &vbm.virtual_location.0,
                 )
@@ -399,9 +402,9 @@ async fn test_fuse_refresh_virtual_column_excluded_from_concurrent_vacuum_sweep(
             .await?;
         for bm in seg.block_metas()? {
             let vbm = bm
-                .virtual_block_meta
+                .legacy_virtual_block_meta
                 .as_ref()
-                .expect("refreshed block must carry virtual_block_meta");
+                .expect("refreshed block must carry legacy_virtual_block_meta");
             assert!(
                 dal.exists(&vbm.virtual_location.0).await?,
                 "committed sidecar {} was deleted by concurrent vacuum",

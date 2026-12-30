@@ -16,12 +16,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use databend_common_expression::ColumnId;
-use databend_storages_common_table_meta::meta::VirtualBlockMeta;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use jsonb::keypath::OwnedKeyPaths;
 
-use crate::VirtualProjectionV2;
+use crate::VirtualProjection;
 
 /// Query-level canonical path and its precomputed segment-lookup prefixes.
 ///
@@ -70,13 +70,13 @@ impl ProjectedVirtualPath {
 #[derive(Clone, Debug, Default)]
 pub struct ProjectedVirtualSegmentSchema {
     /// Keyed only by source column ID and query-requested canonical path.
-    pub sources: HashMap<ColumnId, HashMap<String, ProjectedVirtualSegmentField>>,
+    pub sources: HashMap<ColumnId, HashMap<String, ProjectedLegacyVirtualSegmentField>>,
     /// The layouts of the shredded Parquet Variant sidecars of the segment.
-    pub layouts_v2: Arc<[VirtualProjectionV2]>,
+    pub layouts: Arc<[VirtualProjection]>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ProjectedVirtualSegmentField {
+pub struct ProjectedLegacyVirtualSegmentField {
     /// Segment-local ID of the exact path. `None` when the requested path is
     /// absent but related paths may still be materialized.
     pub column_id: Option<ColumnId>,
@@ -92,7 +92,7 @@ pub struct ProjectedVirtualSegmentField {
     pub descendants: Vec<(ColumnId, String)>,
 }
 
-impl ProjectedVirtualSegmentField {
+impl ProjectedLegacyVirtualSegmentField {
     /// Whether reading this field may require a sidecar-derived parent/object plan
     /// in addition to, or instead of, its exact materialized column.
     pub fn has_related_paths(&self) -> bool {
@@ -102,21 +102,24 @@ impl ProjectedVirtualSegmentField {
     /// Whether this direct field's statistics represent every logical value in
     /// the block. Incomplete sidecars may contain unrepresented shared related
     /// paths, so absence from the projection alone is not sufficient evidence.
-    pub fn can_use_direct_virtual_stats(&self, virtual_block_meta: &VirtualBlockMeta) -> bool {
-        virtual_block_meta.virtual_columns_complete && !self.has_related_paths()
+    pub fn can_use_direct_virtual_stats(
+        &self,
+        legacy_virtual_block_meta: &LegacyVirtualBlockMeta,
+    ) -> bool {
+        legacy_virtual_block_meta.virtual_columns_complete && !self.has_related_paths()
     }
 }
 
 impl ProjectedVirtualSegmentSchema {
-    pub fn project_v2(
+    pub fn project_layouts(
         &mut self,
-        layouts: &VirtualSegmentLayoutsV2,
+        layouts: &VirtualSegmentLayouts,
         requested: &[(ColumnId, ProjectedVirtualPath)],
     ) {
-        self.layouts_v2 = layouts
+        self.layouts = layouts
             .layouts
             .iter()
-            .map(|layout| VirtualProjectionV2::new(layout, requested))
+            .map(|layout| VirtualProjection::new(layout, requested))
             .collect();
     }
 
@@ -125,12 +128,12 @@ impl ProjectedVirtualSegmentSchema {
     /// Duplicate inputs remain harmless because the final map insertion uses the
     /// same `(source_column_id, path)` key.
     pub fn project(
-        schema: &VirtualSegmentSchema,
+        schema: &LegacyVirtualSegmentSchema,
         requested_paths: &[(ColumnId, ProjectedVirtualPath)],
     ) -> Self {
         let mut projected = Self::default();
         for (source_column_id, requested_path) in requested_paths {
-            let mut requested_field = ProjectedVirtualSegmentField::default();
+            let mut requested_field = ProjectedLegacyVirtualSegmentField::default();
             if let Ok(source_index) = schema
                 .column_paths
                 .binary_search_by_key(source_column_id, |source| source.source_column_id)
@@ -197,7 +200,7 @@ impl ProjectedVirtualSegmentSchema {
         &self,
         source_column_id: ColumnId,
         path: &str,
-    ) -> Option<&ProjectedVirtualSegmentField> {
+    ) -> Option<&ProjectedLegacyVirtualSegmentField> {
         self.sources.get(&source_column_id)?.get(path)
     }
 
@@ -213,8 +216,8 @@ impl ProjectedVirtualSegmentSchema {
 
 #[cfg(test)]
 mod tests {
-    use databend_storages_common_table_meta::meta::VirtualSegmentColumnPath;
-    use databend_storages_common_table_meta::meta::VirtualSegmentPath;
+    use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
+    use databend_storages_common_table_meta::meta::LegacyVirtualSegmentPath;
 
     use super::*;
 
@@ -235,19 +238,19 @@ mod tests {
 
     #[test]
     fn test_project_root_array_and_escaped_quoted_ancestors() {
-        let schema = VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+        let schema = LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: 1,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "'a\\'b.c'".to_string(),
                         column_id: 10,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "[0]".to_string(),
                         column_id: 11,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "[0][1]".to_string(),
                         column_id: 12,
                     },
@@ -273,18 +276,18 @@ mod tests {
 
     #[test]
     fn test_project_keeps_sources_isolated_and_missing_source_entries() {
-        let schema = VirtualSegmentSchema {
+        let schema = LegacyVirtualSegmentSchema {
             column_paths: vec![
-                VirtualSegmentColumnPath {
+                LegacyVirtualSegmentColumnPath {
                     source_column_id: 1,
-                    paths: vec![VirtualSegmentPath {
+                    paths: vec![LegacyVirtualSegmentPath {
                         path: "a.b".to_string(),
                         column_id: 10,
                     }],
                 },
-                VirtualSegmentColumnPath {
+                LegacyVirtualSegmentColumnPath {
                     source_column_id: 2,
-                    paths: vec![VirtualSegmentPath {
+                    paths: vec![LegacyVirtualSegmentPath {
                         path: "a".to_string(),
                         column_id: 11,
                     }],
@@ -308,27 +311,27 @@ mod tests {
 
     #[test]
     fn test_project_quoted_and_array_paths() {
-        let schema = VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+        let schema = LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: 1,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "'a.b'".to_string(),
                         column_id: 10,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "'a.b'.c".to_string(),
                         column_id: 11,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "[0]".to_string(),
                         column_id: 12,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "[0].a".to_string(),
                         column_id: 13,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "[0][1]".to_string(),
                         column_id: 14,
                     },
@@ -355,27 +358,27 @@ mod tests {
 
     #[test]
     fn test_project_virtual_segment_schema() {
-        let schema = VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+        let schema = LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: 1,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "geo".to_string(),
                         column_id: 10,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "geo.lat".to_string(),
                         column_id: 11,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "geo[0]".to_string(),
                         column_id: 12,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "geox".to_string(),
                         column_id: 13,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "other.value".to_string(),
                         column_id: 14,
                     },
@@ -420,19 +423,19 @@ mod tests {
 
     #[test]
     fn test_project_records_ancestors_for_absent_requested_path() {
-        let schema = VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+        let schema = LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: 1,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a".to_string(),
                         column_id: 20,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a.b".to_string(),
                         column_id: 21,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a.x".to_string(),
                         column_id: 22,
                     },
@@ -459,23 +462,23 @@ mod tests {
 
     #[test]
     fn test_project_keeps_requested_path_ancestors() {
-        let schema = VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+        let schema = LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: 1,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a".to_string(),
                         column_id: 20,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a.b".to_string(),
                         column_id: 21,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a.b.c".to_string(),
                         column_id: 22,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a.x".to_string(),
                         column_id: 23,
                     },

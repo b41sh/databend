@@ -423,7 +423,11 @@ impl SendPartInfoSink {
                     for slot in &virtual_block_meta.read_slots {
                         self.statistics.read_bytes += slot.len as usize;
                     }
-                    for leaf in virtual_block_meta.v2.iter().flat_map(|v2| &v2.leaves) {
+                    for leaf in virtual_block_meta
+                        .shredded
+                        .iter()
+                        .flat_map(|plan| &plan.leaves)
+                    {
                         self.statistics.read_bytes += (leaf.end - leaf.start) as usize;
                     }
 

@@ -33,8 +33,8 @@ use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::TableContext;
 use databend_common_storages_fuse::io::SegmentsIO;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use databend_storages_common_table_meta::meta::SegmentInfo;
-use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
 use itertools::Itertools;
 use jsonb::keypath::OwnedKeyPaths;
 
@@ -119,7 +119,7 @@ impl AsyncSystemTable for VirtualColumnsTable {
                 // observed data types across segments.
                 let segments_io =
                     SegmentsIO::create(ctx.clone(), fuse_table.get_operator(), fuse_table.schema());
-                let mut merged: BTreeMap<(u32, String), Vec<VirtualColumnPhysicalType>> =
+                let mut merged: BTreeMap<(u32, String), Vec<LegacyVirtualColumnPhysicalType>> =
                     BTreeMap::new();
                 let chunk_size = (ctx.get_settings().get_max_threads()? as usize * 4).max(1);
                 for chunk in snapshot.segments.chunks(chunk_size) {
@@ -128,7 +128,7 @@ impl AsyncSystemTable for VirtualColumnsTable {
                         .await?;
                     for segment in segments {
                         let segment = segment?;
-                        let Some(schema) = &segment.summary.virtual_segment_schema else {
+                        let Some(schema) = &segment.summary.legacy_virtual_segment_schema else {
                             continue;
                         };
                         for column in &schema.column_paths {
@@ -139,7 +139,7 @@ impl AsyncSystemTable for VirtualColumnsTable {
                                     .or_default();
                                 for block in &segment.blocks {
                                     let Some(column_meta) = block
-                                        .virtual_block_meta
+                                        .legacy_virtual_block_meta
                                         .as_ref()
                                         .and_then(|meta| meta.virtual_column_metas.get(&column_id))
                                     else {

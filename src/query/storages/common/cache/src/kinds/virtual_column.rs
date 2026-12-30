@@ -17,8 +17,8 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use databend_storages_common_index::VirtualColumnFileMeta;
-use databend_storages_common_index::VirtualColumnNode;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
+use databend_storages_common_index::LegacyVirtualColumnNode;
 
 use crate::CacheDef;
 use crate::CachedItem;
@@ -30,7 +30,7 @@ use crate::size::vec;
 pub struct Meta;
 
 impl CacheDef for Meta {
-    type Value = Arc<VirtualColumnFileMeta>;
+    type Value = Arc<LegacyVirtualColumnFileMeta>;
     const NAME: &'static str = "memory_cache_virtual_column_file_meta_data";
     const POOL: Pool = Pool::Meta;
     /// Virtual column files are written once, under new locations.
@@ -38,11 +38,11 @@ impl CacheDef for Meta {
     const DISK: bool = true;
 }
 
-fn virtual_column_node(n: &VirtualColumnNode) -> usize {
+fn virtual_column_node(n: &LegacyVirtualColumnNode) -> usize {
     hash_map(&n.children, |_, child| virtual_column_node(child))
 }
 
-impl CachedItem for VirtualColumnFileMeta {
+impl CachedItem for LegacyVirtualColumnFileMeta {
     fn mem_bytes(&self) -> usize {
         size_of::<Self>()
             + vec(&self.string_table, |s| s.capacity())

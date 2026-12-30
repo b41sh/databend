@@ -15,15 +15,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_catalog::plan::VirtualColumnLayout;
-use databend_common_catalog::plan::VirtualColumnPath;
 use databend_common_expression::ColumnId;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::BlockVirtualState;
-use databend_storages_common_table_meta::meta::DraftVirtualColumnPathStatistics;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnPathStatistics;
+use databend_storages_common_table_meta::meta::LegacyBlockVirtualState;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use log::debug;
 
 use crate::DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS;
@@ -31,12 +31,12 @@ use crate::DEFAULT_VIRTUAL_COLUMN_MAX_PATH_STATISTICS;
 use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
 
 #[derive(Clone, Copy, Debug)]
-pub struct VirtualColumnLayoutPolicy {
+pub struct LegacyVirtualColumnLayoutPolicy {
     pub max_direct_columns: usize,
     pub max_path_statistics: usize,
 }
 
-impl Default for VirtualColumnLayoutPolicy {
+impl Default for LegacyVirtualColumnLayoutPolicy {
     fn default() -> Self {
         Self {
             max_direct_columns: DEFAULT_VIRTUAL_COLUMN_MAX_DIRECT_COLUMNS,
@@ -47,8 +47,8 @@ impl Default for VirtualColumnLayoutPolicy {
 
 /// Incrementally builds a deterministic best-effort layout from the bounded
 /// path statistics retained by all segments in one rewrite task.
-pub struct VirtualColumnLayoutPlanner {
-    policy: VirtualColumnLayoutPolicy,
+pub struct LegacyVirtualColumnLayoutPlanner {
+    policy: LegacyVirtualColumnLayoutPolicy,
     /// Counts grouped by source column. A path String is allocated only on its
     /// first observation, rather than once per contributing block.
     counts: HashMap<ColumnId, HashMap<String, u64>>,
@@ -56,11 +56,11 @@ pub struct VirtualColumnLayoutPlanner {
     statistics_complete: bool,
     /// The shredded layouts of the blocks added, in the order they were
     /// first seen, with the rows of the blocks written with each.
-    shredded: Vec<(Arc<VirtualLayoutV2>, u64)>,
+    shredded: Vec<(Arc<VirtualLayout>, u64)>,
 }
 
-impl VirtualColumnLayoutPlanner {
-    pub fn create(policy: VirtualColumnLayoutPolicy) -> Self {
+impl LegacyVirtualColumnLayoutPlanner {
+    pub fn create(policy: LegacyVirtualColumnLayoutPolicy) -> Self {
         Self {
             policy,
             counts: HashMap::new(),
@@ -72,16 +72,16 @@ impl VirtualColumnLayoutPlanner {
 
     /// Adds the shredded sidecars of blocks of one segment, whose layouts
     /// are `layouts`. A block without a sidecar of a known layout adds none.
-    pub fn add_layouts_v2<'a>(
+    pub fn add_shredded_layouts<'a>(
         &mut self,
-        layouts: Option<&VirtualSegmentLayoutsV2>,
+        layouts: Option<&VirtualSegmentLayouts>,
         blocks: impl IntoIterator<Item = &'a BlockMeta>,
     ) {
         let Some(layouts) = layouts else {
             return;
         };
         for block in blocks {
-            let Some(meta) = &block.virtual_block_meta_v2 else {
+            let Some(meta) = &block.virtual_block_meta else {
                 continue;
             };
             let Some(layout) = layouts
@@ -103,7 +103,7 @@ impl VirtualColumnLayoutPlanner {
         }
     }
 
-    /// V2 can rank sampled scalar kinds with segment-wide object path counts.
+    /// The shredded planner can rank sampled scalar kinds with segment-wide object path counts.
     /// Missing and truncated summaries must not turn into zero-frequency paths.
     pub(super) fn complete_counts(
         &self,
@@ -128,7 +128,7 @@ impl VirtualColumnLayoutPlanner {
 
     pub fn add_draft_statistics(
         &mut self,
-        statistics: &HashMap<ColumnId, DraftVirtualColumnPathStatistics>,
+        statistics: &HashMap<ColumnId, DraftLegacyVirtualColumnPathStatistics>,
         row_count: u64,
     ) {
         self.total_rows += row_count;
@@ -145,16 +145,17 @@ impl VirtualColumnLayoutPlanner {
     /// Variant data must be scanned instead.
     pub fn add_block_if_complete(
         &mut self,
-        virtual_schema: Option<&VirtualSegmentSchema>,
+        virtual_schema: Option<&LegacyVirtualSegmentSchema>,
         block: &BlockMeta,
     ) -> bool {
-        match block.virtual_state() {
-            BlockVirtualState::EmptyPaths => {
+        match block.legacy_virtual_state() {
+            LegacyBlockVirtualState::EmptyPaths => {
                 self.total_rows += block.row_count;
                 return true;
             }
-            BlockVirtualState::Uninspected => return false,
-            BlockVirtualState::PathStatsOnly(_) | BlockVirtualState::Sidecar { .. } => {}
+            LegacyBlockVirtualState::Uninspected => return false,
+            LegacyBlockVirtualState::PathStatsOnly(_) | LegacyBlockVirtualState::Sidecar { .. } => {
+            }
         }
         let Some(virtual_schema) = virtual_schema else {
             return false;
@@ -167,30 +168,36 @@ impl VirtualColumnLayoutPlanner {
     }
 
     fn has_complete_block_metadata(
-        virtual_schema: &VirtualSegmentSchema,
+        virtual_schema: &LegacyVirtualSegmentSchema,
         block: &BlockMeta,
     ) -> bool {
-        let direct_ids_valid = block.virtual_block_meta.as_ref().is_some_and(|meta| {
-            meta.virtual_column_metas
-                .keys()
-                .all(|column_id| virtual_schema.field_of_column_id(*column_id).is_some())
-        });
-        let path_statistics_complete =
-            block.virtual_path_statistics.as_ref().is_some_and(|stats| {
-                !stats.is_empty()
-                    && stats.iter().all(|(source_column_id, source)| {
-                        source.path_statistics_complete
-                            && source.path_counts.iter().all(|(column_id, _)| {
-                                virtual_schema.field_of_column_id(*column_id).is_some_and(
-                                    |(path_source_column_id, _)| {
-                                        path_source_column_id == *source_column_id
-                                    },
-                                )
-                            })
-                    })
+        let direct_ids_valid = block
+            .legacy_virtual_block_meta
+            .as_ref()
+            .is_some_and(|meta| {
+                meta.virtual_column_metas
+                    .keys()
+                    .all(|column_id| virtual_schema.field_of_column_id(*column_id).is_some())
             });
+        let path_statistics_complete =
+            block
+                .legacy_virtual_path_statistics
+                .as_ref()
+                .is_some_and(|stats| {
+                    !stats.is_empty()
+                        && stats.iter().all(|(source_column_id, source)| {
+                            source.path_statistics_complete
+                                && source.path_counts.iter().all(|(column_id, _)| {
+                                    virtual_schema.field_of_column_id(*column_id).is_some_and(
+                                        |(path_source_column_id, _)| {
+                                            path_source_column_id == *source_column_id
+                                        },
+                                    )
+                                })
+                        })
+                });
 
-        match &block.virtual_block_meta {
+        match &block.legacy_virtual_block_meta {
             Some(meta) if meta.virtual_columns_complete => direct_ids_valid,
             Some(_) => direct_ids_valid && path_statistics_complete,
             None => path_statistics_complete,
@@ -202,14 +209,17 @@ impl VirtualColumnLayoutPlanner {
     /// valid heavy-hitter evidence and still participate in layout selection.
     pub fn add_blocks<'a>(
         &mut self,
-        virtual_schema: Option<&VirtualSegmentSchema>,
+        virtual_schema: Option<&LegacyVirtualSegmentSchema>,
         blocks: impl IntoIterator<Item = &'a BlockMeta>,
     ) {
         let blocks = blocks.into_iter();
         let Some(virtual_schema) = virtual_schema else {
             for block in blocks {
                 self.total_rows += block.row_count;
-                if !matches!(block.virtual_state(), BlockVirtualState::EmptyPaths) {
+                if !matches!(
+                    block.legacy_virtual_state(),
+                    LegacyBlockVirtualState::EmptyPaths
+                ) {
                     self.statistics_complete = false;
                 }
             }
@@ -231,15 +241,16 @@ impl VirtualColumnLayoutPlanner {
 
         for block in blocks {
             self.total_rows += block.row_count;
-            if matches!(block.virtual_state(), BlockVirtualState::Uninspected)
-                || block.virtual_block_meta.as_ref().is_some_and(|m| {
-                    !m.virtual_columns_complete && block.virtual_path_statistics.is_none()
-                })
-            {
+            if matches!(
+                block.legacy_virtual_state(),
+                LegacyBlockVirtualState::Uninspected
+            ) || block.legacy_virtual_block_meta.as_ref().is_some_and(|m| {
+                !m.virtual_columns_complete && block.legacy_virtual_path_statistics.is_none()
+            }) {
                 self.statistics_complete = false;
             }
 
-            if let Some(virtual_meta) = &block.virtual_block_meta {
+            if let Some(virtual_meta) = &block.legacy_virtual_block_meta {
                 for (column_id, meta) in &virtual_meta.virtual_column_metas {
                     let Some((source_column_id, path)) = column_id_to_path.get(column_id).copied()
                     else {
@@ -256,8 +267,8 @@ impl VirtualColumnLayoutPlanner {
             }
 
             // Direct paths represented by `virtual_column_metas` are not stored
-            // again in `virtual_path_statistics`; these sources are disjoint.
-            if let Some(statistics) = &block.virtual_path_statistics {
+            // again in `legacy_virtual_path_statistics`; these sources are disjoint.
+            if let Some(statistics) = &block.legacy_virtual_path_statistics {
                 for (source_column_id, source) in statistics {
                     self.statistics_complete &= source.path_statistics_complete;
                     for (column_id, value_count) in &source.path_counts {
@@ -296,7 +307,7 @@ impl VirtualColumnLayoutPlanner {
         })
     }
 
-    fn direct_paths(self) -> Vec<VirtualColumnPath> {
+    fn direct_paths(self) -> Vec<LegacyVirtualColumnPath> {
         if self.total_rows == 0 || self.counts.is_empty() {
             debug!(
                 "virtual column layout not planned: total_rows={}, statistics_complete={}",
@@ -318,7 +329,7 @@ impl VirtualColumnLayoutPlanner {
             let mut paths = counts.into_iter().collect::<Vec<_>>();
             paths.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
             direct_paths.extend(paths.into_iter().take(max_direct_paths).map(|(path, _)| {
-                VirtualColumnPath {
+                LegacyVirtualColumnPath {
                     source_column_id,
                     path,
                 }
@@ -339,16 +350,16 @@ impl VirtualColumnLayoutPlanner {
 #[cfg(test)]
 mod tests {
     use databend_storages_common_table_meta::meta::Compression;
-    use databend_storages_common_table_meta::meta::VirtualBlockMeta;
-    use databend_storages_common_table_meta::meta::VirtualColumnMeta;
-    use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
-    use databend_storages_common_table_meta::meta::VirtualSegmentColumnPath;
-    use databend_storages_common_table_meta::meta::VirtualSegmentPath;
+    use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
+    use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
+    use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
+    use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
+    use databend_storages_common_table_meta::meta::LegacyVirtualSegmentPath;
 
     use super::*;
 
-    fn path(source_column_id: u32, name: &str) -> VirtualColumnPath {
-        VirtualColumnPath {
+    fn path(source_column_id: u32, name: &str) -> LegacyVirtualColumnPath {
+        LegacyVirtualColumnPath {
             source_column_id,
             path: name.to_string(),
         }
@@ -356,8 +367,8 @@ mod tests {
 
     fn planner_with(
         total_rows: u64,
-        counts: Vec<(VirtualColumnPath, u64)>,
-    ) -> VirtualColumnLayoutPlanner {
+        counts: Vec<(LegacyVirtualColumnPath, u64)>,
+    ) -> LegacyVirtualColumnLayoutPlanner {
         let mut grouped = HashMap::<ColumnId, HashMap<String, u64>>::new();
         for (path, count) in counts {
             grouped
@@ -365,24 +376,25 @@ mod tests {
                 .or_default()
                 .insert(path.path, count);
         }
-        VirtualColumnLayoutPlanner {
-            policy: VirtualColumnLayoutPolicy::default(),
+        LegacyVirtualColumnLayoutPlanner {
+            policy: LegacyVirtualColumnLayoutPolicy::default(),
             counts: grouped,
             total_rows,
             statistics_complete: true,
+            shredded: Vec::new(),
         }
     }
 
-    fn segment_schema() -> VirtualSegmentSchema {
-        VirtualSegmentSchema {
-            column_paths: vec![VirtualSegmentColumnPath {
+    fn segment_schema() -> LegacyVirtualSegmentSchema {
+        LegacyVirtualSegmentSchema {
+            column_paths: vec![LegacyVirtualSegmentColumnPath {
                 source_column_id: 1,
                 paths: vec![
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "a".to_string(),
                         column_id: 0,
                     },
-                    VirtualSegmentPath {
+                    LegacyVirtualSegmentPath {
                         path: "b".to_string(),
                         column_id: 1,
                     },
@@ -391,9 +403,9 @@ mod tests {
         }
     }
 
-    fn direct_meta(complete: bool) -> VirtualBlockMeta {
-        VirtualBlockMeta {
-            virtual_column_metas: HashMap::from([(0, VirtualColumnMeta {
+    fn direct_meta(complete: bool) -> LegacyVirtualBlockMeta {
+        LegacyVirtualBlockMeta {
+            virtual_column_metas: HashMap::from([(0, LegacyVirtualColumnMeta {
                 offset: 0,
                 len: 1,
                 num_values: 10,
@@ -408,8 +420,10 @@ mod tests {
     }
 
     fn block(
-        virtual_block_meta: Option<VirtualBlockMeta>,
-        virtual_path_statistics: Option<HashMap<ColumnId, VirtualColumnPathStatistics>>,
+        legacy_virtual_block_meta: Option<LegacyVirtualBlockMeta>,
+        legacy_virtual_path_statistics: Option<
+            HashMap<ColumnId, LegacyVirtualColumnPathStatistics>,
+        >,
     ) -> BlockMeta {
         let mut block = BlockMeta::new(
             10,
@@ -428,16 +442,16 @@ mod tests {
             None,
             None,
             None,
-            virtual_block_meta,
+            legacy_virtual_block_meta,
             Compression::Lz4,
             None,
         );
-        block.virtual_path_statistics = virtual_path_statistics;
+        block.legacy_virtual_path_statistics = legacy_virtual_path_statistics;
         block
     }
 
-    fn path_statistics(complete: bool) -> HashMap<ColumnId, VirtualColumnPathStatistics> {
-        HashMap::from([(1, VirtualColumnPathStatistics {
+    fn path_statistics(complete: bool) -> HashMap<ColumnId, LegacyVirtualColumnPathStatistics> {
+        HashMap::from([(1, LegacyVirtualColumnPathStatistics {
             path_counts: vec![(1, 5)],
             path_statistics_complete: complete,
         })])
@@ -447,7 +461,7 @@ mod tests {
     fn complete_block_metadata_skips_source_scan() {
         let schema = segment_schema();
 
-        let mut direct_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        let mut direct_planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
         assert!(
             direct_planner
                 .add_block_if_complete(Some(&schema), &block(Some(direct_meta(true)), None),)
@@ -455,7 +469,7 @@ mod tests {
         let direct_layout = direct_planner.build().unwrap();
         assert!(direct_layout.contains(1, "a"));
 
-        let mut shared_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        let mut shared_planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
         assert!(shared_planner.add_block_if_complete(
             Some(&schema),
             &block(Some(direct_meta(false)), Some(path_statistics(true))),
@@ -464,7 +478,7 @@ mod tests {
         assert!(shared_layout.contains(1, "a"));
         assert!(shared_layout.contains(1, "b"));
 
-        let mut stats_only_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        let mut stats_only_planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
         assert!(
             stats_only_planner
                 .add_block_if_complete(Some(&schema), &block(None, Some(path_statistics(true))),)
@@ -473,14 +487,14 @@ mod tests {
 
         // Authoritative 0-path (`S1`) blocks are complete with or without a segment schema.
         let s1 = block(None, Some(HashMap::new()));
-        let mut empty_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        let mut empty_planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
         assert!(empty_planner.add_block_if_complete(None, &s1));
         assert!(empty_planner.add_block_if_complete(Some(&schema), &s1));
         assert_eq!(empty_planner.total_rows, 20);
         assert!(empty_planner.statistics_complete);
         assert!(empty_planner.build().is_none());
 
-        let mut mixed_planner = VirtualColumnLayoutPlanner::create(Default::default());
+        let mut mixed_planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
         mixed_planner.add_blocks(None, std::iter::once(&s1));
         assert!(mixed_planner.statistics_complete);
     }
@@ -489,7 +503,7 @@ mod tests {
     fn incomplete_block_metadata_requires_source_scan_without_mutation() {
         let schema = segment_schema();
         let mut wrong_direct_id = direct_meta(true);
-        wrong_direct_id.virtual_column_metas = HashMap::from([(99, VirtualColumnMeta {
+        wrong_direct_id.virtual_column_metas = HashMap::from([(99, LegacyVirtualColumnMeta {
             offset: 0,
             len: 1,
             num_values: 10,
@@ -497,7 +511,7 @@ mod tests {
             extended_physical_type: None,
             column_stat: None,
         })]);
-        let wrong_path_id = HashMap::from([(1, VirtualColumnPathStatistics {
+        let wrong_path_id = HashMap::from([(1, LegacyVirtualColumnPathStatistics {
             path_counts: vec![(99, 5)],
             path_statistics_complete: true,
         })]);
@@ -509,13 +523,13 @@ mod tests {
             block(Some(wrong_direct_id), None),
             block(None, Some(wrong_path_id)),
         ] {
-            let mut planner = VirtualColumnLayoutPlanner::create(Default::default());
+            let mut planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
             assert!(!planner.add_block_if_complete(Some(&schema), &block));
             assert_eq!(planner.total_rows, 0);
             assert!(planner.counts.is_empty());
         }
 
-        let mut planner = VirtualColumnLayoutPlanner::create(Default::default());
+        let mut planner = LegacyVirtualColumnLayoutPlanner::create(Default::default());
         assert!(!planner.add_block_if_complete(None, &block(Some(direct_meta(true)), None),));
         assert_eq!(planner.total_rows, 0);
         assert!(planner.counts.is_empty());

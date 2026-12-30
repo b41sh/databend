@@ -15,8 +15,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_catalog::plan::VirtualColumnLayout;
-use databend_common_catalog::plan::VirtualColumnPath;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -31,15 +31,15 @@ use databend_common_expression::types::Int32Type;
 use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VariantType;
 use databend_common_storages_fuse::FuseTable;
-use databend_common_storages_fuse::io::VirtualColumnBuilder;
-use databend_common_storages_fuse::io::VirtualColumnLayoutPolicy;
+use databend_common_storages_fuse::io::LegacyVirtualColumnBuilder;
+use databend_common_storages_fuse::io::LegacyVirtualColumnLayoutPolicy;
 use databend_query::test_kits::*;
-use databend_storages_common_index::VirtualColumnFileMeta;
-use databend_storages_common_index::VirtualColumnNameIndex;
-use databend_storages_common_index::VirtualColumnSharedDataType;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
+use databend_storages_common_index::LegacyVirtualColumnNameIndex;
+use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
+use databend_storages_common_table_meta::meta::DraftLegacyVirtualColumnMeta;
 use databend_storages_common_table_meta::meta::DraftVirtualBlockMeta;
-use databend_storages_common_table_meta::meta::DraftVirtualColumnMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnPhysicalType;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnPhysicalType;
 use jsonb::OwnedJsonb;
 use parquet::file::metadata::ParquetMetaDataReader;
 
@@ -61,7 +61,8 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
         0,
     ); // Dummy location
 
-    let mut builder = VirtualColumnBuilder::try_create(schema.clone(), Default::default()).unwrap();
+    let mut builder =
+        LegacyVirtualColumnBuilder::try_create(schema.clone(), Default::default()).unwrap();
 
     let block = DataBlock::new(
         vec![
@@ -120,7 +121,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     assert_eq!(meta_a.name, "a");
     assert_eq!(
         meta_a.data_type,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     ); // Inferred as UInt64 because numbers are small positive ints
 
     // Check vb.c
@@ -137,7 +138,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .expect("Virtual column b.c not found");
     assert_eq!(meta_bc.source_column_id, 1);
     assert_eq!(meta_bc.name, "b.c");
-    assert_eq!(meta_bc.data_type, VirtualColumnPhysicalType::String);
+    assert_eq!(meta_bc.data_type, LegacyVirtualColumnPhysicalType::String);
 
     // Check vb.d
     let meta_bd = find_virtual_col(
@@ -153,7 +154,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .expect("Virtual column b.d not found");
     assert_eq!(meta_bd.source_column_id, 1);
     assert_eq!(meta_bd.name, "b.d");
-    assert_eq!(meta_bd.data_type, VirtualColumnPhysicalType::Boolean);
+    assert_eq!(meta_bd.data_type, LegacyVirtualColumnPhysicalType::Boolean);
 
     // Check ve
     let meta_bd = find_virtual_col(
@@ -169,7 +170,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .expect("Virtual column e not found");
     assert_eq!(meta_bd.source_column_id, 1);
     assert_eq!(meta_bd.name, "e");
-    assert_eq!(meta_bd.data_type, VirtualColumnPhysicalType::Jsonb);
+    assert_eq!(meta_bd.data_type, LegacyVirtualColumnPhysicalType::Jsonb);
 
     let block = DataBlock::new(
         vec![
@@ -249,7 +250,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .unwrap();
     assert_eq!(
         meta_id.data_type,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     );
     let meta_create = find_virtual_col(
         &result
@@ -262,7 +263,10 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
         "create",
     )
     .unwrap();
-    assert_eq!(meta_create.data_type, VirtualColumnPhysicalType::String);
+    assert_eq!(
+        meta_create.data_type,
+        LegacyVirtualColumnPhysicalType::String
+    );
     let meta_text = find_virtual_col(
         &result
             .draft_virtual_block_meta
@@ -274,7 +278,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
         "text",
     )
     .unwrap();
-    assert_eq!(meta_text.data_type, VirtualColumnPhysicalType::String);
+    assert_eq!(meta_text.data_type, LegacyVirtualColumnPhysicalType::String);
     let meta_user_id = find_virtual_col(
         &result
             .draft_virtual_block_meta
@@ -288,7 +292,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .unwrap();
     assert_eq!(
         meta_user_id.data_type,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     );
     let meta_replies = find_virtual_col(
         &result
@@ -303,7 +307,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .unwrap();
     assert_eq!(
         meta_replies.data_type,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     );
     let meta_geo = find_virtual_col(
         &result
@@ -316,7 +320,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
         "geo",
     )
     .unwrap();
-    assert_eq!(meta_geo.data_type, VirtualColumnPhysicalType::Jsonb);
+    assert_eq!(meta_geo.data_type, LegacyVirtualColumnPhysicalType::Jsonb);
 
     let meta_geo_lat = find_virtual_col(
         &result
@@ -331,7 +335,7 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
     .unwrap();
     assert_eq!(
         meta_geo_lat.data_type,
-        VirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal64(
+        LegacyVirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal64(
             DecimalSize::new(18, 1).unwrap()
         ))
     );
@@ -409,19 +413,19 @@ async fn test_virtual_column_builder() -> anyhow::Result<()> {
         find_virtual_col(virtual_column_metas, 1, "mixed_col")
             .unwrap()
             .data_type,
-        VirtualColumnPhysicalType::Jsonb
+        LegacyVirtualColumnPhysicalType::Jsonb
     );
     assert_eq!(
         find_virtual_col(virtual_column_metas, 1, "all_null_col")
             .unwrap()
             .data_type,
-        VirtualColumnPhysicalType::Jsonb
+        LegacyVirtualColumnPhysicalType::Jsonb
     );
 
     // Test consecutive blocks with different JSON virtual columns
     // This test verifies that when adding consecutive blocks with completely different
     // JSON structures, both blocks can correctly generate virtual column data
-    let mut builder = VirtualColumnBuilder::try_create(schema, Default::default()).unwrap();
+    let mut builder = LegacyVirtualColumnBuilder::try_create(schema, Default::default()).unwrap();
 
     // First block with one set of JSON fields
     let block1 = DataBlock::new(
@@ -555,16 +559,18 @@ async fn test_rebuild_uses_new_virtual_column_location() -> anyhow::Result<()> {
         let layout = Arc::new(VirtualColumnLayout {
             direct_paths: direct_paths
                 .into_iter()
-                .map(|path| VirtualColumnPath {
+                .map(|path| LegacyVirtualColumnPath {
                     source_column_id,
                     path: path.to_string(),
                 })
                 .collect(),
             shredded: None,
         });
-        let mut builder =
-            VirtualColumnBuilder::try_create(schema.clone(), VirtualColumnLayoutPolicy::default())?
-                .with_adaptive_layout(layout);
+        let mut builder = LegacyVirtualColumnBuilder::try_create(
+            schema.clone(),
+            LegacyVirtualColumnLayoutPolicy::default(),
+        )?
+        .with_adaptive_layout(layout);
         builder.add_block(&block)?;
         Ok(builder
             .finalize(&write_settings, &block_location)?
@@ -609,11 +615,11 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
     let v_a_id = schema.column_id_of("v.a")?;
     let layout = Arc::new(VirtualColumnLayout {
         direct_paths: vec![
-            VirtualColumnPath {
+            LegacyVirtualColumnPath {
                 source_column_id: v_id,
                 path: "a.b".to_string(),
             },
-            VirtualColumnPath {
+            LegacyVirtualColumnPath {
                 source_column_id: v_a_id,
                 path: "b".to_string(),
             },
@@ -631,7 +637,7 @@ async fn test_direct_physical_names_do_not_collide_across_sources() -> anyhow::R
         1,
     );
     let mut builder =
-        VirtualColumnBuilder::try_create(schema, VirtualColumnLayoutPolicy::default())?
+        LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
             .with_adaptive_layout(layout);
     builder.add_block(&block)?;
     let result = builder.finalize(
@@ -689,10 +695,11 @@ async fn test_direct_and_shared_physical_names_are_disjoint_in_footer() -> anyho
         ],
         2,
     );
-    let mut builder = VirtualColumnBuilder::try_create(schema, VirtualColumnLayoutPolicy {
-        max_direct_columns: 1,
-        ..Default::default()
-    })?;
+    let mut builder =
+        LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy {
+            max_direct_columns: 1,
+            ..Default::default()
+        })?;
     builder.add_block(&block)?;
 
     let result = builder.finalize(
@@ -712,7 +719,7 @@ async fn test_direct_and_shared_physical_names_are_disjoint_in_footer() -> anyho
     ]);
     assert_ne!(physical_names[0], physical_names[1]);
 
-    let virtual_meta = VirtualColumnFileMeta::try_from(parquet_meta)?;
+    let virtual_meta = LegacyVirtualColumnFileMeta::try_from(parquet_meta)?;
     let segment_id = virtual_meta
         .string_table
         .iter()
@@ -725,7 +732,8 @@ async fn test_direct_and_shared_physical_names_are_disjoint_in_footer() -> anyho
         .children
         .get(&segment_id)
         .unwrap();
-    let Some(VirtualColumnNameIndex::Column(direct_column_id)) = direct_node.leaf.as_ref() else {
+    let Some(LegacyVirtualColumnNameIndex::Column(direct_column_id)) = direct_node.leaf.as_ref()
+    else {
         panic!("expected direct footer leaf for {direct_path}");
     };
     assert_eq!(*direct_column_id, 0);
@@ -733,7 +741,7 @@ async fn test_direct_and_shared_physical_names_are_disjoint_in_footer() -> anyho
         virtual_meta.column_metas[*direct_column_id as usize].to_virtual_column_meta()?;
     assert_eq!(
         direct_meta.physical_type(),
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     );
     let draft_direct_meta = &find_virtual_col(
         &result
@@ -758,7 +766,7 @@ async fn test_direct_and_shared_physical_names_are_disjoint_in_footer() -> anyho
     let (shared_key, shared_value) = virtual_meta
         .typed_shared_column_metas
         .get(&source_column_id)
-        .and_then(|metas| metas.get(&VirtualColumnSharedDataType::UInt64))
+        .and_then(|metas| metas.get(&LegacyVirtualColumnSharedDataType::UInt64))
         .unwrap();
     assert_eq!(shared_key.parquet_column_id, 1);
     assert_eq!(shared_value.parquet_column_id, 2);
@@ -784,7 +792,7 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
     let source_column_id = schema.column_id_of("v")?;
     let write_settings = FuseTable::try_from_table(table.as_ref())?.get_write_settings();
     let layout = Arc::new(VirtualColumnLayout {
-        direct_paths: vec![VirtualColumnPath {
+        direct_paths: vec![LegacyVirtualColumnPath {
             source_column_id,
             path: "a".to_string(),
         }],
@@ -802,7 +810,7 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
         2,
     );
     let mut builder =
-        VirtualColumnBuilder::try_create(schema, VirtualColumnLayoutPolicy::default())?
+        LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
             .with_adaptive_layout(layout);
     builder.add_block(&block)?;
 
@@ -821,7 +829,7 @@ async fn test_direct_decimal_common_type_preserves_integer_capacity() -> anyhow:
     let expected_size = DecimalSize::new(58, 20).unwrap();
     assert_eq!(
         meta.data_type,
-        VirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal256(expected_size))
+        LegacyVirtualColumnPhysicalType::Decimal(DecimalDataType::Decimal256(expected_size))
     );
     assert!(meta.column_meta.column_stat.is_some());
     Ok(())
@@ -840,14 +848,14 @@ async fn test_adaptive_direct_column_preserves_explicit_json_nulls() -> anyhow::
     let write_settings = fuse_table.get_write_settings();
     let location = ("_b/virtual_column_explicit_null.parquet".to_string(), 0);
     let layout = Arc::new(VirtualColumnLayout {
-        direct_paths: vec![VirtualColumnPath {
+        direct_paths: vec![LegacyVirtualColumnPath {
             source_column_id,
             path: "id".to_string(),
         }],
         shredded: None,
     });
     let mut builder =
-        VirtualColumnBuilder::try_create(schema, VirtualColumnLayoutPolicy::default())?
+        LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
             .with_adaptive_layout(layout);
     let block = DataBlock::new(
         vec![
@@ -876,7 +884,7 @@ async fn test_adaptive_direct_column_preserves_explicit_json_nulls() -> anyhow::
     )
     .expect("adaptive direct id column");
 
-    assert_eq!(meta.data_type, VirtualColumnPhysicalType::Jsonb);
+    assert_eq!(meta.data_type, LegacyVirtualColumnPhysicalType::Jsonb);
     assert!(meta.column_meta.column_stat.is_none());
     Ok(())
 }
@@ -891,7 +899,7 @@ async fn test_shared_column_preserves_explicit_json_nulls() -> anyhow::Result<()
     let schema = table.get_table_info().meta.schema.clone();
     let fuse_table = FuseTable::try_from_table(table.as_ref())?;
     let mut builder =
-        VirtualColumnBuilder::try_create(schema, VirtualColumnLayoutPolicy::default())?
+        LegacyVirtualColumnBuilder::try_create(schema, LegacyVirtualColumnLayoutPolicy::default())?
             .with_exact_layout(Arc::new(VirtualColumnLayout::default()));
     let block = DataBlock::new(
         vec![
@@ -940,7 +948,7 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
         0,
     ); // Dummy location
 
-    let mut builder = VirtualColumnBuilder::try_create(schema, Default::default()).unwrap();
+    let mut builder = LegacyVirtualColumnBuilder::try_create(schema, Default::default()).unwrap();
 
     // Create blocks with consistent schema across all blocks
     let blocks = vec![
@@ -1060,7 +1068,7 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     assert_eq!(meta_user_id.name, "user.id");
     assert_eq!(
         meta_user_id.data_type,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     );
 
     // Check user.name column
@@ -1077,7 +1085,10 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     .expect("Virtual column user.name not found");
     assert_eq!(meta_user_name.source_column_id, 1);
     assert_eq!(meta_user_name.name, "user.name");
-    assert_eq!(meta_user_name.data_type, VirtualColumnPhysicalType::String);
+    assert_eq!(
+        meta_user_name.data_type,
+        LegacyVirtualColumnPhysicalType::String
+    );
 
     // Check score column
     let meta_score = find_virtual_col(
@@ -1095,7 +1106,7 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     assert_eq!(meta_score.name, "score");
     assert_eq!(
         meta_score.data_type,
-        VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+        LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
     );
 
     // Check user.active column (only present in the third block)
@@ -1114,7 +1125,7 @@ async fn test_virtual_column_builder_stream_write() -> anyhow::Result<()> {
     assert_eq!(meta_user_active.name, "user.active");
     assert_eq!(
         meta_user_active.data_type,
-        VirtualColumnPhysicalType::Boolean
+        LegacyVirtualColumnPhysicalType::Boolean
     );
 
     Ok(())
@@ -1138,7 +1149,7 @@ async fn test_virtual_column_builder_multi_schema_typed_paths() -> anyhow::Resul
         0,
     );
 
-    let mut builder = VirtualColumnBuilder::try_create(schema, Default::default()).unwrap();
+    let mut builder = LegacyVirtualColumnBuilder::try_create(schema, Default::default()).unwrap();
 
     let mut ids = Vec::with_capacity(500);
     let mut variants = Vec::with_capacity(500);
@@ -1192,7 +1203,7 @@ async fn test_virtual_column_builder_multi_schema_typed_paths() -> anyhow::Resul
         .unwrap_or_else(|| panic!("Virtual column {} not found", id_name));
         assert_eq!(
             id_meta.data_type,
-            VirtualColumnPhysicalType::Number(NumberDataType::UInt64)
+            LegacyVirtualColumnPhysicalType::Number(NumberDataType::UInt64)
         );
 
         let name_name = format!("event_{}_name", schema_id);
@@ -1207,17 +1218,17 @@ async fn test_virtual_column_builder_multi_schema_typed_paths() -> anyhow::Resul
             &name_name,
         )
         .unwrap_or_else(|| panic!("Virtual column {} not found", name_name));
-        assert_eq!(name_meta.data_type, VirtualColumnPhysicalType::String);
+        assert_eq!(name_meta.data_type, LegacyVirtualColumnPhysicalType::String);
     }
 
     Ok(())
 }
 
 fn find_virtual_col<'a>(
-    metas: &'a [DraftVirtualColumnMeta],
+    metas: &'a [DraftLegacyVirtualColumnMeta],
     source_id: ColumnId,
     name: &str,
-) -> Option<&'a DraftVirtualColumnMeta> {
+) -> Option<&'a DraftLegacyVirtualColumnMeta> {
     metas
         .iter()
         .find(|m| m.source_column_id == source_id && m.name == name)

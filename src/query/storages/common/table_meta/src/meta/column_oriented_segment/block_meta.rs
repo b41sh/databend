@@ -21,7 +21,7 @@ use super::ColumnOrientedSegment;
 use crate::meta::BlockMeta;
 use crate::meta::ColumnMeta;
 use crate::meta::ColumnMetaV0;
-use crate::meta::VirtualBlockMeta;
+use crate::meta::LegacyVirtualBlockMeta;
 
 pub trait AbstractBlockMeta: Send + Sync + 'static + Sized {
     fn block_size(&self) -> u64;
@@ -33,7 +33,7 @@ pub trait AbstractBlockMeta: Send + Sync + 'static + Sized {
     fn column_location_path(&self, _col_id: &ColumnId) -> String {
         self.location_path()
     }
-    fn virtual_block_meta(&self) -> Option<VirtualBlockMeta>;
+    fn legacy_virtual_block_meta(&self) -> Option<LegacyVirtualBlockMeta>;
 }
 
 impl AbstractBlockMeta for BlockMeta {
@@ -67,8 +67,8 @@ impl AbstractBlockMeta for BlockMeta {
             .map_or_else(|| self.location_path(), |chunk| chunk.location.to_string())
     }
 
-    fn virtual_block_meta(&self) -> Option<VirtualBlockMeta> {
-        self.virtual_block_meta.clone()
+    fn legacy_virtual_block_meta(&self) -> Option<LegacyVirtualBlockMeta> {
+        self.legacy_virtual_block_meta.clone()
     }
 }
 
@@ -115,7 +115,7 @@ impl AbstractBlockMeta for ColumnOrientedBlockMeta {
             .to_string()
     }
 
-    fn virtual_block_meta(&self) -> Option<VirtualBlockMeta> {
+    fn legacy_virtual_block_meta(&self) -> Option<LegacyVirtualBlockMeta> {
         // TODO
         None
     }

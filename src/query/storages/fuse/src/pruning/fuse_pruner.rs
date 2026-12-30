@@ -53,10 +53,10 @@ use databend_storages_common_pruner::RangePrunerCreator;
 use databend_storages_common_pruner::TopNPruner;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::StatisticsOfColumns;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use log::info;
 use log::warn;
 use opendal::Operator;
@@ -187,18 +187,18 @@ impl PruningContext {
         summary: &Statistics,
     ) -> Option<Arc<ProjectedVirtualSegmentSchema>> {
         let requested_paths = self.virtual_column_paths.as_deref()?;
-        let schema = summary.virtual_segment_schema.as_ref();
-        let layouts_v2 = summary.virtual_layouts_v2.as_ref();
-        if schema.is_none() && layouts_v2.is_none() {
+        let schema = summary.legacy_virtual_segment_schema.as_ref();
+        let layouts = summary.virtual_layouts.as_ref();
+        if schema.is_none() && layouts.is_none() {
             return None;
         }
         let mut projected = schema
             .map(|schema| ProjectedVirtualSegmentSchema::project(schema, requested_paths))
             .unwrap_or_default();
-        if let Some(layouts) = layouts_v2
+        if let Some(layouts) = layouts
             && layouts.validate().is_ok()
         {
-            projected.project_v2(layouts, requested_paths);
+            projected.project_layouts(layouts, requested_paths);
         }
         Some(Arc::new(projected))
     }
@@ -487,9 +487,9 @@ pub struct FusePruner {
 
 pub(crate) struct PrunedRefreshSegment {
     pub segment_idx: usize,
-    pub virtual_segment_schema: Option<VirtualSegmentSchema>,
+    pub legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
     /// The layouts of the shredded sidecars of the segment.
-    pub virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+    pub virtual_layouts: Option<VirtualSegmentLayouts>,
     pub all_blocks: Arc<Vec<Arc<BlockMeta>>>,
     pub surviving_blocks: Vec<(usize, Arc<BlockMeta>)>,
 }
@@ -638,7 +638,7 @@ impl FusePruner {
                             &pctx.pruning_cost,
                             None,
                         )?;
-                        let vschema = seg.summary.virtual_segment_schema.clone();
+                        let vschema = seg.summary.legacy_virtual_segment_schema.clone();
                         let vs = pctx.project_virtual_segment_schema(&seg.summary);
                         let mut surv = bp.pruning(loc.clone(), bms.clone(), vs).await?;
                         if !surv.is_empty() {
@@ -646,8 +646,8 @@ impl FusePruner {
                             let blks = surv.into_iter().map(|(i, bm)| (i.block_idx, bm)).collect();
                             res.push(PrunedRefreshSegment {
                                 segment_idx: loc.segment_idx,
-                                virtual_segment_schema: vschema,
-                                virtual_layouts_v2: seg.summary.virtual_layouts_v2.clone(),
+                                legacy_virtual_segment_schema: vschema,
+                                virtual_layouts: seg.summary.virtual_layouts.clone(),
                                 all_blocks: bms,
                                 surviving_blocks: blks,
                             });

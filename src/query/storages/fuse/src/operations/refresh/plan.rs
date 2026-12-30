@@ -40,11 +40,11 @@ use databend_common_sql::plans::RefreshComponentFilter;
 use databend_common_sql::plans::RefreshSelection;
 use databend_storages_common_cache::CachePolicy;
 use databend_storages_common_table_meta::meta::BlockMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 use futures::future::try_join_all;
 use parking_lot::Mutex;
 
@@ -60,10 +60,10 @@ use super::scan::selection_not_found_error;
 use super::scan::unscheduled_stored_dependency;
 use crate::FuseTable;
 use crate::io::FuseCaches;
+use crate::io::LegacyVirtualColumnBuilder;
 use crate::io::SegmentInfoReader;
-use crate::io::VirtualColumnBuilder;
 use crate::io::VirtualColumnFormat;
-use crate::io::VirtualColumnLayoutPlannerV2;
+use crate::io::VirtualColumnLayoutPlanner;
 use crate::operations::BlockMetaIndex;
 use crate::operations::MutationLogEntry;
 use crate::operations::PlanOutcome;
@@ -183,8 +183,8 @@ struct CandidateBlock {
 
 struct SegmentCandidates {
     segment_idx: usize,
-    virtual_segment_schema: Option<VirtualSegmentSchema>,
-    virtual_layouts_v2: Option<VirtualSegmentLayoutsV2>,
+    legacy_virtual_segment_schema: Option<LegacyVirtualSegmentSchema>,
+    virtual_layouts: Option<VirtualSegmentLayouts>,
     all_blocks: Arc<Vec<Arc<BlockMeta>>>,
     blocks: Vec<CandidateBlock>,
     fully_inspected: bool,
@@ -241,8 +241,11 @@ async fn load_segment_batch(
                 let surviving_blocks = all_blocks.iter().cloned().enumerate().collect();
                 Ok::<_, ErrorCode>(PrunedRefreshSegment {
                     segment_idx,
-                    virtual_segment_schema: info.summary.virtual_segment_schema.clone(),
-                    virtual_layouts_v2: info.summary.virtual_layouts_v2.clone(),
+                    legacy_virtual_segment_schema: info
+                        .summary
+                        .legacy_virtual_segment_schema
+                        .clone(),
+                    virtual_layouts: info.summary.virtual_layouts.clone(),
                     all_blocks,
                     surviving_blocks,
                 })
@@ -444,8 +447,8 @@ async fn inspect_segment_batch(
         .enumerate()
         .map(|(seg_pos, seg)| SegmentCandidates {
             segment_idx: seg.segment_idx,
-            virtual_segment_schema: seg.virtual_segment_schema,
-            virtual_layouts_v2: seg.virtual_layouts_v2,
+            legacy_virtual_segment_schema: seg.legacy_virtual_segment_schema,
+            virtual_layouts: seg.virtual_layouts,
             all_blocks: seg.all_blocks,
             blocks: Vec::new(),
             fully_inspected: partial_stop_segment != Some(seg_pos),
@@ -519,8 +522,8 @@ fn build_vc_layout_job(
     });
     Some(virtual_column::VcLayoutJob {
         segment_idx: segment.segment_idx,
-        virtual_segment_schema: segment.virtual_segment_schema.clone(),
-        virtual_layouts_v2: segment.virtual_layouts_v2.clone(),
+        legacy_virtual_segment_schema: segment.legacy_virtual_segment_schema.clone(),
+        virtual_layouts: segment.virtual_layouts.clone(),
         all_blocks: segment.all_blocks.clone(),
         sample_pool,
         force_overwrite: segment.blocks.iter().any(|cand| cand.rewrote_variant),
@@ -574,16 +577,16 @@ pub async fn plan_unified_refresh(
     let table_schema = table.schema();
     let schema_with_stream = table.schema_with_stream();
     let (vc_source_schema, vc_fields) = virtual_column::virtual_column_source_fields(&table_schema);
-    let vc_policy = table.virtual_column_layout_policy();
+    let vc_policy = table.legacy_virtual_column_layout_policy();
     let virtual_format = table.virtual_column_format();
     // Whether the table can build sidecars of its format from its sources.
     let check_virtual_sources = || match virtual_format {
         VirtualColumnFormat::Legacy => {
-            VirtualColumnBuilder::try_create(vc_source_schema.clone(), vc_policy).map(|_| ())
+            LegacyVirtualColumnBuilder::try_create(vc_source_schema.clone(), vc_policy).map(|_| ())
         }
-        VirtualColumnFormat::Variant => VirtualColumnLayoutPlannerV2::try_create(
+        VirtualColumnFormat::Variant => VirtualColumnLayoutPlanner::try_create(
             vc_source_schema.clone(),
-            table.virtual_layout_policy_v2(),
+            table.virtual_layout_policy(),
         )
         .map(|_| ()),
     };

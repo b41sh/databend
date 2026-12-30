@@ -36,11 +36,11 @@ use databend_common_expression::types::UInt32Type;
 use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_storages_common_cache::CachePolicy;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
+use databend_storages_common_table_meta::meta::LegacyVirtualColumnPathStatistics;
+use databend_storages_common_table_meta::meta::LegacyVirtualSegmentSchema;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::TableSnapshot;
-use databend_storages_common_table_meta::meta::VirtualColumnMeta;
-use databend_storages_common_table_meta::meta::VirtualColumnPathStatistics;
-use databend_storages_common_table_meta::meta::VirtualSegmentSchema;
 
 use crate::FuseTable;
 use crate::io::SegmentsIO;
@@ -99,7 +99,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
         let mut virtual_column_sizes = Vec::new();
         let mut virtual_columns_complete = Vec::new();
         let mut virtual_column_metas = Vec::new();
-        let mut virtual_path_statistics = Vec::new();
+        let mut legacy_virtual_path_statistics = Vec::new();
         let chunk_size = (ctx.get_settings().get_max_threads()? as usize * 4).max(1);
 
         'segments: for chunk in snapshot.segments.chunks(chunk_size) {
@@ -110,7 +110,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                 let segment = segment?;
                 let path_map = segment
                     .summary
-                    .virtual_segment_schema
+                    .legacy_virtual_segment_schema
                     .as_ref()
                     .map(virtual_segment_path_map)
                     .unwrap_or_default();
@@ -119,14 +119,16 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                     block_locations.push(block.location.0.clone());
                     row_counts.push(block.row_count);
 
-                    if let Some(virtual_block_meta) = &block.virtual_block_meta {
-                        virtual_locations
-                            .push(Some(virtual_block_meta.virtual_location.0.to_string()));
-                        virtual_column_sizes.push(Some(virtual_block_meta.virtual_column_size));
+                    if let Some(legacy_virtual_block_meta) = &block.legacy_virtual_block_meta {
+                        virtual_locations.push(Some(
+                            legacy_virtual_block_meta.virtual_location.0.to_string(),
+                        ));
+                        virtual_column_sizes
+                            .push(Some(legacy_virtual_block_meta.virtual_column_size));
                         virtual_columns_complete
-                            .push(Some(virtual_block_meta.virtual_columns_complete));
+                            .push(Some(legacy_virtual_block_meta.virtual_columns_complete));
                         let virtual_column_meta = build_virtual_column_metas(
-                            &virtual_block_meta.virtual_column_metas,
+                            &legacy_virtual_block_meta.virtual_column_metas,
                             &path_map,
                             &source_column_names,
                             listed_only,
@@ -140,7 +142,7 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                         virtual_column_metas.push(None);
                     }
 
-                    if let Some(path_stat) = &block.virtual_path_statistics {
+                    if let Some(path_stat) = &block.legacy_virtual_path_statistics {
                         let virtual_path_statistic = build_virtual_path_statistic(
                             path_stat,
                             &path_map,
@@ -148,9 +150,9 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
                             listed_only,
                             &func_ctx,
                         );
-                        virtual_path_statistics.push(Some(virtual_path_statistic));
+                        legacy_virtual_path_statistics.push(Some(virtual_path_statistic));
                     } else {
-                        virtual_path_statistics.push(None);
+                        legacy_virtual_path_statistics.push(None);
                     }
 
                     if block_locations.len() >= limit {
@@ -168,13 +170,13 @@ impl TableMetaFunc for FuseVirtualColumnBlockMeta {
             UInt64Type::from_opt_data(virtual_column_sizes),
             BooleanType::from_opt_data(virtual_columns_complete),
             VariantType::from_opt_data(virtual_column_metas),
-            VariantType::from_opt_data(virtual_path_statistics),
+            VariantType::from_opt_data(legacy_virtual_path_statistics),
         ]))
     }
 }
 
 fn build_virtual_column_metas(
-    virtual_column_metas: &HashMap<ColumnId, VirtualColumnMeta>,
+    virtual_column_metas: &HashMap<ColumnId, LegacyVirtualColumnMeta>,
     path_map: &HashMap<ColumnId, (ColumnId, &str)>,
     source_column_names: &HashMap<ColumnId, String>,
     listed_only: bool,
@@ -302,7 +304,7 @@ fn build_virtual_column_metas(
 }
 
 fn build_virtual_path_statistic(
-    virtual_path_statistics: &HashMap<ColumnId, VirtualColumnPathStatistics>,
+    legacy_virtual_path_statistics: &HashMap<ColumnId, LegacyVirtualColumnPathStatistics>,
     path_map: &HashMap<ColumnId, (ColumnId, &str)>,
     source_column_names: &HashMap<ColumnId, String>,
     listed_only: bool,
@@ -312,7 +314,7 @@ fn build_virtual_path_statistic(
     let mut path_names = Vec::new();
     let mut path_counts = Vec::new();
 
-    let mut sorted_statistics = virtual_path_statistics.iter().collect::<Vec<_>>();
+    let mut sorted_statistics = legacy_virtual_path_statistics.iter().collect::<Vec<_>>();
     sorted_statistics.sort_unstable_by_key(|(source_column_id, _)| **source_column_id);
     for (source_column_id, path_stats) in sorted_statistics {
         let mut sorted_path_counts = path_stats.path_counts.iter().collect::<Vec<_>>();
@@ -359,7 +361,9 @@ fn build_virtual_path_statistic(
     build_variant(virtual_path_statistics_scalar, &data_type, func_ctx)
 }
 
-fn virtual_segment_path_map(schema: &VirtualSegmentSchema) -> HashMap<ColumnId, (ColumnId, &str)> {
+fn virtual_segment_path_map(
+    schema: &LegacyVirtualSegmentSchema,
+) -> HashMap<ColumnId, (ColumnId, &str)> {
     schema
         .column_paths
         .iter()

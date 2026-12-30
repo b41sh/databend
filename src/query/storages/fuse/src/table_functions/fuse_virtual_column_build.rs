@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::plan::DataSourcePlan;
+use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::plan::VirtualColumnLayout;
-use databend_common_catalog::plan::VirtualColumnPath;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_args::TableArgs;
 use databend_common_catalog::table_args::i64_value;
@@ -41,7 +41,7 @@ use databend_common_expression::types::UInt64Type;
 use databend_common_expression::types::VariantType;
 use databend_common_storage::read_metadata_async;
 use databend_storages_common_cache::CachePolicy;
-use databend_storages_common_index::VirtualColumnFileMeta;
+use databend_storages_common_index::LegacyVirtualColumnFileMeta;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_table_meta::meta::SegmentInfo;
 use databend_storages_common_table_meta::meta::Versioned;
@@ -50,9 +50,9 @@ use parquet::file::metadata::ParquetMetaDataReader;
 
 use crate::FuseTable;
 use crate::io::FuseCaches;
+use crate::io::LegacyVirtualColumnBuilder;
+use crate::io::LegacyVirtualColumnLayoutPolicy;
 use crate::io::SegmentInfoReader;
-use crate::io::VirtualColumnBuilder;
-use crate::io::VirtualColumnLayoutPolicy;
 use crate::operations::column_parquet_metas;
 use crate::table_functions::SimpleArgFunc;
 use crate::table_functions::SimpleArgFuncTemplate;
@@ -163,10 +163,10 @@ impl SimpleArgFunc for FuseVirtualColumnBuild {
         validate_table_location_prefix(table.meta_location_generator().prefix(), &args.location)?;
         let (source_schema, projection) = variant_projection(table)?;
         let policy = args.max_direct_columns.map_or_else(
-            || table.virtual_column_layout_policy(),
-            |max_direct_columns| VirtualColumnLayoutPolicy {
+            || table.legacy_virtual_column_layout_policy(),
+            |max_direct_columns| LegacyVirtualColumnLayoutPolicy {
                 max_direct_columns,
-                ..table.virtual_column_layout_policy()
+                ..table.legacy_virtual_column_layout_policy()
             },
         );
         if args.location.ends_with(".mpk") {
@@ -187,7 +187,7 @@ impl SimpleArgFunc for FuseVirtualColumnBuild {
             )));
         }
         let block = read_block_location(ctx, table, &args.location, projection).await?;
-        let builder = VirtualColumnBuilder::try_create(source_schema, policy)?;
+        let builder = LegacyVirtualColumnBuilder::try_create(source_schema, policy)?;
         build_block_virtual_columns(ctx, table, &args.location, builder, block)
     }
 }
@@ -198,7 +198,7 @@ async fn build_segment_virtual_columns(
     segment_location: &str,
     source_schema: TableSchemaRef,
     projection: Projection,
-    policy: VirtualColumnLayoutPolicy,
+    policy: LegacyVirtualColumnLayoutPolicy,
 ) -> Result<DataBlock> {
     let reader = SegmentInfoReader::new(table.get_operator(), table.schema());
     let location = (segment_location.to_string(), SegmentInfo::VERSION);
@@ -249,7 +249,7 @@ async fn build_segment_virtual_columns(
             counts
                 .into_iter()
                 .take(max_direct_columns)
-                .map(|(path, _)| VirtualColumnPath {
+                .map(|(path, _)| LegacyVirtualColumnPath {
                     source_column_id,
                     path,
                 }),
@@ -262,7 +262,7 @@ async fn build_segment_virtual_columns(
     });
     let mut output = Vec::with_capacity(blocks.len());
     for (block_location, block) in blocks {
-        let builder = VirtualColumnBuilder::try_create(source_schema.clone(), policy)?
+        let builder = LegacyVirtualColumnBuilder::try_create(source_schema.clone(), policy)?
             .with_adaptive_layout(layout.clone());
         output.push(build_block_virtual_columns(
             ctx,
@@ -279,7 +279,7 @@ fn build_block_virtual_columns(
     ctx: &Arc<dyn TableContext>,
     table: &FuseTable,
     block_location: &str,
-    mut builder: VirtualColumnBuilder,
+    mut builder: LegacyVirtualColumnBuilder,
     block: DataBlock,
 ) -> Result<DataBlock> {
     builder.add_block(&block)?;
@@ -301,7 +301,7 @@ fn build_block_virtual_columns(
         .map(|columns| columns.virtual_column_size)
         .unwrap_or_default();
     let parquet_meta = ParquetMetaDataReader::new().parse_and_finish(&state.data.to_bytes())?;
-    let virtual_meta = VirtualColumnFileMeta::try_from(parquet_meta)?;
+    let virtual_meta = LegacyVirtualColumnFileMeta::try_from(parquet_meta)?;
     let source_names = build_source_column_name_map(table.schema().as_ref());
     let func_ctx = ctx.get_function_context()?;
     let (direct_columns, shared_columns) =

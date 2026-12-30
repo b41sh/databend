@@ -105,7 +105,7 @@ impl FuseTable {
         let json_path_statistics_builder = if self.enable_virtual_column() {
             JsonPathStatisticsBuilder::try_create(
                 new_schema.clone(),
-                self.virtual_column_layout_policy(),
+                self.legacy_virtual_column_layout_policy(),
             )
             .ok()
         } else {

@@ -30,8 +30,8 @@ use databend_storages_common_table_meta::meta::ClusterStatistics;
 use databend_storages_common_table_meta::meta::ColumnStatistics;
 use databend_storages_common_table_meta::meta::Location;
 use databend_storages_common_table_meta::meta::Statistics;
-use databend_storages_common_table_meta::meta::VirtualBlockMetaV2;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayoutsV2;
+use databend_storages_common_table_meta::meta::VirtualBlockMeta;
+use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
 
 pub fn vec<T>(v: &Vec<T>, heap: impl Fn(&T) -> usize) -> usize {
     v.capacity() * size_of::<T>() + v.iter().map(heap).sum::<usize>()
@@ -88,7 +88,7 @@ pub(crate) fn cluster_statistics(c: &ClusterStatistics) -> usize {
     vec(&c.min, scalar) + vec(&c.max, scalar) + option(&c.pages, |p| vec(p, scalar))
 }
 
-fn virtual_layouts_v2(l: &VirtualSegmentLayoutsV2) -> usize {
+fn virtual_layouts(l: &VirtualSegmentLayouts) -> usize {
     vec(&l.layouts, |layout| {
         vec(&layout.names, |name| name.capacity())
             + vec(&layout.sources, none)
@@ -96,7 +96,7 @@ fn virtual_layouts_v2(l: &VirtualSegmentLayoutsV2) -> usize {
     })
 }
 
-fn virtual_block_meta_v2(v: &VirtualBlockMetaV2) -> usize {
+fn virtual_block_meta(v: &VirtualBlockMeta) -> usize {
     let leaves = &v.leaves;
     location(&v.location)
         + option(&leaves.offsets, |offsets| vec(offsets, none))
@@ -119,10 +119,10 @@ pub(crate) fn statistics(s: &Statistics) -> usize {
         + option(&s.spatial_stats, |m| hash_map(m, |_, _| 0))
         + option(&s.cluster_stats, cluster_statistics)
         + option(&s.partition_stats, |p| vec(&p.values, scalar))
-        + option(&s.virtual_segment_schema, |v| {
+        + option(&s.legacy_virtual_segment_schema, |v| {
             vec(&v.column_paths, |p| vec(&p.paths, none))
         })
-        + option(&s.virtual_layouts_v2, virtual_layouts_v2)
+        + option(&s.virtual_layouts, virtual_layouts)
         + option(&s.additional_stats_meta, |a| {
             location(&a.location) + option(&a.hll, Vec::capacity)
         })
@@ -187,13 +187,13 @@ pub(crate) fn block_meta(b: &BlockMeta) -> usize {
         + option(&b.packed_vector_stats, |m| {
             hash_map(m, |_, s| s.centroid.capacity())
         })
-        + option(&b.virtual_block_meta, |v| {
+        + option(&b.legacy_virtual_block_meta, |v| {
             hash_map(&v.virtual_column_metas, |_, _| 0) + location(&v.virtual_location)
         })
-        + option(&b.virtual_path_statistics, |m| {
+        + option(&b.legacy_virtual_path_statistics, |m| {
             hash_map(m, |_, s| vec(&s.path_counts, none))
         })
-        + option(&b.virtual_block_meta_v2, virtual_block_meta_v2)
+        + option(&b.virtual_block_meta, virtual_block_meta)
         + vec(&b.column_groups, |g| {
             location(&g.location)
                 + hash_map(&g.leaf_column_metas, |_, _| 0)

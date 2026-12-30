@@ -39,9 +39,9 @@ use std::ops::Range;
 
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_storages_common_table_meta::meta::VirtualLayoutV2;
-use databend_storages_common_table_meta::meta::VirtualNodeShapeV2;
-use databend_storages_common_table_meta::meta::VirtualTypedKindV2;
+use databend_storages_common_table_meta::meta::VirtualLayout;
+use databend_storages_common_table_meta::meta::VirtualNodeShape;
+use databend_storages_common_table_meta::meta::VirtualTypedKind;
 use jsonb::ArrayVisit;
 use jsonb::ExtensionValue;
 use jsonb::Leaf;
@@ -60,7 +60,7 @@ use super::residual_keys::ResidualKeysCollector;
 
 /// The shapes and children of the nodes of a layout, for the walk.
 pub(super) struct ShredPlan {
-    shapes: Vec<VirtualNodeShapeV2>,
+    shapes: Vec<VirtualNodeShape>,
     /// The fields of each object node, in byte order of their names.
     fields: Vec<Vec<(String, u32)>>,
     /// The element node of each list node.
@@ -69,12 +69,12 @@ pub(super) struct ShredPlan {
 }
 
 impl ShredPlan {
-    pub(super) fn new(layout: &VirtualLayoutV2, children: Vec<Vec<u32>>) -> Result<Self> {
+    pub(super) fn new(layout: &VirtualLayout, children: Vec<Vec<u32>>) -> Result<Self> {
         let mut fields = vec![Vec::new(); layout.nodes.len()];
         let mut elements = vec![None; layout.nodes.len()];
         for (node, node_children) in children.iter().enumerate() {
             match layout.nodes[node].shape {
-                VirtualNodeShapeV2::Object => {
+                VirtualNodeShape::Object => {
                     for child in node_children {
                         let name = layout
                             .field_name(&layout.nodes[*child as usize].step)
@@ -88,8 +88,8 @@ impl ShredPlan {
                         return Err(invalid_layout("object fields are not in byte order"));
                     }
                 }
-                VirtualNodeShapeV2::List => elements[node] = node_children.first().copied(),
-                VirtualNodeShapeV2::Scalar(_) => (),
+                VirtualNodeShape::List => elements[node] = node_children.first().copied(),
+                VirtualNodeShape::Scalar(_) => (),
             }
         }
         Ok(Self {
@@ -293,7 +293,7 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
 
     fn object(&mut self, slot: Slot, _len: usize) -> ObjectVisit {
         match slot {
-            Slot::Node(node) if self.plan.shapes[node as usize] == VirtualNodeShapeV2::Object => {
+            Slot::Node(node) if self.plan.shapes[node as usize] == VirtualNodeShape::Object => {
                 self.state.tape.push(Op::ObjectOpen(node));
                 self.state.frames.push(Frame {
                     node,
@@ -366,7 +366,7 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
 
     fn array(&mut self, slot: Slot, len: usize) -> ArrayVisit {
         match slot {
-            Slot::Node(node) if self.plan.shapes[node as usize] == VirtualNodeShapeV2::List => {
+            Slot::Node(node) if self.plan.shapes[node as usize] == VirtualNodeShape::List => {
                 self.state.tape.push(Op::List(node, len as u32));
                 ArrayVisit::Elements
             }
@@ -404,11 +404,11 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
         };
         let tape = &mut self.state.tape;
         match &self.plan.shapes[node as usize] {
-            VirtualNodeShapeV2::Scalar(kind) => match typed_value(kind, &leaf) {
+            VirtualNodeShape::Scalar(kind) => match typed_value(kind, &leaf) {
                 Some(value) => tape.push(Op::Typed(node, value)),
                 None => tape.push(Op::Value(node, ValueSource::Leaf(pos))),
             },
-            VirtualNodeShapeV2::Object
+            VirtualNodeShape::Object
                 if leaf.kind() == LeafKind::Object && pos.is_empty_container() =>
             {
                 tape.push(Op::ObjectOpen(node));
@@ -417,12 +417,12 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
                 }
                 tape.push(Op::ObjectClose(node, None));
             }
-            VirtualNodeShapeV2::List
+            VirtualNodeShape::List
                 if leaf.kind() == LeafKind::Array && pos.is_empty_container() =>
             {
                 tape.push(Op::List(node, 0));
             }
-            VirtualNodeShapeV2::Object | VirtualNodeShapeV2::List => {
+            VirtualNodeShape::Object | VirtualNodeShape::List => {
                 tape.push(Op::Value(node, ValueSource::Leaf(pos)));
             }
         }
@@ -469,32 +469,30 @@ impl WalkState {
 /// for the decoded value, so that decoding the typed value restores them:
 /// integers in their shortest width, NaN and infinities as their own tags,
 /// decimals and timestamps with timezone in their current format.
-pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<TypedValue> {
+pub(super) fn typed_value(kind: &VirtualTypedKind, leaf: &Leaf<'_>) -> Option<TypedValue> {
     let pos = leaf.span();
     let len = pos.payload_len();
     match (kind, leaf.kind()) {
-        (VirtualTypedKindV2::Boolean, LeafKind::False) => Some(TypedValue::Boolean(false)),
-        (VirtualTypedKindV2::Boolean, LeafKind::True) => Some(TypedValue::Boolean(true)),
-        (VirtualTypedKindV2::String, LeafKind::String) => Some(TypedValue::Bytes(pos)),
+        (VirtualTypedKind::Boolean, LeafKind::False) => Some(TypedValue::Boolean(false)),
+        (VirtualTypedKind::Boolean, LeafKind::True) => Some(TypedValue::Boolean(true)),
+        (VirtualTypedKind::String, LeafKind::String) => Some(TypedValue::Bytes(pos)),
         // The payload of a binary is its extension tag and its bytes.
-        (VirtualTypedKindV2::Binary, LeafKind::Binary) if len >= 1 => Some(TypedValue::Bytes(pos)),
+        (VirtualTypedKind::Binary, LeafKind::Binary) if len >= 1 => Some(TypedValue::Bytes(pos)),
         (
-            VirtualTypedKindV2::Integer | VirtualTypedKindV2::Int64 | VirtualTypedKindV2::UInt64,
+            VirtualTypedKind::Integer | VirtualTypedKind::Int64 | VirtualTypedKind::UInt64,
             LeafKind::Int64 | LeafKind::UInt64,
         ) => {
             let value = match (kind, leaf.value().ok()?) {
                 (
-                    VirtualTypedKindV2::Integer | VirtualTypedKindV2::Int64,
+                    VirtualTypedKind::Integer | VirtualTypedKind::Int64,
                     LeafValue::Number(Number::Int64(value)),
                 ) if value < 0 => value,
                 // Zero is encoded as UInt64, so an Int64 zero cannot be restored.
-                (VirtualTypedKindV2::Int64, LeafValue::Number(Number::Int64(value)))
-                    if value > 0 =>
-                {
+                (VirtualTypedKind::Int64, LeafValue::Number(Number::Int64(value))) if value > 0 => {
                     value
                 }
                 (
-                    VirtualTypedKindV2::Integer | VirtualTypedKindV2::UInt64,
+                    VirtualTypedKind::Integer | VirtualTypedKind::UInt64,
                     LeafValue::Number(Number::UInt64(value)),
                 ) => i64::try_from(value).ok()?,
                 _ => return None,
@@ -505,14 +503,14 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
             };
             (len == encoded_len).then_some(TypedValue::Int64(value))
         }
-        (VirtualTypedKindV2::Float64, LeafKind::Float64) => match leaf.value().ok()? {
+        (VirtualTypedKind::Float64, LeafKind::Float64) => match leaf.value().ok()? {
             LeafValue::Number(Number::Float64(value)) => {
                 let encoded_len = if value.is_finite() { 9 } else { 1 };
                 (len == encoded_len).then_some(TypedValue::Float64(value))
             }
             _ => None,
         },
-        (VirtualTypedKindV2::Decimal64 { scale }, LeafKind::Decimal) if len == 10 => {
+        (VirtualTypedKind::Decimal64 { scale }, LeafKind::Decimal) if len == 10 => {
             match leaf.value().ok()? {
                 LeafValue::Number(Number::Decimal64(value)) if value.scale == *scale => {
                     Some(TypedValue::Int64(value.value))
@@ -520,7 +518,7 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
                 _ => None,
             }
         }
-        (VirtualTypedKindV2::Decimal128 { scale }, LeafKind::Decimal) if len == 18 => {
+        (VirtualTypedKind::Decimal128 { scale }, LeafKind::Decimal) if len == 18 => {
             match leaf.value().ok()? {
                 LeafValue::Number(Number::Decimal128(value)) if value.scale == *scale => {
                     Some(TypedValue::Int128(value.value))
@@ -528,13 +526,13 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
                 _ => None,
             }
         }
-        (VirtualTypedKindV2::Date, LeafKind::Date) if len == 5 => match leaf.value().ok()? {
+        (VirtualTypedKind::Date, LeafKind::Date) if len == 5 => match leaf.value().ok()? {
             LeafValue::Extension(ExtensionValue::Date(value)) => {
                 Some(TypedValue::Int32(value.value))
             }
             _ => None,
         },
-        (VirtualTypedKindV2::Timestamp, LeafKind::Timestamp) if len == 9 => {
+        (VirtualTypedKind::Timestamp, LeafKind::Timestamp) if len == 9 => {
             match leaf.value().ok()? {
                 LeafValue::Extension(ExtensionValue::Timestamp(value)) => {
                     Some(TypedValue::Int64(value.value))
@@ -542,7 +540,7 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
                 _ => None,
             }
         }
-        (VirtualTypedKindV2::TimestampNtz, LeafKind::TimestampNtz) if len == 9 => {
+        (VirtualTypedKind::TimestampNtz, LeafKind::TimestampNtz) if len == 9 => {
             match leaf.value().ok()? {
                 LeafValue::Extension(ExtensionValue::TimestampNtz(value)) => {
                     Some(TypedValue::Int64(value.value))
@@ -551,7 +549,7 @@ pub(super) fn typed_value(kind: &VirtualTypedKindV2, leaf: &Leaf<'_>) -> Option<
             }
         }
         // The older format stores the offset in hours, in 10 bytes.
-        (VirtualTypedKindV2::TimestampTz { offset }, LeafKind::TimestampTz) if len == 13 => {
+        (VirtualTypedKind::TimestampTz { offset }, LeafKind::TimestampTz) if len == 13 => {
             match leaf.value().ok()? {
                 LeafValue::Extension(ExtensionValue::TimestampTz(value))
                     if value.offset == *offset =>

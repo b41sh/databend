@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Arena-backed JSON object path trie shared by [`super::JsonPathStatisticsBuilder`]
-//! and [`super::VirtualColumnBuilder`], filled by the zero-copy leaf visitors of
+//! and [`super::LegacyVirtualColumnBuilder`], filled by the zero-copy leaf visitors of
 //! `jsonb` ([`jsonb::RawJsonb::visit_leaves`] and [`jsonb::RawJsonb::visit_leaf_paths`]),
 //! which own the JSONB wire format and its validation.
 
@@ -301,7 +301,7 @@ pub(super) fn visit_raw_jsonb_object_paths_bounded(
         // The root is not readable as JSONB, which leaves `trie`/`counts`
         // untouched. Fall back via `jsonb::from_slice` (e.g. legacy UTF-8 text
         // JSON rows), keeping path-statistics extraction aligned with
-        // `VirtualColumnBuilder`'s canonicalization fallback.
+        // `LegacyVirtualColumnBuilder`'s canonicalization fallback.
         Err(_) if !is_container => {
             let canonical =
                 canonicalize_noncanonical_jsonb(row_bytes).ok_or(jsonb::Error::InvalidJsonb)?;
