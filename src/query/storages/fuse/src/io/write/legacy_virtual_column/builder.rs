@@ -19,8 +19,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use databend_common_catalog::plan::LegacyVirtualColumnLayout;
-use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_column::buffer::Buffer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -42,7 +40,9 @@ use super::path_trie::JsonbPathTrie;
 use super::path_trie::visit_raw_jsonb_object_leaves;
 use super::policy::clamp_policy_limit;
 use crate::MAX_VIRTUAL_COLUMN_DIRECT_COLUMNS;
+use crate::io::LegacyVirtualColumnLayout;
 use crate::io::LegacyVirtualColumnLayoutPolicy;
+use crate::io::LegacyVirtualColumnPath;
 use crate::io::TableMetaLocationGenerator;
 use crate::io::write::WriteSettings;
 use crate::io::write::variant_source::canonicalize_noncanonical_jsonb;
@@ -487,8 +487,6 @@ mod tests {
 
     #[test]
     fn multi_block_nullable_const_and_multi_variant_footer_roundtrip() {
-        use databend_common_catalog::plan::LegacyVirtualColumnLayout;
-        use databend_common_catalog::plan::LegacyVirtualColumnPath;
         use databend_common_expression::BlockEntry;
         use databend_common_expression::Scalar;
         use databend_common_expression::types::DataType;
@@ -497,6 +495,9 @@ mod tests {
         use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
         use parquet::file::reader::FileReader;
         use parquet::file::reader::SerializedFileReader;
+
+        use crate::io::LegacyVirtualColumnLayout;
+        use crate::io::LegacyVirtualColumnPath;
 
         let schema = Arc::new(TableSchema::new(vec![
             TableField::new("id", TableDataType::Number(NumberDataType::Int32)),
@@ -730,14 +731,15 @@ mod tests {
     #[test]
     fn streaming_wide_sidecar_preserves_utf8_all_types_stats_and_ndv_dictionary_gating() {
         use bytes::Bytes;
-        use databend_common_catalog::plan::LegacyVirtualColumnLayout;
-        use databend_common_catalog::plan::LegacyVirtualColumnPath;
         use databend_common_expression::DataSchema;
         use databend_storages_common_index::LegacyVirtualColumnFileMeta;
         use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use parquet::file::reader::FileReader;
         use parquet::file::reader::SerializedFileReader;
+
+        use crate::io::LegacyVirtualColumnLayout;
+        use crate::io::LegacyVirtualColumnPath;
 
         let schema = Arc::new(TableSchema::new(vec![TableField::new(
             "v",

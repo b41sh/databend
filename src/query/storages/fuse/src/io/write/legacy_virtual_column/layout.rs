@@ -14,18 +14,7 @@
 
 use databend_common_expression::ColumnId;
 
-#[derive(
-    Clone,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    serde::Serialize,
-    serde::Deserialize,
-)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LegacyVirtualColumnPath {
     pub source_column_id: ColumnId,
     pub path: String,

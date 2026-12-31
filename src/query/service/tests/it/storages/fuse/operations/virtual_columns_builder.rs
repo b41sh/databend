@@ -15,8 +15,6 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
-use databend_common_catalog::plan::LegacyVirtualColumnLayout;
-use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_expression::ColumnId;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
@@ -32,7 +30,9 @@ use databend_common_expression::types::NumberDataType;
 use databend_common_expression::types::VariantType;
 use databend_common_storages_fuse::FuseTable;
 use databend_common_storages_fuse::io::LegacyVirtualColumnBuilder;
+use databend_common_storages_fuse::io::LegacyVirtualColumnLayout;
 use databend_common_storages_fuse::io::LegacyVirtualColumnLayoutPolicy;
+use databend_common_storages_fuse::io::LegacyVirtualColumnPath;
 use databend_common_storages_fuse::io::LegacyVirtualColumnState;
 use databend_query::test_kits::*;
 use databend_storages_common_index::LegacyVirtualColumnFileMeta;

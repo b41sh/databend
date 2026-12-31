@@ -18,6 +18,7 @@
 
 mod builder;
 mod columnar_tape;
+mod layout;
 mod parquet_sink;
 mod path_statistics;
 mod path_trie;
@@ -25,5 +26,7 @@ mod policy;
 
 pub use builder::LegacyVirtualColumnBuilder;
 pub use builder::LegacyVirtualColumnState;
+pub use layout::LegacyVirtualColumnLayout;
+pub use layout::LegacyVirtualColumnPath;
 pub use path_statistics::JsonPathStatisticsBuilder;
 pub use policy::LegacyVirtualColumnLayoutPolicy;

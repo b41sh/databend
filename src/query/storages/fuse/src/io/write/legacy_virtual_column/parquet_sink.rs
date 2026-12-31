@@ -23,7 +23,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 
-use databend_common_catalog::plan::LegacyVirtualColumnLayout;
 use databend_common_column::buffer::Buffer;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -69,6 +68,7 @@ use crate::index::VIRTUAL_COLUMN_SHARED_COLUMN_IDS_KEY;
 use crate::index::encode_compact_virtual_column_nodes;
 use crate::index::encode_compact_virtual_column_shared_ids;
 use crate::index::encode_compact_virtual_column_string_table;
+use crate::io::LegacyVirtualColumnLayout;
 use crate::io::write::WriteSettings;
 use crate::io::write::stream::ColumnNDVEstimatorOps;
 use crate::io::write::stream::ColumnStatsOps;

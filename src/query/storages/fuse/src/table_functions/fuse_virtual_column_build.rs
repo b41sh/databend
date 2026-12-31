@@ -16,8 +16,6 @@ use std::sync::Arc;
 
 use databend_common_catalog::catalog_kind::CATALOG_DEFAULT;
 use databend_common_catalog::plan::DataSourcePlan;
-use databend_common_catalog::plan::LegacyVirtualColumnLayout;
-use databend_common_catalog::plan::LegacyVirtualColumnPath;
 use databend_common_catalog::plan::Projection;
 use databend_common_catalog::table::Table;
 use databend_common_catalog::table_args::TableArgs;
@@ -51,7 +49,9 @@ use parquet::file::metadata::ParquetMetaDataReader;
 use crate::FuseTable;
 use crate::io::FuseCaches;
 use crate::io::LegacyVirtualColumnBuilder;
+use crate::io::LegacyVirtualColumnLayout;
 use crate::io::LegacyVirtualColumnLayoutPolicy;
+use crate::io::LegacyVirtualColumnPath;
 use crate::io::SegmentInfoReader;
 use crate::operations::column_parquet_metas;
 use crate::table_functions::SimpleArgFunc;
