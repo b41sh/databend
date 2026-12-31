@@ -282,13 +282,13 @@ fn new_ancestors_of(
 /// width and scale, and TimestampTz values per offset.
 fn choose_kind(stats: &StatsNode) -> Option<(VirtualTypedKind, u64)> {
     let negative = stats.scalar(ScalarSlot::NegativeInt64);
-    let non_negative = stats.scalar(ScalarSlot::NonNegativeInt64);
+    let positive = stats.scalar(ScalarSlot::PositiveInt64);
     let unsigned = stats.scalar(ScalarSlot::UInt64);
 
     // In order of preference on a tie.
     let mut kinds = vec![
         (VirtualTypedKind::UInt64, unsigned),
-        (VirtualTypedKind::Int64, negative + non_negative),
+        (VirtualTypedKind::Int64, negative + positive),
         (VirtualTypedKind::Integer, negative + unsigned),
         (VirtualTypedKind::Boolean, stats.scalar(ScalarSlot::Boolean)),
         (VirtualTypedKind::String, stats.scalar(ScalarSlot::String)),
@@ -321,4 +321,81 @@ fn choose_kind(stats: &StatsNode) -> Option<(VirtualTypedKind, u64)> {
         }
     }
     best
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use databend_common_expression::FromData;
+    use databend_common_expression::TableDataType;
+    use databend_common_expression::TableField;
+    use databend_common_expression::TableSchema;
+    use databend_common_expression::types::VariantType;
+    use jsonb::Number;
+    use jsonb::Value;
+
+    use super::*;
+
+    fn variant_schema() -> TableSchemaRef {
+        Arc::new(TableSchema::new(vec![TableField::new(
+            "v",
+            TableDataType::Variant,
+        )]))
+    }
+
+    #[test]
+    fn test_planner_aligns_with_shredder_on_noncanonical_and_int64_zero() -> Result<()> {
+        // Non-canonical JSONB with unsorted keys ("b" before "a"): shredder keeps
+        // it verbatim as an unshredded row, so planner must not plan a layout from it.
+        const OBJECT_CONTAINER_TAG: u32 = 0x4000_0000;
+        const STRING_TAG: u32 = 0x1000_0000;
+        let val_1 = "1".parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
+        let val_2 = "2".parse::<jsonb::OwnedJsonb>().unwrap().to_vec();
+        let j1 = u32::from_be_bytes(val_1[4..8].try_into().unwrap());
+        let j2 = u32::from_be_bytes(val_2[4..8].try_into().unwrap());
+        let mut unsorted = [
+            OBJECT_CONTAINER_TAG | 2,
+            STRING_TAG | 1,
+            STRING_TAG | 1,
+            j1,
+            j2,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect::<Vec<_>>();
+        unsorted.extend_from_slice(b"ba");
+        unsorted.extend_from_slice(&val_1[8..]);
+        unsorted.extend_from_slice(&val_2[8..]);
+
+        let block = DataBlock::new_from_columns(vec![VariantType::from_data(vec![unsorted])]);
+        let mut planner = VirtualColumnLayoutPlanner::try_create(
+            variant_schema(),
+            VirtualLayoutPolicy::default(),
+        )?;
+        planner.add_block(&block)?;
+        assert_eq!(planner.invalid_rows(), 1);
+        assert!(planner.build()?.is_none());
+
+        // Signed Int64(0) cannot round-trip through a typed leaf (Jsonb encodes 0 as UInt64),
+        // so rows holding only Int64(0) must not plan an Int64 leaf.
+        let mut int64_zero = Value::Object(std::collections::BTreeMap::from([(
+            "k".to_string(),
+            Value::Number(Number::Int64(1)),
+        )]))
+        .to_vec()
+        .unwrap();
+        assert_eq!(*int64_zero.last().unwrap(), 1);
+        *int64_zero.last_mut().unwrap() = 0;
+
+        let block = DataBlock::new_from_columns(vec![VariantType::from_data(vec![int64_zero])]);
+        let mut planner = VirtualColumnLayoutPlanner::try_create(
+            variant_schema(),
+            VirtualLayoutPolicy::default(),
+        )?;
+        planner.add_block(&block)?;
+        assert_eq!(planner.invalid_rows(), 0);
+        assert!(planner.build()?.is_none());
+        Ok(())
+    }
 }

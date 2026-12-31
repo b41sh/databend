@@ -504,9 +504,13 @@ impl VirtualLayout {
             }
         }
 
+        let mut child_counts = vec![0usize; self.nodes.len()];
         for (id, node) in self.nodes.iter().enumerate() {
             let parent_shape = match node.parent {
-                Some(parent) if (parent as usize) < id => Some(&self.nodes[parent as usize].shape),
+                Some(parent) if (parent as usize) < id => {
+                    child_counts[parent as usize] += 1;
+                    Some(&self.nodes[parent as usize].shape)
+                }
                 Some(_) => return Err(invalid_layout("parent does not precede node")),
                 None => None,
             };
@@ -528,9 +532,38 @@ impl VirtualLayout {
             }
             use_leaf(node.value_leaf)?;
             match (&node.shape, node.typed_value_leaf) {
-                (VirtualNodeShape::Scalar(_), Some(leaf)) => use_leaf(leaf)?,
+                (VirtualNodeShape::Scalar(kind), Some(leaf)) => {
+                    match kind {
+                        VirtualTypedKind::Decimal64 { scale } if *scale > 18 => {
+                            return Err(invalid_layout(format!(
+                                "node {id}: Decimal64 scale {scale} exceeds 18"
+                            )));
+                        }
+                        VirtualTypedKind::Decimal128 { scale } if *scale > 38 => {
+                            return Err(invalid_layout(format!(
+                                "node {id}: Decimal128 scale {scale} exceeds 38"
+                            )));
+                        }
+                        _ => {}
+                    }
+                    use_leaf(leaf)?;
+                }
                 (VirtualNodeShape::Object | VirtualNodeShape::List, None) => (),
                 _ => return Err(invalid_layout(format!("invalid typed leaf of node {id}"))),
+            }
+        }
+
+        for (id, node) in self.nodes.iter().enumerate() {
+            match node.shape {
+                VirtualNodeShape::Object if child_counts[id] == 0 => {
+                    return Err(invalid_layout(format!("object node {id} has no fields")));
+                }
+                VirtualNodeShape::List if child_counts[id] != 1 => {
+                    return Err(invalid_layout(format!(
+                        "list node {id} must have one element node"
+                    )));
+                }
+                _ => {}
             }
         }
 
@@ -865,4 +898,127 @@ fn invalid_layout(message: impl AsRef<str>) -> ErrorCode {
 
 fn invalid_block_meta(message: impl AsRef<str>) -> ErrorCode {
     ErrorCode::StorageOther(format!("Invalid virtual block meta: {}", message.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_layout(
+        leaf_count: u32,
+        names: Vec<&str>,
+        sources: Vec<VirtualSourceLayout>,
+        nodes: Vec<VirtualLayoutNode>,
+    ) -> VirtualLayout {
+        let mut layout = VirtualLayout {
+            schema_fingerprint: [0; 16],
+            leaf_count,
+            names: names.into_iter().map(String::from).collect(),
+            sources,
+            nodes,
+        };
+        layout.schema_fingerprint = layout.fingerprint();
+        layout
+    }
+
+    #[test]
+    fn test_validate_container_children_and_decimal_scale() {
+        let root_src = || {
+            vec![VirtualSourceLayout {
+                source_column_id: 1,
+                root_node: 0,
+            }]
+        };
+
+        // Empty object node is rejected.
+        let empty_object = make_layout(1, vec![], root_src(), vec![VirtualLayoutNode {
+            parent: None,
+            step: VirtualPathStep::Root,
+            shape: VirtualNodeShape::Object,
+            value_leaf: 0,
+            typed_value_leaf: None,
+        }]);
+        assert!(empty_object.validate().is_err());
+
+        // List with 0 element children is rejected.
+        let empty_list = make_layout(1, vec![], root_src(), vec![VirtualLayoutNode {
+            parent: None,
+            step: VirtualPathStep::Root,
+            shape: VirtualNodeShape::List,
+            value_leaf: 0,
+            typed_value_leaf: None,
+        }]);
+        assert!(empty_list.validate().is_err());
+
+        // List with 2 element children is rejected.
+        let dup_list = make_layout(5, vec![], root_src(), vec![
+            VirtualLayoutNode {
+                parent: None,
+                step: VirtualPathStep::Root,
+                shape: VirtualNodeShape::List,
+                value_leaf: 0,
+                typed_value_leaf: None,
+            },
+            VirtualLayoutNode {
+                parent: Some(0),
+                step: VirtualPathStep::ListElement,
+                shape: VirtualNodeShape::Scalar(VirtualTypedKind::Int64),
+                value_leaf: 1,
+                typed_value_leaf: Some(2),
+            },
+            VirtualLayoutNode {
+                parent: Some(0),
+                step: VirtualPathStep::ListElement,
+                shape: VirtualNodeShape::Scalar(VirtualTypedKind::String),
+                value_leaf: 3,
+                typed_value_leaf: Some(4),
+            },
+        ]);
+        assert!(dup_list.validate().is_err());
+
+        // Out-of-range Decimal scale is rejected.
+        let bad_dec64 = make_layout(2, vec![], root_src(), vec![VirtualLayoutNode {
+            parent: None,
+            step: VirtualPathStep::Root,
+            shape: VirtualNodeShape::Scalar(VirtualTypedKind::Decimal64 { scale: 19 }),
+            value_leaf: 0,
+            typed_value_leaf: Some(1),
+        }]);
+        assert!(bad_dec64.validate().is_err());
+
+        let bad_dec128 = make_layout(2, vec![], root_src(), vec![VirtualLayoutNode {
+            parent: None,
+            step: VirtualPathStep::Root,
+            shape: VirtualNodeShape::Scalar(VirtualTypedKind::Decimal128 { scale: 39 }),
+            value_leaf: 0,
+            typed_value_leaf: Some(1),
+        }]);
+        assert!(bad_dec128.validate().is_err());
+
+        // Valid Object -> List -> Decimal64 passes.
+        let valid = make_layout(4, vec!["arr"], root_src(), vec![
+            VirtualLayoutNode {
+                parent: None,
+                step: VirtualPathStep::Root,
+                shape: VirtualNodeShape::Object,
+                value_leaf: 0,
+                typed_value_leaf: None,
+            },
+            VirtualLayoutNode {
+                parent: Some(0),
+                step: VirtualPathStep::Field(0),
+                shape: VirtualNodeShape::List,
+                value_leaf: 1,
+                typed_value_leaf: None,
+            },
+            VirtualLayoutNode {
+                parent: Some(1),
+                step: VirtualPathStep::ListElement,
+                shape: VirtualNodeShape::Scalar(VirtualTypedKind::Decimal64 { scale: 2 }),
+                value_leaf: 2,
+                typed_value_leaf: Some(3),
+            },
+        ]);
+        assert!(valid.validate().is_ok());
+    }
 }

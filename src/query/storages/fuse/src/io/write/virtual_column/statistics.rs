@@ -31,7 +31,6 @@ use jsonb::ObjectVisit;
 use jsonb::RawJsonb;
 
 use super::policy::VirtualLayoutPolicy;
-use crate::io::write::variant_source::canonicalize_noncanonical_jsonb;
 
 pub(super) const ROOT: u32 = 0;
 /// The node of a value whose path is not tracked, because of a limit.
@@ -49,8 +48,10 @@ pub(super) enum ScalarSlot {
     Binary,
     /// `Int64` below zero.
     NegativeInt64,
-    /// `Int64` of zero or more; only typed by `VirtualTypedKind::Int64`.
-    NonNegativeInt64,
+    /// `Int64` above zero; only typed by `VirtualTypedKind::Int64`.
+    /// Zero is encoded as `UInt64` by the Jsonb encoder, so an `Int64(0)`
+    /// cannot round-trip through a typed leaf and stays in the residual.
+    PositiveInt64,
     /// `UInt64` up to `i64::MAX`.
     UInt64,
     /// `UInt64` above `i64::MAX`, never typed.
@@ -195,10 +196,12 @@ impl SourceStats {
 
     /// Counts the values of one row of Jsonb `bytes`, `weight` times.
     ///
-    /// A row with object keys out of order, as some old writers stored, is
-    /// counted in its canonical form. A row that is not Jsonb at all is
-    /// skipped; a walk that fails midway may have counted part of the row,
-    /// which only changes statistics, never stored data.
+    /// A row that cannot be walked directly, such as one with object keys out
+    /// of order or unreadable Jsonb, is skipped: the shredder keeps such rows
+    /// verbatim in the root `value` leaf without canonicalizing them, so the
+    /// planner must not plan a layout from them. A walk that fails midway may
+    /// have counted part of the row, which only changes statistics, never
+    /// stored data.
     pub(super) fn observe_row(&mut self, bytes: &[u8], weight: u64, policy: &VirtualLayoutPolicy) {
         self.row += 1;
         let mut visitor = StatsVisitor {
@@ -208,16 +211,8 @@ impl SourceStats {
         };
         if RawJsonb::new(bytes)
             .visit_leaves(ROOT, &mut visitor)
-            .is_ok()
+            .is_err()
         {
-            return;
-        }
-        let visited = canonicalize_noncanonical_jsonb(bytes).is_some_and(|canonical| {
-            RawJsonb::new(&canonical)
-                .visit_leaves(ROOT, &mut visitor)
-                .is_ok()
-        });
-        if !visited {
             self.invalid_rows += weight;
         }
     }
@@ -359,7 +354,9 @@ impl<'a> LeafVisitor<'a> for StatsVisitor<'_> {
                 Ok(LeafValue::Number(Number::Int64(value))) if value < 0 => {
                     ScalarSlot::NegativeInt64
                 }
-                Ok(LeafValue::Number(Number::Int64(_))) => ScalarSlot::NonNegativeInt64,
+                Ok(LeafValue::Number(Number::Int64(value))) if value > 0 => {
+                    ScalarSlot::PositiveInt64
+                }
                 Ok(LeafValue::Number(Number::UInt64(value))) if value <= i64::MAX as u64 => {
                     ScalarSlot::UInt64
                 }

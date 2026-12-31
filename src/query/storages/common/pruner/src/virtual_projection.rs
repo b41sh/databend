@@ -15,9 +15,17 @@
 use std::collections::HashMap;
 
 use databend_common_expression::ColumnId;
+use databend_common_expression::Scalar;
 use databend_common_expression::TableDataType;
 use databend_common_expression::types::DataType;
+use databend_common_expression::types::Decimal;
+use databend_common_expression::types::DecimalDataType;
+use databend_common_expression::types::DecimalScalar;
+use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberDataType;
+use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::date::check_date;
+use databend_common_expression::types::timestamp::check_timestamp;
 use databend_storages_common_index::VirtualColumnStat;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualLayout;
@@ -139,6 +147,13 @@ impl VirtualProjection {
             Kind::Integer | Kind::Int64 | Kind::UInt64 => {
                 TableDataType::Number(NumberDataType::Int64)
             }
+            Kind::Float64 => TableDataType::Number(NumberDataType::Float64),
+            Kind::Decimal64 { scale } => TableDataType::Decimal(DecimalDataType::Decimal64(
+                DecimalSize::new(i64::MAX_PRECISION, *scale).ok()?,
+            )),
+            Kind::Decimal128 { scale } => TableDataType::Decimal(DecimalDataType::Decimal128(
+                DecimalSize::new(i128::MAX_PRECISION, *scale).ok()?,
+            )),
             Kind::Date => TableDataType::Date,
             Kind::Timestamp => TableDataType::Timestamp,
             _ => return None,
@@ -150,6 +165,7 @@ impl VirtualProjection {
                 .as_ref()
                 .infer_common_type(&bounds.max.as_ref())?
                 != DataType::from(&physical)
+            || !bounds_in_range(&bounds.min, &bounds.max)
         {
             return None;
         }
@@ -160,5 +176,167 @@ impl VirtualProjection {
             null_count: meta.row_count - non_null,
             data_type: target.clone(),
         })
+    }
+}
+
+/// Guards against persisted bounds that Variant casts clamp, reject, or sort
+/// differently from SQL comparisons (such as NaN floats, out-of-range
+/// dates/timestamps, or unvalidated decimal coefficients).
+fn bounds_in_range(min: &Scalar, max: &Scalar) -> bool {
+    match (min, max) {
+        (Scalar::Number(NumberScalar::Float64(lo)), Scalar::Number(NumberScalar::Float64(hi))) => {
+            !lo.is_nan() && !hi.is_nan()
+        }
+        (
+            Scalar::Decimal(DecimalScalar::Decimal64(lo, _)),
+            Scalar::Decimal(DecimalScalar::Decimal64(hi, _)),
+        ) => {
+            *lo >= i64::min_for_precision(i64::MAX_PRECISION)
+                && *hi <= i64::max_for_precision(i64::MAX_PRECISION)
+        }
+        (
+            Scalar::Decimal(DecimalScalar::Decimal128(lo, _)),
+            Scalar::Decimal(DecimalScalar::Decimal128(hi, _)),
+        ) => {
+            *lo >= i128::min_for_precision(i128::MAX_PRECISION)
+                && *hi <= i128::max_for_precision(i128::MAX_PRECISION)
+        }
+        (Scalar::Date(lo), Scalar::Date(hi)) => {
+            check_date(i64::from(*lo)).is_ok() && check_date(i64::from(*hi)).is_ok()
+        }
+        (Scalar::Timestamp(lo), Scalar::Timestamp(hi)) => {
+            check_timestamp(*lo).is_ok() && check_timestamp(*hi).is_ok()
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use databend_common_expression::types::number::F64;
+    use databend_storages_common_table_meta::meta::Compression;
+    use databend_storages_common_table_meta::meta::VirtualLayoutNode;
+    use databend_storages_common_table_meta::meta::VirtualLeafMetas;
+    use databend_storages_common_table_meta::meta::VirtualPathStep;
+    use databend_storages_common_table_meta::meta::VirtualSourceLayout;
+    use databend_storages_common_table_meta::meta::VirtualTypedLeafStats;
+    use jsonb::keypath::OwnedKeyPaths;
+
+    use super::*;
+
+    fn test_projection_and_meta(
+        kind: Kind,
+        min: Scalar,
+        max: Scalar,
+    ) -> (VirtualProjection, VirtualBlockMeta) {
+        let mut layout = VirtualLayout {
+            schema_fingerprint: [0; 16],
+            leaf_count: 3,
+            names: vec!["x".to_string()],
+            sources: vec![VirtualSourceLayout {
+                source_column_id: 1,
+                root_node: 0,
+            }],
+            nodes: vec![
+                VirtualLayoutNode {
+                    parent: None,
+                    step: VirtualPathStep::Root,
+                    shape: VirtualNodeShape::Object,
+                    value_leaf: 0,
+                    typed_value_leaf: None,
+                },
+                VirtualLayoutNode {
+                    parent: Some(0),
+                    step: VirtualPathStep::Field(0),
+                    shape: VirtualNodeShape::Scalar(kind),
+                    value_leaf: 1,
+                    typed_value_leaf: Some(2),
+                },
+            ],
+        };
+        layout.schema_fingerprint = layout.fingerprint();
+        let req = vec![(
+            1,
+            ProjectedVirtualPath::new(&OwnedKeyPaths {
+                paths: vec![OwnedKeyPath::Name("x".to_string())],
+            }),
+        )];
+        let projection = VirtualProjection::new(&layout, &req);
+        let meta = VirtualBlockMeta {
+            layout_index: 0,
+            layout_fingerprint: layout.schema_fingerprint,
+            location: ("1/_vb_v3/b.parquet".to_string(), 0),
+            file_size: 100,
+            compression: Compression::Lz4,
+            row_count: 10,
+            leaves: VirtualLeafMetas {
+                omitted_leaves: VirtualLeafMetas::encode_omitted_leaves([0, 1]),
+                first_offset: 0,
+                offsets: None,
+                lens: vec![50],
+                non_null_counts: vec![10],
+                typed_stats: vec![VirtualTypedLeafStats {
+                    leaf: 2,
+                    min,
+                    max,
+                    residual_json_nulls: false,
+                }],
+                json_null_only: Vec::new(),
+            },
+            authoritative_sources: Vec::new(),
+            unshredded_rows: Some(0),
+            residual_key_hashes: None,
+            list_max_lens: None,
+        };
+        (projection, meta)
+    }
+
+    #[test]
+    fn test_statistics_float_decimal_and_range_guards() {
+        let f64_ty = TableDataType::Number(NumberDataType::Float64).wrap_nullable();
+        let (proj, meta) = test_projection_and_meta(
+            Kind::Float64,
+            Scalar::Number(NumberScalar::Float64(F64::from(1.5))),
+            Scalar::Number(NumberScalar::Float64(F64::from(9.5))),
+        );
+        assert!(proj.statistics(&meta, 1, "x", 99, &f64_ty).is_some());
+
+        let (proj, meta) = test_projection_and_meta(
+            Kind::Float64,
+            Scalar::Number(NumberScalar::Float64(F64::from(1.5))),
+            Scalar::Number(NumberScalar::Float64(F64::from(f64::NAN))),
+        );
+        assert!(proj.statistics(&meta, 1, "x", 99, &f64_ty).is_none());
+
+        let size64 = DecimalSize::new(18, 2).unwrap();
+        let dec64_ty = TableDataType::Decimal(DecimalDataType::Decimal64(size64)).wrap_nullable();
+        let (proj, meta) = test_projection_and_meta(
+            Kind::Decimal64 { scale: 2 },
+            Scalar::Decimal(DecimalScalar::Decimal64(100, size64)),
+            Scalar::Decimal(DecimalScalar::Decimal64(500, size64)),
+        );
+        assert!(proj.statistics(&meta, 1, "x", 99, &dec64_ty).is_some());
+
+        // Coefficient exceeding precision 18 is rejected.
+        let (proj, meta) = test_projection_and_meta(
+            Kind::Decimal64 { scale: 2 },
+            Scalar::Decimal(DecimalScalar::Decimal64(0, size64)),
+            Scalar::Decimal(DecimalScalar::Decimal64(i64::MAX, size64)),
+        );
+        assert!(proj.statistics(&meta, 1, "x", 99, &dec64_ty).is_none());
+
+        // Out-of-range Date and Timestamp bounds are rejected.
+        let date_ty = TableDataType::Date.wrap_nullable();
+        let (proj, meta) =
+            test_projection_and_meta(Kind::Date, Scalar::Date(0), Scalar::Date(i32::MAX));
+        assert!(proj.statistics(&meta, 1, "x", 99, &date_ty).is_none());
+
+        let ts_ty = TableDataType::Timestamp.wrap_nullable();
+        let (proj, meta) = test_projection_and_meta(
+            Kind::Timestamp,
+            Scalar::Timestamp(0),
+            Scalar::Timestamp(i64::MAX),
+        );
+        assert!(proj.statistics(&meta, 1, "x", 99, &ts_ty).is_none());
     }
 }

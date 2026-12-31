@@ -545,21 +545,13 @@ impl SegmentPlanner {
     ) -> Result<VcLayoutResult> {
         // Incremental refresh can continue an unambiguous segment layout.
         // A changed source set, mixed layouts or OVERWRITE requires planning.
-        let reusable = virtual_layouts
-            .filter(|_| !(self.overwrite || force_overwrite))
-            .and_then(|layouts| {
-                let [layout] = layouts.layouts.as_slice() else {
-                    return None;
-                };
-                (self.layout_policy.allows(layout)
-                    && layout.sources.len() == self.source_column_ids.len()
-                    && self
-                        .source_column_ids
-                        .iter()
-                        .all(|&id| layout.source(id).is_some())
-                    && layouts.validate().is_ok())
-                .then_some(layout)
-            });
+        let reusable = reusable_segment_layout(
+            virtual_layouts,
+            self.layout_policy,
+            &self.source_column_ids,
+            selected,
+            self.overwrite || force_overwrite,
+        );
         if let Some(layout) = reusable {
             return Ok((Some(Arc::new(layout.clone())), HashMap::new()));
         }
@@ -679,6 +671,48 @@ impl SegmentPlanner {
             None => Ok((None, HashMap::new())),
         }
     }
+}
+
+/// Returns the single existing layout of a segment when incremental refresh can
+/// reuse it without resampling. A source column absent from the layout still
+/// allows reuse if every selected block materializes it as all SQL NULL.
+fn reusable_segment_layout<'a>(
+    virtual_layouts: Option<&'a VirtualSegmentLayouts>,
+    layout_policy: VirtualLayoutPolicy,
+    source_column_ids: &[ColumnId],
+    selected: &[Arc<BlockMeta>],
+    overwrite: bool,
+) -> Option<&'a VirtualLayout> {
+    if overwrite {
+        return None;
+    }
+    let layouts = virtual_layouts?;
+    let [layout] = layouts.layouts.as_slice() else {
+        return None;
+    };
+    let all_layout_sources_live = layout
+        .sources
+        .iter()
+        .all(|source| source_column_ids.contains(&source.source_column_id));
+    let all_sources_covered = source_column_ids
+        .iter()
+        .all(|&id| layout.source(id).is_some() || selected_source_is_all_null(selected, id));
+    (layout_policy.allows(layout)
+        && all_layout_sources_live
+        && all_sources_covered
+        && layouts.validate().is_ok())
+    .then_some(layout)
+}
+
+fn selected_source_is_all_null(selected: &[Arc<BlockMeta>], column_id: ColumnId) -> bool {
+    !selected.is_empty()
+        && selected.iter().all(|bm| {
+            bm.column_meta(&column_id).is_some()
+                && bm
+                    .col_stats
+                    .get(&column_id)
+                    .is_some_and(|stats| stats.null_count == bm.row_count)
+        })
 }
 
 /// Streams concurrent compressed reads (`workers` in flight), then decodes and
@@ -1309,5 +1343,113 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_reusable_segment_layout_allows_all_null_extra_variant_source() {
+        use databend_storages_common_table_meta::meta::ColumnMeta;
+        use databend_storages_common_table_meta::meta::ColumnMetaV0;
+        use databend_storages_common_table_meta::meta::ColumnStatistics;
+        use databend_storages_common_table_meta::meta::VirtualLayoutNode;
+        use databend_storages_common_table_meta::meta::VirtualNodeShape;
+        use databend_storages_common_table_meta::meta::VirtualPathStep;
+        use databend_storages_common_table_meta::meta::VirtualSourceLayout;
+        use databend_storages_common_table_meta::meta::VirtualTypedKind;
+
+        let mut layout = VirtualLayout {
+            schema_fingerprint: [0; 16],
+            leaf_count: 3,
+            names: vec!["a".to_string()],
+            sources: vec![VirtualSourceLayout {
+                source_column_id: 1,
+                root_node: 0,
+            }],
+            nodes: vec![
+                VirtualLayoutNode {
+                    parent: None,
+                    step: VirtualPathStep::Root,
+                    shape: VirtualNodeShape::Object,
+                    value_leaf: 0,
+                    typed_value_leaf: None,
+                },
+                VirtualLayoutNode {
+                    parent: Some(0),
+                    step: VirtualPathStep::Field(0),
+                    shape: VirtualNodeShape::Scalar(VirtualTypedKind::Int64),
+                    value_leaf: 1,
+                    typed_value_leaf: Some(2),
+                },
+            ],
+        };
+        layout.schema_fingerprint = layout.fingerprint();
+        let layouts = VirtualSegmentLayouts {
+            layouts: vec![layout],
+        };
+        let policy = VirtualLayoutPolicy::default();
+
+        // Block with v2 materialized and all NULL (null_count == row_count == 10).
+        let mut all_null_v2 = test_block_meta(None);
+        all_null_v2
+            .col_metas
+            .insert(2, ColumnMeta::Parquet(ColumnMetaV0::new(0, 16, 10)));
+        all_null_v2.col_stats.insert(
+            2,
+            ColumnStatistics::new(
+                databend_common_expression::Scalar::Null,
+                databend_common_expression::Scalar::Null,
+                10,
+                0,
+                None,
+            ),
+        );
+        assert!(
+            reusable_segment_layout(
+                Some(&layouts),
+                policy,
+                &[1, 2],
+                &[Arc::new(all_null_v2.clone())],
+                false
+            )
+            .is_some()
+        );
+
+        // Unmaterialized newly-added column (missing col_meta) must not skip planning.
+        let unmaterialized_v2 = test_block_meta(None);
+        assert!(
+            reusable_segment_layout(
+                Some(&layouts),
+                policy,
+                &[1, 2],
+                &[Arc::new(unmaterialized_v2)],
+                false
+            )
+            .is_none()
+        );
+
+        // Non-null values in v2 require planning.
+        let mut non_null_v2 = all_null_v2.clone();
+        non_null_v2.col_stats.get_mut(&2).unwrap().null_count = 9;
+        assert!(
+            reusable_segment_layout(
+                Some(&layouts),
+                policy,
+                &[1, 2],
+                &[Arc::new(non_null_v2)],
+                false
+            )
+            .is_none()
+        );
+
+        // Layout referencing a dropped source column cannot be reused.
+        assert!(
+            reusable_segment_layout(
+                Some(&layouts),
+                policy,
+                &[2],
+                &[Arc::new(all_null_v2)],
+                false
+            )
+            .is_none()
+        );
     }
 }

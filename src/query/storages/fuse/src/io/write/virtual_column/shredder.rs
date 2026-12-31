@@ -240,7 +240,10 @@ impl WalkState {
                         TypedColumns::List { validity, offsets } => {
                             validity.append(true);
                             let end = offsets.last().copied().unwrap_or(0);
-                            let end = end.checked_add(*len as i32).ok_or_else(|| {
+                            let len = i32::try_from(*len).map_err(|_| {
+                                ErrorCode::Overflow("Too many array elements in a block")
+                            })?;
+                            let end = end.checked_add(len).ok_or_else(|| {
                                 ErrorCode::Overflow("Too many array elements in a block")
                             })?;
                             offsets.push(end);
@@ -367,8 +370,17 @@ impl<'a> LeafVisitor<'a> for RowVisitor<'_, '_> {
     fn array(&mut self, slot: Slot, len: usize) -> ArrayVisit {
         match slot {
             Slot::Node(node) if self.plan.shapes[node as usize] == VirtualNodeShape::List => {
-                self.state.tape.push(Op::List(node, len as u32));
-                ArrayVisit::Elements
+                match u32::try_from(len) {
+                    Ok(len) => {
+                        self.state.tape.push(Op::List(node, len));
+                        ArrayVisit::Elements
+                    }
+                    Err(_) => {
+                        self.state.error =
+                            Some(ErrorCode::Overflow("Too many array elements in a block"));
+                        ArrayVisit::Leaf
+                    }
+                }
             }
             _ => ArrayVisit::Leaf,
         }

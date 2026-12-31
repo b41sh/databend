@@ -39,10 +39,13 @@ use arrow_schema::FieldRef;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::Scalar;
+use databend_common_expression::types::Decimal;
 use databend_common_expression::types::DecimalScalar;
 use databend_common_expression::types::DecimalSize;
 use databend_common_expression::types::NumberScalar;
+use databend_common_expression::types::date::check_date;
 use databend_common_expression::types::number::F64;
+use databend_common_expression::types::timestamp::check_timestamp;
 use databend_common_storage::MetaHLL;
 use databend_storages_common_blocks::high_cardinality;
 use databend_storages_common_table_meta::meta::VirtualNodeShape;
@@ -304,7 +307,8 @@ impl ScalarColumn {
 
     /// The min and max of the values, for the kinds that block pruning can
     /// compare. Computed before `finish`, which takes the values.
-    // TimestampTz needs bounds that preserve its offset.
+    // TimestampTz needs bounds that preserve its offset; TimestampNtz has no
+    // direct Variant cast.
     fn min_max(&self) -> Option<(Scalar, Scalar)> {
         if self.non_null == 0 {
             return None;
@@ -322,26 +326,49 @@ impl ScalarColumn {
             }
             (VirtualTypedKind::Date, ScalarValues::Int32(values)) => {
                 let (min, max) = bounds(valid_values(values, valid))?;
+                if check_date(i64::from(min)).is_err() || check_date(i64::from(max)).is_err() {
+                    return None;
+                }
                 Some((Scalar::Date(min), Scalar::Date(max)))
             }
             (kind, ScalarValues::Int64(values)) => {
                 let (min, max) = bounds(valid_values(values, valid))?;
-                let scalar = |value: i64| match kind {
+                match kind {
                     VirtualTypedKind::Integer
                     | VirtualTypedKind::Int64
-                    | VirtualTypedKind::UInt64 => Some(Scalar::Number(NumberScalar::Int64(value))),
-                    VirtualTypedKind::Decimal64 { scale } => Some(Scalar::Decimal(
-                        DecimalScalar::Decimal64(value, DecimalSize::new_unchecked(18, *scale)),
+                    | VirtualTypedKind::UInt64 => Some((
+                        Scalar::Number(NumberScalar::Int64(min)),
+                        Scalar::Number(NumberScalar::Int64(max)),
                     )),
-                    VirtualTypedKind::Timestamp => Some(Scalar::Timestamp(value)),
-                    VirtualTypedKind::TimestampNtz => Some(Scalar::TimestampNtz(value)),
+                    VirtualTypedKind::Decimal64 { scale } => {
+                        let size = DecimalSize::new(i64::MAX_PRECISION, *scale).ok()?;
+                        if min < i64::min_for_precision(i64::MAX_PRECISION)
+                            || max > i64::max_for_precision(i64::MAX_PRECISION)
+                        {
+                            return None;
+                        }
+                        Some((
+                            Scalar::Decimal(DecimalScalar::Decimal64(min, size)),
+                            Scalar::Decimal(DecimalScalar::Decimal64(max, size)),
+                        ))
+                    }
+                    VirtualTypedKind::Timestamp => {
+                        if check_timestamp(min).is_err() || check_timestamp(max).is_err() {
+                            return None;
+                        }
+                        Some((Scalar::Timestamp(min), Scalar::Timestamp(max)))
+                    }
                     _ => None,
-                };
-                Some((scalar(min)?, scalar(max)?))
+                }
             }
             (VirtualTypedKind::Decimal128 { scale }, ScalarValues::Int128(values)) => {
                 let (min, max) = bounds(valid_values(values, valid))?;
-                let size = DecimalSize::new_unchecked(38, *scale);
+                let size = DecimalSize::new(i128::MAX_PRECISION, *scale).ok()?;
+                if min < i128::min_for_precision(i128::MAX_PRECISION)
+                    || max > i128::max_for_precision(i128::MAX_PRECISION)
+                {
+                    return None;
+                }
                 Some((
                     Scalar::Decimal(DecimalScalar::Decimal128(min, size)),
                     Scalar::Decimal(DecimalScalar::Decimal128(max, size)),
@@ -350,6 +377,10 @@ impl ScalarColumn {
             (VirtualTypedKind::Float64, ScalarValues::Float64(values)) => {
                 let values = valid_values(values, valid).map(F64::from);
                 let (min, max) = bounds(values)?;
+                // `OrderedFloat` sorts NaN highest, so any NaN in the block makes `max` NaN.
+                if min.is_nan() || max.is_nan() {
+                    return None;
+                }
                 Some((
                     Scalar::Number(NumberScalar::Float64(min)),
                     Scalar::Number(NumberScalar::Float64(max)),
@@ -563,6 +594,28 @@ fn dictionary_cardinality_ignores_missing_rows() {
     }
     assert!(!strings.high_cardinality());
     assert!(!integers.high_cardinality());
+}
+
+#[test]
+fn scalar_min_max_guards_nan_precision_and_unsupported_kinds() {
+    let mut f64_col = ScalarColumn::new(VirtualTypedKind::Float64);
+    f64_col.push(TypedValue::Float64(1.0), &[], None).unwrap();
+    f64_col.push(TypedValue::Float64(2.5), &[], None).unwrap();
+    assert!(f64_col.min_max().is_some());
+    f64_col
+        .push(TypedValue::Float64(f64::NAN), &[], None)
+        .unwrap();
+    assert!(f64_col.min_max().is_none());
+
+    let mut ntz = ScalarColumn::new(VirtualTypedKind::TimestampNtz);
+    ntz.push(TypedValue::Int64(1_000_000), &[], None).unwrap();
+    assert!(ntz.min_max().is_none());
+
+    let mut dec = ScalarColumn::new(VirtualTypedKind::Decimal64 { scale: 2 });
+    dec.push(TypedValue::Int64(100), &[], None).unwrap();
+    assert!(dec.min_max().is_some());
+    dec.push(TypedValue::Int64(i64::MAX), &[], None).unwrap();
+    assert!(dec.min_max().is_none());
 }
 
 fn invalid_schema(message: &str) -> ErrorCode {
