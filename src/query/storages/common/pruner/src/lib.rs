@@ -29,11 +29,13 @@ mod virtual_segment_schema;
 
 pub use block_meta::BlockMetaIndex;
 pub use block_meta::IndexMatches;
+pub use block_meta::LegacyVirtualBlockReadPlan;
 pub use block_meta::LegacyVirtualFieldReadPlan;
 pub use block_meta::LegacyVirtualReadSlot;
 pub use block_meta::LegacyVirtualReadSlotId;
 pub use block_meta::VirtualBlockMetaIndex;
 pub use block_meta::VirtualBlockReadPlan;
+pub use block_meta::VirtualBlockSidecarPlan;
 pub use block_meta::VirtualReadNode;
 pub use block_meta::VirtualReadStep;
 pub use databend_storages_common_index::LegacyVirtualColumnSharedDataType;

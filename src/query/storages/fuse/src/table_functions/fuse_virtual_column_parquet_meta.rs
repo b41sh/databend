@@ -521,7 +521,7 @@ pub(crate) fn build_source_column_name_map(schema: &TableSchema) -> HashMap<u32,
     schema
         .fields()
         .iter()
-        .filter(|field| field.data_type().remove_nullable() == TableDataType::Variant)
+        .filter(|field| crate::io::write::is_virtual_column_source_field(field))
         .map(|field| (field.column_id, field.name.clone()))
         .collect()
 }

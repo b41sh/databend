@@ -55,12 +55,7 @@ impl VirtualProjection {
         layout: &VirtualLayout,
         requested: &[(ColumnId, ProjectedVirtualPath)],
     ) -> Self {
-        let mut children = vec![Vec::new(); layout.nodes.len()];
-        for (id, node) in layout.nodes.iter().enumerate() {
-            if let Some(parent) = node.parent {
-                children[parent as usize].push(id as u32);
-            }
-        }
+        let children = layout.children();
         let mut paths = HashMap::new();
         for (source, path) in requested {
             let Some(root) = layout.source(*source) else {

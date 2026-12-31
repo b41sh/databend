@@ -18,16 +18,22 @@
 use databend_common_column::bitmap::Bitmap;
 use databend_common_expression::BlockEntry;
 use databend_common_expression::Column;
+use databend_common_expression::ComputedExpr;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::types::BinaryColumn;
 
-pub(super) fn extract_variant_fields(schema: &TableSchemaRef) -> (Vec<TableField>, Vec<usize>) {
+pub(crate) fn is_virtual_column_source_field(field: &TableField) -> bool {
+    field.data_type().remove_nullable() == TableDataType::Variant
+        && !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
+}
+
+pub(crate) fn extract_variant_fields(schema: &TableSchemaRef) -> (Vec<TableField>, Vec<usize>) {
     let mut fields = Vec::new();
     let mut offsets = Vec::new();
     for (i, field) in schema.fields().iter().enumerate() {
-        if field.data_type().remove_nullable() == TableDataType::Variant {
+        if is_virtual_column_source_field(field) {
             fields.push(field.clone());
             offsets.push(i);
         }

@@ -46,17 +46,6 @@ pub(crate) const TYPED_VALUE: &str = "typed_value";
 pub(crate) const ELEMENT: &str = "element";
 const UTC: &str = "UTC";
 
-/// The children of each node, in the order of the layout.
-pub(super) fn node_children(layout: &VirtualLayout) -> Vec<Vec<u32>> {
-    let mut children = vec![Vec::new(); layout.nodes.len()];
-    for (id, node) in layout.nodes.iter().enumerate() {
-        if let Some(parent) = node.parent {
-            children[parent as usize].push(id as u32);
-        }
-    }
-    children
-}
-
 /// The Arrow schema of a sidecar of `layout`, which must be valid. `columns`
 /// are the Parquet columns of its leaves, `None` for those it omits.
 pub(super) fn sidecar_schema(

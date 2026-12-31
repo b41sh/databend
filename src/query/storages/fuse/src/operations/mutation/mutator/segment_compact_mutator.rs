@@ -654,22 +654,21 @@ impl MergeTasks {
                     .legacy_virtual_segment_schema
                     .clone()
                     .map(Arc::new);
+                let segment_layouts = segment.summary.virtual_layouts.clone().map(Arc::new);
                 virtual_inputs.extend((0..segment_blocks.len()).map(|_| {
                     VirtualBlockInput::Existing {
                         schema: virtual_schema.clone(),
+                        layouts: segment_layouts.clone(),
                     }
                 }));
                 let first_block = blocks.len();
                 blocks.extend(segment_blocks);
-                // Shredded sidecars of a block refer to the layouts of its segment.
-                let segment_layouts = segment.summary.virtual_layouts.as_ref();
-                for block in &mut blocks[first_block..] {
-                    let layout = block
-                        .virtual_block_meta
-                        .as_ref()
-                        .map(|meta| meta.layout_index)
-                        .and_then(|index| segment_layouts?.layout(index));
-                    virtual_layouts.remap_block(block, layout);
+                // Shredded sidecars of a block refer to the layouts of its source segment.
+                for (block, input) in blocks[first_block..]
+                    .iter_mut()
+                    .zip(&mut virtual_inputs[first_block..])
+                {
+                    input.register_layout(block, &mut virtual_layouts)?;
                 }
                 if let Some(locations) = &mut stats_locations {
                     if let Some(meta) = segment.summary.additional_stats_meta.as_ref() {

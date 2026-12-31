@@ -25,12 +25,10 @@ use databend_common_catalog::table_args::u64_literal;
 use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
-use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
 use databend_common_expression::FromData;
 use databend_common_expression::TableDataType;
 use databend_common_expression::TableField;
-use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_common_expression::TableSchemaRefExt;
 use databend_common_expression::types::NumberDataType;
@@ -310,26 +308,12 @@ fn build_block_virtual_columns(
 }
 
 fn variant_projection(table: &FuseTable) -> Result<(TableSchemaRef, Projection)> {
-    let schema = table.schema();
-    let mut fields = Vec::new();
-    let mut indices = Vec::new();
-    for (index, field) in schema.fields().iter().enumerate() {
-        if field.data_type().remove_nullable() == TableDataType::Variant
-            && !matches!(field.computed_expr(), Some(ComputedExpr::Virtual(_)))
-        {
-            fields.push(field.clone());
-            indices.push(index);
-        }
-    }
-    if fields.is_empty() {
+    let (source_schema, indices) = crate::operations::virtual_column_source_fields(&table.schema());
+    if indices.is_empty() {
         return Err(ErrorCode::VirtualColumnError(
             "Virtual column only supports tables with Variant fields",
         ));
     }
-    let source_schema = Arc::new(TableSchema {
-        fields,
-        ..schema.as_ref().clone()
-    });
     Ok((source_schema, Projection::Columns(indices)))
 }
 

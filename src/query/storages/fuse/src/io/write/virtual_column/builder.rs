@@ -48,7 +48,6 @@ use super::columns::drain_leaves;
 use super::columns::finish_nulls;
 use super::leaf_meta::LeafCounts;
 use super::leaf_meta::leaf_metas;
-use super::schema::node_children;
 use super::schema::sidecar_schema;
 use super::shredder::ShredPlan;
 use super::shredder::WalkState;
@@ -119,12 +118,16 @@ impl VirtualWritePlan {
                 Ok(offsets[index])
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan = Arc::new(ShredPlan::new(&layout, node_children(&layout))?);
+        let plan = Arc::new(ShredPlan::new(&layout, layout.children())?);
         Ok(Self {
             layout,
             plan,
             offsets,
         })
+    }
+
+    pub(crate) fn layout(&self) -> &Arc<VirtualLayout> {
+        &self.layout
     }
 
     pub(crate) fn matches(&self, layout: &Arc<VirtualLayout>) -> bool {

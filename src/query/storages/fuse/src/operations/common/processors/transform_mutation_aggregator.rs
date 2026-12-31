@@ -104,6 +104,7 @@ struct PendingSegmentBlock {
     top_n: Option<BlockTopN>,
     virtual_input: VirtualBlockInput,
     merge_existing_hll: bool,
+    retire_legacy_on_v2: bool,
 }
 
 impl PendingSegmentBlock {
@@ -112,6 +113,7 @@ impl PendingSegmentBlock {
         kind: MutationKind,
         existing: Option<&PendingSegmentBlock>,
         old_virtual_schema: &Option<Arc<LegacyVirtualSegmentSchema>>,
+        old_virtual_layouts: &Option<Arc<VirtualSegmentLayouts>>,
     ) {
         if !matches!(kind, MutationKind::Refresh) {
             return;
@@ -124,15 +126,16 @@ impl PendingSegmentBlock {
                 self.top_n = existing.top_n.clone();
             }
         }
-        if matches!(self.virtual_input, VirtualBlockInput::None)
-            && !matches!(
-                self.block_meta.legacy_virtual_state(),
-                LegacyBlockVirtualState::Uninspected
-            )
-        {
-            // Refresh preserves the persisted legacy metadata of the block.
+        let has_legacy = !matches!(
+            self.block_meta.legacy_virtual_state(),
+            LegacyBlockVirtualState::Uninspected
+        );
+        let has_v2 = self.block_meta.virtual_block_meta.is_some();
+        if matches!(self.virtual_input, VirtualBlockInput::None) && (has_legacy || has_v2) {
+            // Refresh preserves the persisted virtual metadata of the block.
             self.virtual_input = VirtualBlockInput::Existing {
-                schema: old_virtual_schema.clone(),
+                schema: has_legacy.then(|| old_virtual_schema.clone()).flatten(),
+                layouts: has_v2.then(|| old_virtual_layouts.clone()).flatten(),
             };
         }
     }
@@ -177,11 +180,12 @@ impl PendingSegmentBlock {
             block_meta: block.block_meta,
             hll: block.hll,
             top_n: block.top_n,
-            virtual_input: VirtualBlockInput::Retained {
+            virtual_input: VirtualBlockInput::Existing {
                 schema: legacy_schema,
                 layouts,
             },
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         })
     }
 
@@ -685,28 +689,12 @@ impl TableMutationAggregator {
                 .max(1);
             let chunk_size = partition_blocks.len().div_ceil(segments_num);
             for chunk in &partition_blocks.into_iter().chunks(chunk_size) {
-                let mut new_blocks = Vec::new();
-                let mut new_hlls = Vec::new();
-                let mut new_top_ns = Vec::new();
-                let mut virtual_inputs = Vec::new();
-                for block in chunk {
-                    new_blocks.push(block.block_meta);
-                    new_hlls.push(block.hll);
-                    new_top_ns.push(block.top_n.unwrap_or_default());
-                    virtual_inputs.push(block.virtual_input);
-                }
+                let chunk: Vec<PendingSegmentBlock> = chunk.collect();
                 let ctx = self.write_segment_ctx.clone();
                 tasks.push(async move {
                     // SegmentStatistics encoding and Zstd compression are CPU-heavy. Perform them
                     // in the bounded worker pool rather than serially before the first write.
-                    let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    ctx.write_segment(
-                        new_blocks,
-                        stats,
-                        virtual_inputs,
-                        VirtualSegmentLayoutsBuilder::default(),
-                    )
-                    .await
+                    ctx.write_segment(chunk).await
                 });
             }
         }
@@ -875,6 +863,11 @@ impl TableMutationAggregator {
                         .legacy_virtual_segment_schema
                         .clone()
                         .map(Arc::new);
+                    let old_virtual_layouts = segment_info
+                        .summary
+                        .virtual_layouts
+                        .clone()
+                        .map(Arc::new);
                     let stats = match segment_info.summary.additional_stats_loc() {
                         Some(loc) => {
                             let stats = read_segment_stats(
@@ -909,8 +902,10 @@ impl TableMutationAggregator {
                                 top_n,
                                 virtual_input: VirtualBlockInput::Existing {
                                     schema: old_virtual_schema.clone(),
+                                    layouts: old_virtual_layouts.clone(),
                                 },
                                 merge_existing_hll: false,
+                                retire_legacy_on_v2: false,
                             })
                         })
                         .collect::<BTreeMap<usize, _>>();
@@ -920,6 +915,7 @@ impl TableMutationAggregator {
                             write_segment_ctx.kind,
                             block_editor.get(&idx),
                             &old_virtual_schema,
+                            &old_virtual_layouts,
                         );
                         if new_meta.merge_existing_hll {
                             new_meta.merge_existing_hll(block_editor.get(&idx))?;
@@ -939,19 +935,14 @@ impl TableMutationAggregator {
                                 write_segment_ctx.schema.as_ref(),
                             )?;
                     }
-                    let attached = attach_virtual_blocks(
+                    attach_virtual_blocks(
                         &mut block_editor,
                         segment_mutation.attached_virtual_blocks,
+                        planned_layout,
                     );
                     for idx in segment_mutation.deleted_blocks {
                         block_editor.remove(&idx);
                     }
-                    let virtual_layouts = remap_virtual_blocks(
-                        &mut block_editor,
-                        &attached,
-                        planned_layout.as_deref(),
-                        segment_info.summary.virtual_layouts.as_ref(),
-                    );
 
                     if block_editor.is_empty() {
                         return Ok(SegmentLite {
@@ -961,19 +952,8 @@ impl TableMutationAggregator {
                         });
                     }
 
-                    let mut new_blocks = Vec::with_capacity(block_editor.len());
-                    let mut new_hlls = Vec::with_capacity(block_editor.len());
-                    let mut new_top_ns = Vec::with_capacity(block_editor.len());
-                    let mut virtual_inputs = Vec::with_capacity(block_editor.len());
-                    for (_, block) in block_editor {
-                        new_blocks.push(block.block_meta);
-                        new_hlls.push(block.hll);
-                        new_top_ns.push(block.top_n.unwrap_or_default());
-                        virtual_inputs.push(block.virtual_input);
-                    }
-                    let stats = generate_segment_stats(new_hlls, new_top_ns)?;
                     let new_segment_info = write_segment_ctx
-                        .write_segment(new_blocks, stats, virtual_inputs, virtual_layouts)
+                        .write_segment(block_editor.into_values().collect())
                         .await?;
                     Ok(SegmentLite {
                         index,
@@ -1001,29 +981,13 @@ impl TableMutationAggregator {
                             origin_summary: None,
                         });
                     }
-                    let mut new_blocks = Vec::new();
-                    let mut new_hlls = Vec::new();
-                    let mut new_top_ns = Vec::new();
-                    let mut virtual_inputs = Vec::new();
-                    for (_, block) in segment_mutation
+                    let blocks = segment_mutation
                         .replaced_blocks
                         .into_iter()
                         .sorted_by(|a, b| a.0.cmp(&b.0))
-                    {
-                        new_blocks.push(block.block_meta);
-                        new_hlls.push(block.hll);
-                        new_top_ns.push(block.top_n.unwrap_or_default());
-                        virtual_inputs.push(block.virtual_input);
-                    }
-                    let stats = generate_segment_stats(new_hlls, new_top_ns)?;
-                    let new_segment_info = write_segment_ctx
-                        .write_segment(
-                            new_blocks,
-                            stats,
-                            virtual_inputs,
-                            VirtualSegmentLayoutsBuilder::default(),
-                        )
-                        .await?;
+                        .map(|(_, block)| block)
+                        .collect();
+                    let new_segment_info = write_segment_ctx.write_segment(blocks).await?;
                     Ok(SegmentLite {
                         index,
                         new_segment_info: Some(new_segment_info),
@@ -1073,6 +1037,7 @@ impl TableMutationAggregator {
                     top_n: column_top_n,
                     virtual_input,
                     merge_existing_hll,
+                    retire_legacy_on_v2: false,
                 };
                 match self.mutations.entry(segment_idx) {
                     Entry::Occupied(mut v) => v.get_mut().push_replaced(block_idx, replacement),
@@ -1110,6 +1075,7 @@ impl TableMutationAggregator {
                         .map(VirtualBlockInput::Draft)
                         .unwrap_or(VirtualBlockInput::None),
                     merge_existing_hll: false,
+                    retire_legacy_on_v2: false,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -1240,16 +1206,36 @@ struct WriteSegmentCtx {
 impl WriteSegmentCtx {
     async fn write_segment(
         &self,
-        mut blocks: Vec<Arc<BlockMeta>>,
-        stats: Option<Vec<u8>>,
-        mut virtual_inputs: Vec<VirtualBlockInput>,
-        mut virtual_layouts: VirtualSegmentLayoutsBuilder,
+        pending_blocks: Vec<PendingSegmentBlock>,
     ) -> Result<(Location, Statistics)> {
+        let mut blocks = Vec::with_capacity(pending_blocks.len());
+        let mut hlls = Vec::with_capacity(pending_blocks.len());
+        let mut top_ns = Vec::with_capacity(pending_blocks.len());
+        let mut virtual_inputs = Vec::with_capacity(pending_blocks.len());
+        let mut retire_legacies = Vec::with_capacity(pending_blocks.len());
+        for block in pending_blocks {
+            blocks.push(block.block_meta);
+            hlls.push(block.hll);
+            top_ns.push(block.top_n.unwrap_or_default());
+            virtual_inputs.push(block.virtual_input);
+            retire_legacies.push(block.retire_legacy_on_v2);
+        }
+        let stats = generate_segment_stats(hlls, top_ns)?;
         let location = self
             .location_gen
             .gen_segment_info_location(self.table_meta_timestamps, false);
-        for (block, input) in blocks.iter_mut().zip(&mut virtual_inputs) {
+        let mut virtual_layouts = VirtualSegmentLayoutsBuilder::default();
+        for ((block, input), retire_legacy) in blocks
+            .iter_mut()
+            .zip(&mut virtual_inputs)
+            .zip(retire_legacies)
+        {
             input.register_layout(block, &mut virtual_layouts)?;
+            // Remapping can reject an invalid sidecar. Retire the legacy one only after success.
+            if retire_legacy && block.virtual_block_meta.is_some() {
+                Arc::make_mut(block).clear_legacy_virtual_metadata();
+                *input = VirtualBlockInput::None;
+            }
         }
         let virtual_schema = build_legacy_virtual_segment_schema(&mut blocks, &mut virtual_inputs)?;
         let mut new_summary =
@@ -1299,21 +1285,37 @@ impl WriteSegmentCtx {
     }
 }
 
-/// Attaches shredded sidecars to the blocks they were written for, and
-/// returns the blocks that got one. A block whose location changed since its
-/// sidecar was planned is skipped.
+/// Attaches shredded sidecars to the blocks they were written for and binds
+/// their `VirtualBlockInput` to the planned layout. A block whose location
+/// changed since its sidecar was planned is skipped.
 fn attach_virtual_blocks(
     block_editor: &mut BTreeMap<usize, PendingSegmentBlock>,
     attached: Vec<(BlockIndex, String, Box<VirtualBlockMeta>)>,
-) -> HashSet<BlockIndex> {
-    let mut attached_blocks = HashSet::with_capacity(attached.len());
+    planned_layout: Option<Arc<VirtualLayout>>,
+) {
+    if attached.is_empty() {
+        return;
+    }
+    let planned_layouts = planned_layout.map(|layout| {
+        Arc::new(VirtualSegmentLayouts {
+            layouts: vec![(*layout).clone()],
+        })
+    });
     for (idx, block_location, virtual_block_meta) in attached {
         match block_editor.get_mut(&idx) {
             Some(block) if block.block_meta.location.0 == block_location => {
                 let block_meta = Arc::make_mut(&mut block.block_meta);
                 block_meta.virtual_block_meta = Some(*virtual_block_meta);
                 block_meta.virtual_layout_empty = false;
-                attached_blocks.insert(idx);
+                let schema = match &block.virtual_input {
+                    VirtualBlockInput::Existing { schema, .. } => schema.clone(),
+                    _ => None,
+                };
+                block.virtual_input = VirtualBlockInput::Existing {
+                    schema,
+                    layouts: planned_layouts.clone(),
+                };
+                block.retire_legacy_on_v2 = true;
             }
             _ => warn!(
                 "Skip the shredded virtual column sidecar of block {}: the block changed",
@@ -1321,45 +1323,6 @@ fn attach_virtual_blocks(
             ),
         }
     }
-    attached_blocks
-}
-
-/// The layouts of the shredded sidecars of a segment's blocks, with each
-/// block pointed at its layout. An attached sidecar has the layout planned
-/// for the segment; any other has a layout of the segment it comes from.
-fn remap_virtual_blocks(
-    block_editor: &mut BTreeMap<usize, PendingSegmentBlock>,
-    attached: &HashSet<BlockIndex>,
-    planned_layout: Option<&VirtualLayout>,
-    origin_layouts: Option<&VirtualSegmentLayouts>,
-) -> VirtualSegmentLayoutsBuilder {
-    let mut layouts = VirtualSegmentLayoutsBuilder::default();
-    for (idx, block) in block_editor.iter_mut() {
-        // A retained block may come from a different source segment.
-        if matches!(block.virtual_input, VirtualBlockInput::Retained { .. }) {
-            continue;
-        }
-        let Some(layout_index) = block
-            .block_meta
-            .virtual_block_meta
-            .as_ref()
-            .map(|meta| meta.layout_index)
-        else {
-            continue;
-        };
-        let refreshed = attached.contains(idx);
-        let layout = if refreshed {
-            planned_layout
-        } else {
-            origin_layouts.and_then(|origin| origin.layout(layout_index))
-        };
-        layouts.remap_block(&mut block.block_meta, layout);
-        // Remapping can reject an invalid sidecar. Retire the legacy one only after success.
-        if refreshed && block.block_meta.virtual_block_meta.is_some() {
-            Arc::make_mut(&mut block.block_meta).clear_legacy_virtual_metadata();
-        }
-    }
-    layouts
 }
 
 fn generate_segment_stats(
@@ -1425,8 +1388,10 @@ mod tests {
             top_n: old_top_n.clone(),
             virtual_input: VirtualBlockInput::Existing {
                 schema: old_vschema.clone(),
+                layouts: None,
             },
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
 
         // 1. A block without legacy metadata: preserves HLL & Top-N.
@@ -1436,11 +1401,13 @@ mod tests {
             top_n: None,
             virtual_input: VirtualBlockInput::None,
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
         vc_replacement.inherit_existing_on_refresh(
             MutationKind::Refresh,
             Some(&existing),
             &old_vschema,
+            &None,
         );
         assert_eq!(vc_replacement.hll, old_hll);
         assert_eq!(vc_replacement.top_n, old_top_n);
@@ -1456,17 +1423,22 @@ mod tests {
             top_n: None,
             virtual_input: VirtualBlockInput::None,
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
         idx_replacement.inherit_existing_on_refresh(
             MutationKind::Refresh,
             Some(&existing),
             &old_vschema,
+            &None,
         );
         assert_eq!(idx_replacement.hll, old_hll);
         assert_eq!(idx_replacement.top_n, old_top_n);
         assert!(matches!(
             idx_replacement.virtual_input,
-            VirtualBlockInput::Existing { schema: Some(_) }
+            VirtualBlockInput::Existing {
+                schema: Some(_),
+                layouts: None,
+            }
         ));
 
         // 3. Explicit new HLL / Top-N on Refresh overrides existing values.
@@ -1478,8 +1450,14 @@ mod tests {
             top_n: new_top_n.clone(),
             virtual_input: VirtualBlockInput::None,
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
-        explicit.inherit_existing_on_refresh(MutationKind::Refresh, Some(&existing), &old_vschema);
+        explicit.inherit_existing_on_refresh(
+            MutationKind::Refresh,
+            Some(&existing),
+            &old_vschema,
+            &None,
+        );
         assert_eq!(explicit.hll, new_hll);
         assert_eq!(explicit.top_n, new_top_n);
 
@@ -1490,11 +1468,13 @@ mod tests {
             top_n: None,
             virtual_input: VirtualBlockInput::None,
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
         update_replacement.inherit_existing_on_refresh(
             MutationKind::Update,
             Some(&existing),
             &old_vschema,
+            &None,
         );
         assert!(update_replacement.hll.is_none());
         assert!(update_replacement.top_n.is_none());
@@ -1510,11 +1490,20 @@ mod tests {
             top_n: None,
             virtual_input: VirtualBlockInput::None,
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
-        s1_idx_refresh.inherit_existing_on_refresh(MutationKind::Refresh, None, &old_vschema);
+        s1_idx_refresh.inherit_existing_on_refresh(
+            MutationKind::Refresh,
+            None,
+            &old_vschema,
+            &None,
+        );
         assert!(matches!(
             s1_idx_refresh.virtual_input,
-            VirtualBlockInput::Existing { schema: Some(_) }
+            VirtualBlockInput::Existing {
+                schema: Some(_),
+                layouts: None,
+            }
         ));
 
         // 6. Rewriting a VARIANT column invalidates the virtual metadata.
@@ -1547,9 +1536,11 @@ mod tests {
             top_n: None,
             virtual_input,
             merge_existing_hll: false,
+            retire_legacy_on_v2: false,
         };
         let mut ex = mk_blk(VirtualBlockInput::Existing {
             schema: old_vschema,
+            layouts: None,
         });
         ex.append_rewritten_column_group(cg, &schema).unwrap();
         assert!(matches!(ex.virtual_input, VirtualBlockInput::None));

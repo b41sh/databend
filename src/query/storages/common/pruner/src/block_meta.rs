@@ -109,21 +109,54 @@ impl BlockMetaIndex {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct VirtualBlockMetaIndex {
-    pub virtual_block_location: String,
-    /// Key is query column ID; value is the complete materialization plan.
-    pub fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
-    /// Query-local physical slots required by `fields`.
-    pub read_slots: Vec<LegacyVirtualReadSlot>,
     /// Source table column IDs that do not require fallback reads.
     pub ignored_source_column_ids: HashSet<ColumnId>,
     /// TopN-only statistics keyed by query column ID. Statistics are already
     /// converted to the query-visible logical type. Range pruning derives its
     /// virtual statistics independently from BlockMeta before this stage.
     pub virtual_column_stats: HashMap<ColumnId, ColumnStatistics>,
-    /// The leaves of the shredded Parquet Variant sidecar to read. When set,
-    /// `virtual_block_location`, `fields` and `read_slots` are unused.
+    /// Sidecar read plan for this block: either legacy (V1) or shredded (V2),
+    /// or `None` when only statistics are carried.
     #[serde(default)]
-    pub shredded: Option<Box<VirtualBlockReadPlan>>,
+    pub plan: Option<VirtualBlockSidecarPlan>,
+}
+
+impl VirtualBlockMetaIndex {
+    /// Total sidecar bytes planned to be read for this block.
+    pub fn sidecar_read_bytes(&self) -> u64 {
+        match &self.plan {
+            Some(VirtualBlockSidecarPlan::Legacy(legacy)) if !legacy.fields.is_empty() => {
+                legacy.read_slots.iter().map(|s| s.len).sum()
+            }
+            Some(VirtualBlockSidecarPlan::Shredded(plan)) => {
+                plan.leaves.iter().map(|leaf| leaf.end - leaf.start).sum()
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn has_sidecar_plan(&self) -> bool {
+        match &self.plan {
+            Some(VirtualBlockSidecarPlan::Legacy(legacy)) => !legacy.fields.is_empty(),
+            Some(VirtualBlockSidecarPlan::Shredded(_)) => true,
+            None => false,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum VirtualBlockSidecarPlan {
+    Legacy(Box<LegacyVirtualBlockReadPlan>),
+    Shredded(Box<VirtualBlockReadPlan>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LegacyVirtualBlockReadPlan {
+    pub location: String,
+    /// Key is query column ID; value is the complete materialization plan.
+    pub fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
+    /// Query-local physical slots required by `fields`.
+    pub read_slots: Vec<LegacyVirtualReadSlot>,
 }
 
 /// The part of a shredded Parquet Variant sidecar that a query reads.

@@ -24,9 +24,9 @@ use databend_storages_common_table_meta::meta::TableMetaTimestamps;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 use parking_lot::Mutex;
 
-use super::VirtualColumnBuilder;
 use super::VirtualColumnLayoutPlanner;
 use super::VirtualLayoutPolicy;
+use super::VirtualWritePlan;
 use super::WriteSettings;
 use crate::FuseTable;
 use crate::io::TableMetaLocationGenerator;
@@ -54,7 +54,7 @@ pub struct VirtualBlockBuilder {
     offsets: Vec<usize>,
     policy: VirtualLayoutPolicy,
     batches: Vec<DataBlock>,
-    layout: Arc<Mutex<Option<Arc<VirtualLayout>>>>,
+    plan: Arc<Mutex<Option<Arc<VirtualWritePlan>>>>,
 }
 
 impl VirtualBlockBuilder {
@@ -78,7 +78,7 @@ impl VirtualBlockBuilder {
             offsets,
             policy: table.virtual_layout_policy(),
             batches: Vec::new(),
-            layout: Arc::default(),
+            plan: Arc::default(),
         })
     }
 
@@ -88,17 +88,11 @@ impl VirtualBlockBuilder {
     /// data, so the layout fits it as well as it did. With no such layout, the
     /// first output block plans one.
     pub(crate) fn with_adaptive_layout(mut self, layout: Arc<VirtualLayout>) -> Self {
-        let fits = self.policy.allows(&layout)
-            && layout.validate().is_ok()
-            && layout.sources.iter().all(|source| {
-                self.schema
-                    .fields()
-                    .iter()
-                    .any(|field| field.column_id() == source.source_column_id)
-            });
-        if fits {
+        if self.policy.allows(&layout)
+            && let Ok(plan) = VirtualWritePlan::try_create(&self.schema, layout)
+        {
             // Not shared with the blocks of other tasks.
-            self.layout = Arc::new(Mutex::new(Some(layout)));
+            self.plan = Arc::new(Mutex::new(Some(Arc::new(plan))));
         }
         self
     }
@@ -120,9 +114,9 @@ impl VirtualBlockBuilder {
         generator: &TableMetaLocationGenerator,
         timestamps: Option<TableMetaTimestamps>,
     ) -> Result<Option<VirtualColumnState>> {
-        let planned = self.layout.lock().clone();
-        let layout = match planned {
-            Some(layout) => layout,
+        let planned = self.plan.lock().clone();
+        let plan = match planned {
+            Some(plan) => plan,
             None => {
                 // Planned without the lock: writers of other blocks may plan
                 // at the same time, and the first one to finish is kept.
@@ -134,13 +128,17 @@ impl VirtualBlockBuilder {
                 let Some(layout) = planner.build()? else {
                     return Ok(None);
                 };
-                self.layout
+                let write_plan = Arc::new(VirtualWritePlan::try_create(
+                    &self.schema,
+                    Arc::new(layout),
+                )?);
+                self.plan
                     .lock()
-                    .get_or_insert_with(|| Arc::new(layout))
+                    .get_or_insert_with(|| write_plan)
                     .clone()
             }
         };
-        let mut builder = VirtualColumnBuilder::try_create(self.schema, layout.clone())?;
+        let mut builder = plan.builder();
         for batch in self.batches {
             builder.add_block(&batch)?;
         }
@@ -149,7 +147,7 @@ impl VirtualBlockBuilder {
             data: state.data,
             draft_virtual_block_meta: DraftVirtualBlockMeta {
                 meta: Box::new(state.meta),
-                layout,
+                layout: plan.layout().clone(),
             },
         }))
     }

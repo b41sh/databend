@@ -400,6 +400,17 @@ impl VirtualLayout {
         }
     }
 
+    /// The children of each node, in the order of the layout.
+    pub fn children(&self) -> Vec<Vec<u32>> {
+        let mut children = vec![Vec::new(); self.nodes.len()];
+        for (id, node) in self.nodes.iter().enumerate() {
+            if let Some(parent) = node.parent {
+                children[parent as usize].push(id as u32);
+            }
+        }
+        children
+    }
+
     /// The fingerprint of every field of the layout but `schema_fingerprint`:
     /// the 128-bit SipHash-2-4, with zero keys, of the encoding below, with
     /// integers in little endian. Persisted in layouts and in block metadata

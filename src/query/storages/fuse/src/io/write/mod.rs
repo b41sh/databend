@@ -58,6 +58,8 @@ pub use spatial_index_writer::SpatialIndexBuilder;
 pub(crate) use spatial_index_writer::SpatialIndexState;
 pub(crate) use stream::StreamBlockBuilder;
 pub(crate) use stream::StreamBlockProperties;
+pub(crate) use variant_source::extract_variant_fields;
+pub(crate) use variant_source::is_virtual_column_source_field;
 pub use vector_index_writer::VectorIndexBuilder;
 pub use vector_index_writer::VectorIndexSearchOptions;
 pub use virtual_block_builder::VirtualBlockBuilder;

@@ -32,9 +32,7 @@ use databend_common_catalog::table_context::TableContext;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
 use databend_common_expression::ColumnId;
-use databend_common_expression::ComputedExpr;
 use databend_common_expression::DataBlock;
-use databend_common_expression::TableDataType;
 use databend_common_expression::TableSchema;
 use databend_common_expression::TableSchemaRef;
 use databend_storages_common_cache::CachePolicy;
@@ -70,16 +68,7 @@ const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
-    let mut fields = Vec::new();
-    let mut indices = Vec::new();
-    for (i, f) in table_schema.fields().iter().enumerate() {
-        if f.data_type().remove_nullable() == TableDataType::Variant
-            && !matches!(f.computed_expr(), Some(ComputedExpr::Virtual(_)))
-        {
-            fields.push(f.clone());
-            indices.push(i);
-        }
-    }
+    let (fields, indices) = crate::io::write::extract_variant_fields(table_schema);
     (
         Arc::new(TableSchema {
             fields,

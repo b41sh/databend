@@ -68,23 +68,21 @@ pub enum VirtualBlockInput {
     /// A newly written block whose sidecar layout has no segment-local index
     /// yet.
     Draft(DraftVirtualBlockMeta),
-    /// A compact/recluster survivor whose old layout index is local to its
-    /// source segment, with the metadata of that segment.
-    Retained {
-        schema: Option<Arc<LegacyVirtualSegmentSchema>>,
-        layouts: Option<Arc<VirtualSegmentLayouts>>,
-    },
-    /// A surviving block from an existing segment. Its persisted path indexes
-    /// and direct column ids must be interpreted through the original schema.
+    /// A surviving block from an existing segment. Its persisted legacy path
+    /// indexes and V2 layout index must be interpreted through its source
+    /// segment's metadata.
     Existing {
         /// `None` represents legacy or unavailable segment schema metadata.
         schema: Option<Arc<LegacyVirtualSegmentSchema>>,
+        /// Source segment's V2 layout table (if any), used to rebase
+        /// `block.virtual_block_meta` into the output segment's layout table.
+        layouts: Option<Arc<VirtualSegmentLayouts>>,
     },
 }
 
 impl VirtualBlockInput {
-    /// Attach a newly encoded sidecar or rebase a survivor before reducing
-    /// statistics. Existing blocks and explicit REFRESH use their source segment.
+    /// Attach a newly encoded sidecar or rebase an existing block's V2 layout
+    /// before reducing segment statistics.
     pub fn register_layout(
         &mut self,
         block: &mut Arc<BlockMeta>,
@@ -100,7 +98,7 @@ impl VirtualBlockInput {
                 // vacuum removes the sidecar that nothing refers to.
                 layouts.remap_block(block, Some(&layout));
             }
-            Self::Retained {
+            Self::Existing {
                 schema,
                 layouts: source_layouts,
             } => {
@@ -109,10 +107,14 @@ impl VirtualBlockInput {
                     .zip(block.virtual_block_meta.as_ref())
                     .and_then(|(source, meta)| source.layout_of(meta));
                 layouts.remap_block(block, layout);
-                // Its legacy metadata is still to be rewritten.
-                *self = Self::Existing { schema };
+                // Keep legacy schema for `build_legacy_virtual_segment_schema`;
+                // V2 layouts have already been rebased.
+                *self = Self::Existing {
+                    schema,
+                    layouts: None,
+                };
             }
-            input => *self = input,
+            Self::None => {}
         }
         Ok(())
     }
@@ -616,13 +618,14 @@ mod tests {
 
         let mut builder = VirtualSegmentLayoutsBuilder::default();
         for (block, layouts) in &mut blocks {
-            let mut input = VirtualBlockInput::Retained {
+            let mut input = VirtualBlockInput::Existing {
                 schema: None,
                 layouts: layouts.take(),
             };
             input.register_layout(block, &mut builder).unwrap();
             assert!(matches!(input, VirtualBlockInput::Existing {
-                schema: None
+                schema: None,
+                layouts: None,
             }));
         }
 
