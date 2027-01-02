@@ -44,6 +44,7 @@ pub use inverted_index_writer::InvertedIndexBuilder;
 pub use inverted_index_writer::InvertedIndexWriter;
 pub(crate) use inverted_index_writer::create_index_schema;
 pub(crate) use inverted_index_writer::create_inverted_index_builders;
+pub(crate) use inverted_index_writer::create_text_analyzer;
 pub(crate) use inverted_index_writer::create_tokenizer_manager;
 pub use legacy_virtual_column::JsonPathStatisticsBuilder;
 pub use legacy_virtual_column::LegacyVirtualColumnBuilder;

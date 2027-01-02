@@ -110,6 +110,7 @@ pub use write::build_column_hlls;
 pub(crate) use write::build_legacy_virtual_segment_schema;
 pub(crate) use write::create_index_schema;
 pub(crate) use write::create_inverted_index_builders;
+pub(crate) use write::create_text_analyzer;
 pub(crate) use write::create_tokenizer_manager;
 pub(crate) use write::extract_variant_fields;
 pub(crate) use write::is_virtual_column_source_field;
