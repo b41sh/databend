@@ -34,11 +34,13 @@ use databend_storages_common_index::LegacyVirtualColumnNode;
 use databend_storages_common_index::LegacyVirtualColumnSharedColumnMetaMap;
 use databend_storages_common_index::LegacyVirtualColumnSharedDataType;
 use databend_storages_common_index::cast_virtual_column_statistics;
+use databend_storages_common_pruner::LegacyVirtualBlockReadPlan;
 use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
 use databend_storages_common_pruner::LegacyVirtualReadSlot;
 use databend_storages_common_pruner::LegacyVirtualReadSlotId;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
+use databend_storages_common_pruner::VirtualBlockSidecarPlan;
 use databend_storages_common_table_meta::meta::BlockMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualColumnMeta;
@@ -320,12 +322,15 @@ impl VirtualColumnPruner {
 
         if !fields.is_empty() {
             let virtual_block_meta = VirtualBlockMetaIndex {
-                virtual_block_location: legacy_virtual_block_meta.virtual_location.0.clone(),
-                fields,
-                read_slots: slot_builder.into_slots(),
                 ignored_source_column_ids,
                 virtual_column_stats: HashMap::new(),
-                shredded: None,
+                plan: Some(VirtualBlockSidecarPlan::Legacy(Box::new(
+                    LegacyVirtualBlockReadPlan {
+                        location: legacy_virtual_block_meta.virtual_location.0.clone(),
+                        fields,
+                        read_slots: slot_builder.into_slots(),
+                    },
+                ))),
             };
             return Ok(Some(virtual_block_meta));
         }
@@ -402,16 +407,19 @@ impl VirtualColumnPruner {
         }
 
         Some(VirtualBlockMetaIndex {
-            virtual_block_location: legacy_virtual_block_meta.virtual_location.0.clone(),
-            fields,
-            read_slots: slot_builder.into_slots(),
             ignored_source_column_ids: self
                 .ignorable_source_column_ids
                 .difference(&fallback_source_column_ids)
                 .copied()
                 .collect(),
             virtual_column_stats,
-            shredded: None,
+            plan: Some(VirtualBlockSidecarPlan::Legacy(Box::new(
+                LegacyVirtualBlockReadPlan {
+                    location: legacy_virtual_block_meta.virtual_location.0.clone(),
+                    fields,
+                    read_slots: slot_builder.into_slots(),
+                },
+            ))),
         })
     }
 }

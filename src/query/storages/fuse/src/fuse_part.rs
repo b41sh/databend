@@ -44,6 +44,7 @@ use databend_storages_common_cache::size::scalar;
 use databend_storages_common_cache::size::vec;
 use databend_storages_common_pruner::BlockMetaIndex;
 use databend_storages_common_pruner::IndexMatches;
+use databend_storages_common_pruner::VirtualBlockSidecarPlan;
 use databend_storages_common_pruner::VirtualReadStep;
 use databend_storages_common_table_meta::meta::BlockDataFile;
 use databend_storages_common_table_meta::meta::BlockMeta;
@@ -198,19 +199,24 @@ fn block_meta_index(b: &BlockMetaIndex) -> usize {
         + option(&b.inverted_index_matches, index_matches)
         + option(&b.vector_index_matches, index_matches)
         + option(&b.virtual_block_meta, |v| {
-            v.virtual_block_location.capacity()
-                + btree_map(&v.fields, |_, _| 0)
-                + vec(&v.read_slots, none)
-                + hash_map(&v.virtual_column_stats, |_, s| column_statistics(s))
-                + option(&v.shredded, |p| {
-                    std::mem::size_of_val(&**p)
-                        + p.location.capacity()
-                        + vec(&p.nodes, |n| match &n.step {
-                            VirtualReadStep::Field(name) => name.capacity(),
-                            _ => 0,
-                        })
-                        + vec(&p.leaves, none)
-                        + btree_map(&p.fields, |_, _| 0)
+            hash_map(&v.virtual_column_stats, |_, s| column_statistics(s))
+                + option(&v.plan, |plan| match plan {
+                    VirtualBlockSidecarPlan::Legacy(legacy) => {
+                        std::mem::size_of_val(&**legacy)
+                            + legacy.location.capacity()
+                            + btree_map(&legacy.fields, |_, _| 0)
+                            + vec(&legacy.read_slots, none)
+                    }
+                    VirtualBlockSidecarPlan::Shredded(p) => {
+                        std::mem::size_of_val(&**p)
+                            + p.location.capacity()
+                            + vec(&p.nodes, |n| match &n.step {
+                                VirtualReadStep::Field(name) => name.capacity(),
+                                _ => 0,
+                            })
+                            + vec(&p.leaves, none)
+                            + btree_map(&p.fields, |_, _| 0)
+                    }
                 })
         })
 }

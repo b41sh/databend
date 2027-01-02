@@ -206,7 +206,9 @@ mod tests {
     use databend_common_io::prelude::bincode_serialize_into_buf;
     use databend_common_storages_fuse::FuseLazyPartInfo;
     use databend_storages_common_pruner::BlockMetaIndex;
+    use databend_storages_common_pruner::LegacyVirtualBlockReadPlan;
     use databend_storages_common_pruner::VirtualBlockMetaIndex;
+    use databend_storages_common_pruner::VirtualBlockSidecarPlan;
     use databend_storages_common_table_meta::meta::ColumnMeta;
     use databend_storages_common_table_meta::meta::ColumnStatistics;
     use databend_storages_common_table_meta::meta::Compression;
@@ -235,7 +237,12 @@ mod tests {
                 snapshot_location: Some("snapshot-1".to_string()),
                 range: Some(2..8),
                 virtual_block_meta: Some(VirtualBlockMetaIndex {
-                    virtual_block_location: format!("{location}.virtual"),
+                    plan: Some(VirtualBlockSidecarPlan::Legacy(Box::new(
+                        LegacyVirtualBlockReadPlan {
+                            location: format!("{location}.virtual"),
+                            ..Default::default()
+                        },
+                    ))),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -389,7 +396,12 @@ mod tests {
             snapshot_location: Some("snapshot-1".to_string()),
             range: Some(2..8),
             virtual_block_meta: Some(VirtualBlockMetaIndex {
-                virtual_block_location: "block-round-trip.virtual".to_string(),
+                plan: Some(VirtualBlockSidecarPlan::Legacy(Box::new(
+                    LegacyVirtualBlockReadPlan {
+                        location: "block-round-trip.virtual".to_string(),
+                        ..Default::default()
+                    },
+                ))),
                 ..Default::default()
             }),
             ..Default::default()

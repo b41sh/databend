@@ -137,9 +137,7 @@ pub fn build_legacy_virtual_segment_schema(
 
     if virtual_inputs.iter().all(|input| match input {
         VirtualBlockInput::None | VirtualBlockInput::Draft(_) => true,
-        VirtualBlockInput::Existing { schema } | VirtualBlockInput::Retained { schema, .. } => {
-            schema.is_none()
-        }
+        VirtualBlockInput::Existing { schema, .. } => schema.is_none(),
     }) {
         virtual_inputs.fill(VirtualBlockInput::None);
         return Ok(None);
@@ -152,8 +150,7 @@ pub fn build_legacy_virtual_segment_schema(
         .map(
             |input| match std::mem::replace(input, VirtualBlockInput::None) {
                 VirtualBlockInput::None | VirtualBlockInput::Draft(_) => None,
-                VirtualBlockInput::Existing { schema }
-                | VirtualBlockInput::Retained { schema, .. } => schema,
+                VirtualBlockInput::Existing { schema, .. } => schema,
             },
         )
         .collect::<Vec<_>>();
@@ -403,6 +400,7 @@ mod tests {
                 .into_iter()
                 .map(|schema| VirtualBlockInput::Existing {
                     schema: schema.map(Arc::new),
+                    layouts: None,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -463,6 +461,7 @@ mod tests {
                 .into_iter()
                 .map(|schema| VirtualBlockInput::Existing {
                     schema: schema.map(Arc::new),
+                    layouts: None,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -530,6 +529,7 @@ mod tests {
                 .into_iter()
                 .map(|schema| VirtualBlockInput::Existing {
                     schema: schema.map(Arc::new),
+                    layouts: None,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -590,6 +590,7 @@ mod tests {
                 .into_iter()
                 .map(|schema| VirtualBlockInput::Existing {
                     schema: schema.map(Arc::new),
+                    layouts: None,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -640,6 +641,7 @@ mod tests {
             .into_iter()
             .map(|schema| VirtualBlockInput::Existing {
                 schema: Some(Arc::new(schema)),
+                layouts: None,
             })
             .collect::<Vec<_>>();
 
@@ -704,9 +706,13 @@ mod tests {
         // 1. No path is left: statistics with stale ids are dropped.
         let mut blocks = vec![empty_paths.clone(), unknown_ids];
         let mut inputs = vec![
-            VirtualBlockInput::Existing { schema: None },
+            VirtualBlockInput::Existing {
+                schema: None,
+                layouts: None,
+            },
             VirtualBlockInput::Existing {
                 schema: Some(schema.clone()),
+                layouts: None,
             },
         ];
         assert!(
@@ -731,10 +737,15 @@ mod tests {
         let mut inputs = vec![
             VirtualBlockInput::Existing {
                 schema: Some(schema.clone()),
+                layouts: None,
             },
-            VirtualBlockInput::Existing { schema: None },
+            VirtualBlockInput::Existing {
+                schema: None,
+                layouts: None,
+            },
             VirtualBlockInput::Existing {
                 schema: Some(schema),
+                layouts: None,
             },
         ];
         let output = build_legacy_virtual_segment_schema(&mut blocks, &mut inputs)

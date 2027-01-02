@@ -33,18 +33,15 @@ use databend_common_expression::ColumnId;
 use databend_common_expression::TableDataType;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_pruner::VirtualBlockReadPlan;
+use databend_storages_common_pruner::VirtualBlockSidecarPlan;
 use databend_storages_common_pruner::VirtualProjection;
 use databend_storages_common_pruner::VirtualReadNode;
 use databend_storages_common_pruner::VirtualReadStep;
 use databend_storages_common_table_meta::meta::BlockMeta;
-use databend_storages_common_table_meta::meta::MetaEncoding;
-use databend_storages_common_table_meta::meta::Statistics;
 use databend_storages_common_table_meta::meta::VirtualBlockMeta;
 use databend_storages_common_table_meta::meta::VirtualLayout;
 use databend_storages_common_table_meta::meta::VirtualNodeShape;
 use databend_storages_common_table_meta::meta::VirtualPathStep;
-use databend_storages_common_table_meta::meta::VirtualSegmentLayouts;
-use databend_storages_common_table_meta::meta::format::encode;
 use jsonb::keypath::OwnedKeyPath;
 use log::warn;
 
@@ -235,108 +232,16 @@ pub(super) fn plan_virtual_block<'a>(
             .difference(&fallback_source_column_ids)
             .copied()
             .collect(),
-        shredded: Some(Box::new(VirtualBlockReadPlan {
-            location: meta.location.0.clone(),
-            compression: meta.compression,
-            nodes,
-            leaves,
-            fields,
-        })),
-        ..Default::default()
+        plan: Some(VirtualBlockSidecarPlan::Shredded(Box::new(
+            VirtualBlockReadPlan {
+                location: meta.location.0.clone(),
+                compression: meta.compression,
+                nodes,
+                leaves,
+                fields,
+            },
+        ))),
     })
-}
-
-// Temporary VC_DIAG: what a block stores for its shredded sidecar, and how
-// much of the encoded and in-memory block metadata that is.
-fn print_block_meta(block_meta: &BlockMeta, meta: &VirtualBlockMeta) {
-    let residual = meta.residual_key_hashes.as_ref();
-    let key_hashes = residual.map_or(0, |keys| keys.key_hash_count());
-    let any_key_nodes = residual.map(|keys| &keys.any_key_nodes);
-    // Heap of the decoded keys: the hash bytes and the nodes of any key.
-    let residual_heap_bytes = residual.map_or(0, |keys| {
-        keys.key_hashes.capacity() + keys.any_key_nodes.capacity() * std::mem::size_of::<u32>()
-    });
-    let leaves = &meta.leaves;
-    println!(
-        "[VC_DIAG] v2_block_meta block={} rows={} encoded(block_meta={} v2={} leaves={} typed_stats={} residual_keys={}) residual_keys(recorded={} key_hashes={key_hashes} any_key_nodes={any_key_nodes:?} decoded_heap={residual_heap_bytes}) layout_index={} location={} file_size={} compression={:?} row_count={} unshredded_rows={:?} authoritative_sources={:?} leaves(count={} first_offset={} offsets={:?} lens={:?} non_null_counts={:?}) typed_stats={:?}",
-        block_meta.location.0,
-        block_meta.row_count,
-        vc_diag_encoded_len(block_meta),
-        vc_diag_encoded_len(meta),
-        vc_diag_encoded_len(&meta.leaves),
-        vc_diag_encoded_len(&meta.leaves.typed_stats),
-        vc_diag_encoded_len(&meta.residual_key_hashes),
-        residual.is_some(),
-        meta.layout_index,
-        meta.location.0,
-        meta.file_size,
-        meta.compression,
-        meta.row_count,
-        meta.unshredded_rows,
-        meta.authoritative_sources,
-        leaves.len(),
-        leaves.first_offset,
-        leaves.offsets,
-        leaves.lens,
-        leaves.non_null_counts,
-        leaves.typed_stats,
-    );
-}
-
-// Temporary VC_DIAG: the shredded layouts that a segment stores in its summary.
-pub(super) fn print_segment_layouts(summary: &Statistics, layouts: &VirtualSegmentLayouts) {
-    use std::fmt::Write as _;
-
-    let mut lines = String::new();
-    for (index, layout) in layouts.layouts.iter().enumerate() {
-        let fingerprint: String = layout
-            .schema_fingerprint
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let _ = writeln!(
-            lines,
-            "  layout={index} encoded={} fingerprint={fingerprint} leaf_count={} names={} sources={:?} nodes={}",
-            vc_diag_encoded_len(layout),
-            layout.leaf_count,
-            layout.names.len(),
-            layout
-                .sources
-                .iter()
-                .map(|source| (source.source_column_id, source.root_node))
-                .collect::<Vec<_>>(),
-            layout.nodes.len(),
-        );
-        for (id, node) in layout.nodes.iter().enumerate() {
-            let step = match &node.step {
-                VirtualPathStep::Root => "<root>".to_string(),
-                VirtualPathStep::Field(name) => layout
-                    .names
-                    .get(*name as usize)
-                    .map_or_else(|| format!("<name {name}>"), |name| format!("{name:?}")),
-                VirtualPathStep::ListElement => "[*]".to_string(),
-            };
-            let _ = writeln!(
-                lines,
-                "    node={id} parent={:?} step={step} shape={:?} value_leaf={} typed_value_leaf={:?}",
-                node.parent, node.shape, node.value_leaf, node.typed_value_leaf,
-            );
-        }
-    }
-    println!(
-        "[VC_DIAG] v2_segment_layouts blocks={} rows={} encoded(summary={} layouts={}) layouts={}\n{lines}",
-        summary.block_count,
-        summary.row_count,
-        vc_diag_encoded_len(summary),
-        vc_diag_encoded_len(layouts),
-        layouts.layouts.len(),
-    );
-}
-
-/// Temporary VC_DIAG: bytes of `value` in MessagePack, as segments encode
-/// block metadata before compressing it.
-fn vc_diag_encoded_len<T: serde::Serialize>(value: &T) -> usize {
-    encode(&MetaEncoding::MessagePack, value).map_or(0, |bytes| bytes.len())
 }
 
 fn cast_maps_json_null_to_sql_null(target: &TableDataType) -> bool {

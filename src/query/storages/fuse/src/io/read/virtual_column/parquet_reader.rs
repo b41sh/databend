@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use databend_common_base::runtime::GlobalIORuntime;
@@ -47,6 +48,7 @@ use databend_storages_common_pruner::LegacyVirtualReadSlot;
 use databend_storages_common_pruner::LegacyVirtualReadSlotId;
 use databend_storages_common_pruner::VirtualBlockMetaIndex;
 use databend_storages_common_pruner::VirtualBlockReadPlan;
+use databend_storages_common_pruner::VirtualBlockSidecarPlan;
 use databend_storages_common_table_meta::meta::Compression;
 use log::warn;
 use parquet::arrow::arrow_reader::RowSelection;
@@ -136,44 +138,68 @@ impl VirtualParquetSchemaCache {
 pub struct VirtualBlockReadResult {
     pub virtual_block_location: String,
     pub num_rows: usize,
-    pub compression: Compression,
     pub data: BlockReadResult,
-    pub schema: TableSchemaRef,
-    pub fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
-    pub read_slots: Vec<LegacyVirtualReadSlot>,
     pub ignore_column_ids: Option<HashSet<ColumnId>>,
-    /// The plan of the leaves read from a shredded Parquet Variant sidecar.
-    /// When set, `data` holds those leaves and `schema`, `fields` and
-    /// `read_slots` are empty.
-    pub shredded: Option<Box<VirtualBlockReadPlan>>,
+    pub kind: VirtualBlockReadKind,
 }
 
-impl VirtualBlockReadResult {
-    pub fn create(
-        virtual_block_location: String,
-        num_rows: usize,
+pub enum VirtualBlockReadKind {
+    Legacy {
         compression: Compression,
-        data: BlockReadResult,
         schema: TableSchemaRef,
         fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
         read_slots: Vec<LegacyVirtualReadSlot>,
-        ignore_column_ids: Option<HashSet<ColumnId>>,
-    ) -> Self {
-        Self {
-            virtual_block_location,
-            num_rows,
-            compression,
-            data,
-            schema,
-            fields,
-            read_slots,
-            ignore_column_ids,
-            shredded: None,
-        }
-    }
+    },
+    Shredded(Box<VirtualBlockReadPlan>),
 }
 
 impl VirtualColumnReader {
+    /// Reads sidecar column-chunk ranges through the disk cache, records remote
+    /// scan bytes, and returns `(data, selected_bytes, missed_bytes)`.
+    pub(super) async fn read_sidecar_units(
+        &self,
+        read_settings: &ReadSettings,
+        location: &str,
+        ranges: &[(ColumnId, Range<u64>)],
+    ) -> Option<(BlockReadResult, u64, u64)> {
+        let units = DiskCachedStorage::new(self.dal.clone())
+            .read_units(
+                CacheKind::of::<column::Data>(),
+                location,
+                ranges,
+                self.policy.disk,
+                read_settings,
+            )
+            .await;
+        match units {
+            Ok(units) => {
+                let mut selected = 0;
+                let mut missed = 0;
+                for (id, range) in ranges {
+                    let bytes = range.end - range.start;
+                    selected += bytes;
+                    if !units.cached.contains_key(id) {
+                        missed += bytes;
+                        Profile::record_usize_profile(
+                            ProfileStatisticsName::ScanBytesFromRemote,
+                            bytes as usize,
+                        );
+                    }
+                }
+                Some((BlockReadResult::from(units), selected, missed))
+            }
+            Err(error) => {
+                warn!(
+                    "failed to read virtual sidecar, fallback to source columns: stage=merge_io, location={}, range_count={}, error={}",
+                    location,
+                    ranges.len(),
+                    error
+                );
+                None
+            }
+        }
+    }
+
     /// Returns the source columns that will be skipped from the base Parquet block if the
     /// virtual sidecar read succeeds, allowing base and sidecar reads to run concurrently.
     pub fn planned_ignore_column_ids(
@@ -181,21 +207,24 @@ impl VirtualColumnReader {
         virtual_block_meta: Option<&VirtualBlockMetaIndex>,
     ) -> Option<HashSet<ColumnId>> {
         let meta = virtual_block_meta?;
-        // Every path of a shredded source is answered by its sidecar.
-        if meta.shredded.is_some() {
-            return (!meta.ignored_source_column_ids.is_empty())
-                .then(|| meta.ignored_source_column_ids.clone());
-        }
-        if meta.fields.is_empty()
-            || meta.ignored_source_column_ids.is_empty()
-            || !meta
-                .fields
-                .values()
-                .all(|plan| validate_read_plan(plan, &meta.read_slots))
-        {
+        if meta.ignored_source_column_ids.is_empty() {
             return None;
         }
-        Some(meta.ignored_source_column_ids.clone())
+        match meta.plan.as_ref()? {
+            // Every path of a shredded source is answered by its sidecar.
+            VirtualBlockSidecarPlan::Shredded(_) => Some(meta.ignored_source_column_ids.clone()),
+            VirtualBlockSidecarPlan::Legacy(legacy) => {
+                if legacy.fields.is_empty()
+                    || !legacy
+                        .fields
+                        .values()
+                        .all(|plan| validate_read_plan(plan, &legacy.read_slots))
+                {
+                    return None;
+                }
+                Some(meta.ignored_source_column_ids.clone())
+            }
+        }
     }
 
     pub async fn read_parquet_data_by_merge_io(
@@ -205,115 +234,85 @@ impl VirtualColumnReader {
         num_rows: usize,
     ) -> Option<VirtualBlockReadResult> {
         let virtual_block_meta = (*virtual_block_meta)?;
-        if let Some(plan) = &virtual_block_meta.shredded {
-            let data = self.read_shredded_by_merge_io(read_settings, plan).await?;
-            return Some(VirtualBlockReadResult {
-                virtual_block_location: plan.location.clone(),
-                num_rows,
-                compression: plan.compression,
-                data,
-                schema: Arc::new(TableSchema::empty()),
-                fields: BTreeMap::new(),
-                read_slots: Vec::new(),
-                ignore_column_ids: (!virtual_block_meta.ignored_source_column_ids.is_empty())
-                    .then(|| virtual_block_meta.ignored_source_column_ids.clone()),
-                shredded: Some(plan.clone()),
-            });
-        }
-        if virtual_block_meta.fields.is_empty() {
-            return None;
-        }
-
-        let virtual_loc = &virtual_block_meta.virtual_block_location;
-        if !virtual_block_meta
-            .fields
-            .values()
-            .all(|plan| validate_read_plan(plan, &virtual_block_meta.read_slots))
-        {
-            warn!(
-                "failed to prepare virtual sidecar read, fallback to source columns: stage=validate_plan, location={}, query_column_ids={:?}, slot_count={}",
-                virtual_loc,
-                virtual_block_meta.fields.keys().collect::<Vec<_>>(),
-                virtual_block_meta.read_slots.len()
-            );
-            return None;
-        }
-
-        let mut schema = TableSchema::empty();
-        let mut ranges = Vec::with_capacity(virtual_block_meta.read_slots.len());
-        let mut shared_slots = HashMap::new();
-        for plan in virtual_block_meta.fields.values() {
-            collect_shared_slots(plan, &mut shared_slots);
-        }
-        let shared_value_slots: HashSet<_> = shared_slots.values().copied().collect();
-
-        for (slot_index, slot) in virtual_block_meta.read_slots.iter().enumerate() {
-            let slot_id = LegacyVirtualReadSlotId(slot_index as u32);
-            ranges.push((slot_id.0, slot.offset..(slot.offset + slot.len)));
-            if shared_value_slots.contains(&slot_id) {
-                continue;
-            }
-            let data_type = if let Some(value_slot_id) = shared_slots.get(&slot_id) {
-                let value_slot = virtual_block_meta
-                    .read_slots
-                    .get(value_slot_id.as_usize())?;
-                TableDataType::Map(Box::new(TableDataType::Tuple {
-                    fields_name: vec!["key".to_string(), "value".to_string()],
-                    fields_type: vec![
-                        TableDataType::Number(NumberDataType::UInt32),
-                        infer_schema_type(&value_slot.data_type.remove_nullable()).ok()?,
-                    ],
-                }))
-            } else {
-                infer_schema_type(&slot.data_type).ok()?
-            };
-            schema.add_internal_field(&slot_id.0.to_string(), data_type, slot_id.0);
-        }
-
-        let units = DiskCachedStorage::new(self.dal.clone())
-            .read_units(
-                CacheKind::of::<column::Data>(),
-                virtual_loc,
-                &ranges,
-                self.policy.disk,
-                read_settings,
-            )
-            .await;
-        let block_read_res = match units {
-            Ok(units) => {
-                for (id, range) in &ranges {
-                    if !units.cached.contains_key(id) {
-                        Profile::record_usize_profile(
-                            ProfileStatisticsName::ScanBytesFromRemote,
-                            (range.end - range.start) as usize,
-                        );
-                    }
-                }
-                BlockReadResult::from(units)
-            }
-            Err(error) => {
-                warn!(
-                    "failed to read virtual sidecar, fallback to source columns: stage=merge_io, location={}, range_count={}, error={}",
-                    virtual_loc,
-                    ranges.len(),
-                    error
-                );
-                return None;
-            }
-        };
         let ignore_column_ids = (!virtual_block_meta.ignored_source_column_ids.is_empty())
             .then(|| virtual_block_meta.ignored_source_column_ids.clone());
+        match virtual_block_meta.plan.as_ref()? {
+            VirtualBlockSidecarPlan::Shredded(plan) => {
+                let data = self.read_shredded_by_merge_io(read_settings, plan).await?;
+                Some(VirtualBlockReadResult {
+                    virtual_block_location: plan.location.clone(),
+                    num_rows,
+                    data,
+                    ignore_column_ids,
+                    kind: VirtualBlockReadKind::Shredded(plan.clone()),
+                })
+            }
+            VirtualBlockSidecarPlan::Legacy(legacy) => {
+                if legacy.fields.is_empty() {
+                    return None;
+                }
+                let virtual_loc = &legacy.location;
+                if !legacy
+                    .fields
+                    .values()
+                    .all(|plan| validate_read_plan(plan, &legacy.read_slots))
+                {
+                    warn!(
+                        "failed to prepare virtual sidecar read, fallback to source columns: stage=validate_plan, location={}, query_column_ids={:?}, slot_count={}",
+                        virtual_loc,
+                        legacy.fields.keys().collect::<Vec<_>>(),
+                        legacy.read_slots.len()
+                    );
+                    return None;
+                }
 
-        Some(VirtualBlockReadResult::create(
-            virtual_loc.clone(),
-            num_rows,
-            self.compression.into(),
-            block_read_res,
-            Arc::new(schema),
-            virtual_block_meta.fields.clone(),
-            virtual_block_meta.read_slots.clone(),
-            ignore_column_ids,
-        ))
+                let mut schema = TableSchema::empty();
+                let mut ranges = Vec::with_capacity(legacy.read_slots.len());
+                let mut shared_slots = HashMap::new();
+                for plan in legacy.fields.values() {
+                    collect_shared_slots(plan, &mut shared_slots);
+                }
+                let shared_value_slots: HashSet<_> = shared_slots.values().copied().collect();
+
+                for (slot_index, slot) in legacy.read_slots.iter().enumerate() {
+                    let slot_id = LegacyVirtualReadSlotId(slot_index as u32);
+                    ranges.push((slot_id.0, slot.offset..(slot.offset + slot.len)));
+                    if shared_value_slots.contains(&slot_id) {
+                        continue;
+                    }
+                    let data_type = if let Some(value_slot_id) = shared_slots.get(&slot_id) {
+                        let value_slot = legacy.read_slots.get(value_slot_id.as_usize())?;
+                        TableDataType::Map(Box::new(TableDataType::Tuple {
+                            fields_name: vec!["key".to_string(), "value".to_string()],
+                            fields_type: vec![
+                                TableDataType::Number(NumberDataType::UInt32),
+                                infer_schema_type(&value_slot.data_type.remove_nullable()).ok()?,
+                            ],
+                        }))
+                    } else {
+                        infer_schema_type(&slot.data_type).ok()?
+                    };
+                    schema.add_internal_field(&slot_id.0.to_string(), data_type, slot_id.0);
+                }
+
+                let (block_read_res, _, _) = self
+                    .read_sidecar_units(read_settings, virtual_loc, &ranges)
+                    .await?;
+
+                Some(VirtualBlockReadResult {
+                    virtual_block_location: virtual_loc.clone(),
+                    num_rows,
+                    data: block_read_res,
+                    ignore_column_ids,
+                    kind: VirtualBlockReadKind::Legacy {
+                        compression: self.compression.into(),
+                        schema: Arc::new(schema),
+                        fields: legacy.fields.clone(),
+                        read_slots: legacy.read_slots.clone(),
+                    },
+                })
+            }
+        }
     }
 
     pub fn deserialize_virtual_columns(
@@ -355,93 +354,118 @@ impl VirtualColumnReader {
             return Ok(data_block);
         }
 
-        // Shredded sidecar leaves are decoded with the schema of their nodes.
-        let decoded_shredded = match virtual_data
-            .as_ref()
-            .and_then(|d| Some((d, d.shredded.as_deref()?)))
-        {
-            Some((virtual_data, plan)) => {
+        enum DecodedVirtualSidecar {
+            None,
+            Shredded {
+                decoded: super::shredded_reader::DecodedSidecar,
+                fields: BTreeMap<ColumnId, Option<u32>>,
+            },
+            Legacy {
+                schema: TableSchemaRef,
+                fields: BTreeMap<ColumnId, LegacyVirtualFieldReadPlan>,
+                read_slots: Vec<LegacyVirtualReadSlot>,
+                record_batch: Option<arrow_array::RecordBatch>,
+            },
+        }
+
+        let decoded_sidecar = match virtual_data {
+            None => DecodedVirtualSidecar::None,
+            Some(VirtualBlockReadResult {
+                virtual_block_location,
+                num_rows,
+                data,
+                kind: VirtualBlockReadKind::Shredded(plan),
+                ..
+            }) => {
                 let decoded = decode_sidecar(
-                    plan,
-                    &virtual_data.data,
-                    virtual_data.num_rows,
-                    row_selection.clone(),
+                    &plan,
+                    &data,
+                    num_rows,
+                    row_selection,
                     schema_cache.as_deref_mut(),
                 )?;
                 if decoded.num_rows() != data_block.num_rows() {
                     return Err(ErrorCode::Internal(format!(
                         "shredded virtual sidecar {} decoded {} rows, but the block has {}",
-                        virtual_data.virtual_block_location,
+                        virtual_block_location,
                         decoded.num_rows(),
                         data_block.num_rows()
                     )));
                 }
-                Some((decoded, plan.fields.clone()))
-            }
-            None => None,
-        };
-        let orig_schema = virtual_data
-            .as_ref()
-            .map(|d| d.schema.clone())
-            .unwrap_or_default();
-        let virtual_fields = virtual_data
-            .as_ref()
-            .map(|d| d.fields.clone())
-            .unwrap_or_default();
-        let virtual_read_slots = virtual_data
-            .as_ref()
-            .map(|d| d.read_slots.clone())
-            .unwrap_or_default();
-        let record_batch = virtual_data
-            .filter(|d| !d.schema.fields().is_empty())
-            .map(|virtual_data| {
-                let columns_chunks = virtual_data.data.columns_chunks()?;
-                let hint_slots: Vec<ColumnId> = if self.dictionary_ndv_ratio.is_some() {
-                    self.virtual_column_info
-                        .virtual_column_fields
-                        .iter()
-                        .filter(|f| f.data_type.remove_nullable() == TableDataType::String)
-                        .filter_map(|f| match virtual_fields.get(&f.query_column_id)? {
-                            LegacyVirtualFieldReadPlan::Direct { slot } => Some(slot.0),
-                            _ => None,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if let Some(cache) = schema_cache
-                    && let Some((read_schema, field_levels)) = cache.get_or_try_init(
-                        &virtual_data.schema,
-                        &hint_slots,
-                        self.dictionary_ndv_ratio,
-                    )?
-                {
-                    column_chunks_to_record_batch_with_codecs(
-                        &virtual_data.schema,
-                        read_schema,
-                        Some(field_levels),
-                        virtual_data.num_rows,
-                        &columns_chunks,
-                        virtual_data.compression,
-                        |_| virtual_data.compression,
-                        row_selection,
-                    )
-                } else {
-                    let hint = self.dictionary_ndv_ratio.and_then(|ratio| {
-                        dictionary_hint_fields(&virtual_data.schema, hint_slots.iter().copied())
-                            .map(|fields| (fields, ratio))
-                    });
-                    column_chunks_to_record_batch(
-                        &virtual_data.schema,
-                        virtual_data.num_rows,
-                        &columns_chunks,
-                        &virtual_data.compression,
-                        row_selection,
-                        hint,
-                    )
+                DecodedVirtualSidecar::Shredded {
+                    decoded,
+                    fields: plan.fields,
                 }
-            })
-            .transpose()?;
+            }
+            Some(VirtualBlockReadResult {
+                num_rows,
+                data,
+                kind:
+                    VirtualBlockReadKind::Legacy {
+                        compression,
+                        schema,
+                        fields,
+                        read_slots,
+                    },
+                ..
+            }) => {
+                let record_batch = if !schema.fields().is_empty() {
+                    let columns_chunks = data.columns_chunks()?;
+                    let hint_slots: Vec<ColumnId> = if self.dictionary_ndv_ratio.is_some() {
+                        self.virtual_column_info
+                            .virtual_column_fields
+                            .iter()
+                            .filter(|f| f.data_type.remove_nullable() == TableDataType::String)
+                            .filter_map(|f| match fields.get(&f.query_column_id)? {
+                                LegacyVirtualFieldReadPlan::Direct { slot } => Some(slot.0),
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let batch = if let Some(cache) = schema_cache
+                        && let Some((read_schema, field_levels)) = cache.get_or_try_init(
+                            &schema,
+                            &hint_slots,
+                            self.dictionary_ndv_ratio,
+                        )? {
+                        column_chunks_to_record_batch_with_codecs(
+                            &schema,
+                            read_schema,
+                            Some(field_levels),
+                            num_rows,
+                            &columns_chunks,
+                            compression,
+                            |_| compression,
+                            row_selection,
+                        )?
+                    } else {
+                        let hint = self.dictionary_ndv_ratio.and_then(|ratio| {
+                            dictionary_hint_fields(&schema, hint_slots.iter().copied())
+                                .map(|fields| (fields, ratio))
+                        });
+                        column_chunks_to_record_batch(
+                            &schema,
+                            num_rows,
+                            &columns_chunks,
+                            &compression,
+                            row_selection,
+                            hint,
+                        )?
+                    };
+                    Some(batch)
+                } else {
+                    None
+                };
+                DecodedVirtualSidecar::Legacy {
+                    schema,
+                    fields,
+                    read_slots,
+                    record_batch,
+                }
+            }
+        };
 
         let func_ctx = self.ctx.get_function_context()?;
         let num_rows = data_block.num_rows();
@@ -449,7 +473,7 @@ impl VirtualColumnReader {
             let target_type: DataType = field.data_type.as_ref().into();
             // A shredded sidecar answers the paths of its sources whole; a
             // `null_only` field gets the full value, which has the same nulls.
-            if let Some((decoded, fields)) = &decoded_shredded
+            if let DecodedVirtualSidecar::Shredded { decoded, fields } = &decoded_sidecar
                 && let Some(root) = fields.get(&field.query_column_id)
             {
                 let (value, data_type) = match root {
@@ -471,15 +495,58 @@ impl VirtualColumnReader {
                 data_block.add_value(value, data_type);
                 continue;
             }
-            if let Some(plan) = virtual_fields.get(&field.query_column_id)
-                && field.null_only
-                && target_type.remove_nullable() == DataType::Variant
+            if let DecodedVirtualSidecar::Legacy {
+                schema: orig_schema,
+                fields: virtual_fields,
+                read_slots: virtual_read_slots,
+                record_batch,
+            } = &decoded_sidecar
+                && let Some(plan) = virtual_fields.get(&field.query_column_id)
             {
-                let (value, data_type) = eval_null_only_variant_plan(
-                    plan,
-                    record_batch.as_ref(),
-                    &orig_schema,
-                    &virtual_read_slots,
+                if field.null_only && target_type.remove_nullable() == DataType::Variant {
+                    let (value, data_type) = eval_null_only_variant_plan(
+                        plan,
+                        record_batch.as_ref(),
+                        orig_schema,
+                        virtual_read_slots,
+                        &func_ctx,
+                        num_rows,
+                    )?;
+                    data_block.add_value(value, data_type);
+                    continue;
+                }
+
+                let (value, data_type) = match plan {
+                    LegacyVirtualFieldReadPlan::Missing => {
+                        (Value::Scalar(Scalar::Null), target_type.wrap_nullable())
+                    }
+                    _ => {
+                        let batch = record_batch.as_ref().ok_or_else(|| {
+                            ErrorCode::Internal(
+                                "virtual sidecar record batch is missing for a read plan",
+                            )
+                        })?;
+                        if let LegacyVirtualFieldReadPlan::Direct { slot } = plan
+                            && target_type.remove_nullable().is_string()
+                        {
+                            read_direct_slot(*slot, batch, orig_schema, self.dictionary_ndv_ratio)?
+                        } else {
+                            eval_read_plan(
+                                plan,
+                                batch,
+                                orig_schema,
+                                virtual_read_slots,
+                                &func_ctx,
+                                num_rows,
+                            )?
+                        }
+                    }
+                };
+                let (value, data_type) = cast_to_target_type(
+                    value,
+                    data_type,
+                    &target_type,
+                    field.is_try,
                     &func_ctx,
                     num_rows,
                 )?;
@@ -487,45 +554,16 @@ impl VirtualColumnReader {
                 continue;
             }
 
-            let (value, data_type) = match virtual_fields.get(&field.query_column_id) {
-                Some(LegacyVirtualFieldReadPlan::Missing) => {
-                    (Value::Scalar(Scalar::Null), target_type.wrap_nullable())
-                }
-                Some(plan) => {
-                    let batch = record_batch.as_ref().ok_or_else(|| {
-                        ErrorCode::Internal(
-                            "virtual sidecar record batch is missing for a read plan",
-                        )
-                    })?;
-                    if let LegacyVirtualFieldReadPlan::Direct { slot } = plan
-                        && target_type.remove_nullable().is_string()
-                    {
-                        read_direct_slot(*slot, batch, &orig_schema, self.dictionary_ndv_ratio)?
-                    } else {
-                        eval_read_plan(
-                            plan,
-                            batch,
-                            &orig_schema,
-                            &virtual_read_slots,
-                            &func_ctx,
-                            num_rows,
-                        )?
-                    }
-                }
-                None => {
-                    let source =
-                        data_block.get_by_offset(source_schema.index_of(&field.source_name)?);
-                    let path_arg = (
-                        Value::Scalar(Scalar::String(format_runtime_keypaths(&field.key_paths))),
-                        DataType::String,
-                    );
-                    local_fn!("get_by_keypath").eval(
-                        [(source.value(), source.data_type()), path_arg],
-                        &func_ctx,
-                        num_rows,
-                    )?
-                }
-            };
+            let source = data_block.get_by_offset(source_schema.index_of(&field.source_name)?);
+            let path_arg = (
+                Value::Scalar(Scalar::String(format_runtime_keypaths(&field.key_paths))),
+                DataType::String,
+            );
+            let (value, data_type) = local_fn!("get_by_keypath").eval(
+                [(source.value(), source.data_type()), path_arg],
+                &func_ctx,
+                num_rows,
+            )?;
             let (value, data_type) = cast_to_target_type(
                 value,
                 data_type,

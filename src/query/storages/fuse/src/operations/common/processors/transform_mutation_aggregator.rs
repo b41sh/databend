@@ -863,11 +863,8 @@ impl TableMutationAggregator {
                         .legacy_virtual_segment_schema
                         .clone()
                         .map(Arc::new);
-                    let old_virtual_layouts = segment_info
-                        .summary
-                        .virtual_layouts
-                        .clone()
-                        .map(Arc::new);
+                    let old_virtual_layouts =
+                        segment_info.summary.virtual_layouts.clone().map(Arc::new);
                     let stats = match segment_info.summary.additional_stats_loc() {
                         Some(loc) => {
                             let stats = read_segment_stats(

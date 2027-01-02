@@ -132,10 +132,7 @@ impl VirtualBlockBuilder {
                     &self.schema,
                     Arc::new(layout),
                 )?);
-                self.plan
-                    .lock()
-                    .get_or_insert_with(|| write_plan)
-                    .clone()
+                self.plan.lock().get_or_insert_with(|| write_plan).clone()
             }
         };
         let mut builder = plan.builder();

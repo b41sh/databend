@@ -55,8 +55,6 @@ use arrow_schema::DataType as ArrowDataType;
 use arrow_schema::Field;
 use arrow_schema::Fields;
 use arrow_schema::Schema;
-use databend_common_base::runtime::profile::Profile;
-use databend_common_base::runtime::profile::ProfileStatisticsName;
 use databend_common_column::bitmap::Bitmap;
 use databend_common_exception::ErrorCode;
 use databend_common_exception::Result;
@@ -67,9 +65,6 @@ use databend_common_expression::types::MutableBitmap;
 use databend_common_expression::types::binary::BinaryColumnBuilder;
 use databend_common_metrics::storage::metrics_virtual_column_v2_decode;
 use databend_common_metrics::storage::metrics_virtual_column_v2_read;
-use databend_storages_common_cache::CacheKind;
-use databend_storages_common_cache::DiskCachedStorage;
-use databend_storages_common_cache::kinds::column;
 use databend_storages_common_io::ReadSettings;
 use databend_storages_common_pruner::VirtualBlockReadPlan;
 use databend_storages_common_pruner::VirtualReadNode;
@@ -79,7 +74,6 @@ use databend_storages_common_table_meta::meta::VirtualTypedKind;
 use jsonb::RawJsonb;
 use jsonb::keypath::KeyPath;
 use jsonb::keypath::OwnedKeyPaths;
-use log::warn;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::FieldLevels;
 use parquet::arrow::ProjectionMask;
@@ -115,44 +109,12 @@ impl VirtualColumnReader {
             .collect();
         // Leaf column chunks are units of the disk cache, as legacy sidecar slots are.
         let started = Instant::now();
-        let units = DiskCachedStorage::new(self.dal.clone())
-            .read_units(
-                CacheKind::of::<column::Data>(),
-                &plan.location,
-                &ranges,
-                self.policy.disk,
-                read_settings,
-            )
-            .await;
-        match units {
-            Ok(units) => {
-                let read_us = started.elapsed().as_micros() as u64;
-                let mut selected = 0;
-                let mut missed = 0;
-                for (id, range) in &ranges {
-                    let bytes = range.end - range.start;
-                    selected += bytes;
-                    if !units.cached.contains_key(id) {
-                        missed += bytes;
-                        Profile::record_usize_profile(
-                            ProfileStatisticsName::ScanBytesFromRemote,
-                            bytes as usize,
-                        );
-                    }
-                }
-                metrics_virtual_column_v2_read(selected, missed, read_us);
-                Some(BlockReadResult::from(units))
-            }
-            Err(error) => {
-                warn!(
-                    "failed to read shredded virtual sidecar, fallback to source columns: location={}, leaf_count={}, error={}",
-                    plan.location,
-                    ranges.len(),
-                    error
-                );
-                None
-            }
-        }
+        let (data, selected, missed) = self
+            .read_sidecar_units(read_settings, &plan.location, &ranges)
+            .await?;
+        let read_us = started.elapsed().as_micros() as u64;
+        metrics_virtual_column_v2_read(selected, missed, read_us);
+        Some(data)
     }
 }
 

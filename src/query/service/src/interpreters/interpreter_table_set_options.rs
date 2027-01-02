@@ -437,6 +437,7 @@ async fn set_segment_format(
                             block.as_ref().clone(),
                             VirtualBlockInput::Existing {
                                 schema: virtual_schema.clone(),
+                                layouts: None,
                             },
                         )?;
                     }

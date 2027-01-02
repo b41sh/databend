@@ -44,6 +44,7 @@ use databend_storages_common_pruner::LegacyVirtualFieldReadPlan;
 use databend_storages_common_pruner::LegacyVirtualReadSlot;
 use databend_storages_common_pruner::ProjectedVirtualPath;
 use databend_storages_common_pruner::ProjectedVirtualSegmentSchema;
+use databend_storages_common_pruner::VirtualBlockSidecarPlan;
 use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;
 use databend_storages_common_table_meta::meta::LegacyVirtualSegmentColumnPath;
 use databend_storages_common_table_meta::meta::LegacyVirtualSegmentPath;
@@ -179,8 +180,12 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         .await?
         .expect("virtual block meta index");
 
+    let Some(VirtualBlockSidecarPlan::Legacy(legacy_plan)) = &virtual_block_meta_index.plan else {
+        panic!("expected legacy virtual sidecar plan");
+    };
+
     let mut plan_kinds = HashSet::new();
-    for plan in virtual_block_meta_index.fields.values() {
+    for plan in legacy_plan.fields.values() {
         collect_plan_kinds(plan, &mut plan_kinds);
     }
     assert!(plan_kinds.contains("Direct"));
@@ -191,12 +196,8 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
     assert!(plan_kinds.contains("Coalesce"));
 
     let mut shared_data_types = HashSet::new();
-    for plan in virtual_block_meta_index.fields.values() {
-        collect_shared_data_types(
-            plan,
-            &virtual_block_meta_index.read_slots,
-            &mut shared_data_types,
-        );
+    for plan in legacy_plan.fields.values() {
+        collect_shared_data_types(plan, &legacy_plan.read_slots, &mut shared_data_types);
     }
     for data_type in [
         LegacyVirtualColumnSharedDataType::Boolean,
@@ -217,7 +218,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
     let sparse_jsonb_arr0_column_id = column_ids[12];
     let root_array_k_column_id = column_ids[14];
 
-    let info_plan = virtual_block_meta_index
+    let info_plan = legacy_plan
         .fields
         .get(&info_column_id)
         .expect("user.info plan");
@@ -226,7 +227,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         LegacyVirtualFieldReadPlan::Object { .. }
     ));
 
-    let tags0_plan = virtual_block_meta_index
+    let tags0_plan = legacy_plan
         .fields
         .get(&tags0_column_id)
         .expect("tags[0] plan");
@@ -235,7 +236,7 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         LegacyVirtualFieldReadPlan::FromParent { suffix_path, .. } if suffix_path == "{0}"
     ));
 
-    let sparse_jsonb_arr0_plan = virtual_block_meta_index
+    let sparse_jsonb_arr0_plan = legacy_plan
         .fields
         .get(&sparse_jsonb_arr0_column_id)
         .expect("sparse_jsonb_arr[0] plan");
@@ -243,27 +244,23 @@ async fn test_virtual_column_pruner_reader() -> anyhow::Result<()> {
         sparse_jsonb_arr0_plan,
         LegacyVirtualFieldReadPlan::FromParent { parent, suffix_path }
             if suffix_path == "{0}"
-                && shared_plan_data_type(parent, &virtual_block_meta_index.read_slots)
+                && shared_plan_data_type(parent, &legacy_plan.read_slots)
                     == Some(LegacyVirtualColumnSharedDataType::Jsonb)
     ));
 
-    assert!(
-        !virtual_block_meta_index
-            .fields
-            .contains_key(&root_array_k_column_id)
-    );
+    assert!(!legacy_plan.fields.contains_key(&root_array_k_column_id));
     assert!(
         !virtual_block_meta_index
             .ignored_source_column_ids
             .contains(&source_column_id)
     );
 
-    let extra_plan = virtual_block_meta_index
+    let extra_plan = legacy_plan
         .fields
         .get(&extra_column_id)
         .expect("user.extra plan");
     assert_eq!(
-        shared_plan_data_type(extra_plan, &virtual_block_meta_index.read_slots),
+        shared_plan_data_type(extra_plan, &legacy_plan.read_slots),
         Some(LegacyVirtualColumnSharedDataType::String)
     );
 
@@ -463,10 +460,13 @@ async fn test_virtual_column_pruner_reads_block_meta_direct() -> anyhow::Result<
         )
         .await?
         .unwrap();
-    let LegacyVirtualFieldReadPlan::Direct { slot } = &index.fields[&query_column_id] else {
+    let Some(VirtualBlockSidecarPlan::Legacy(legacy_plan)) = &index.plan else {
+        panic!("expected legacy virtual sidecar plan");
+    };
+    let LegacyVirtualFieldReadPlan::Direct { slot } = &legacy_plan.fields[&query_column_id] else {
         panic!("expected direct block-meta read plan");
     };
-    let read_slot = &index.read_slots[slot.as_usize()];
+    let read_slot = &legacy_plan.read_slots[slot.as_usize()];
     assert_eq!(read_slot.offset, draft_meta.column_meta.offset);
     assert_eq!(read_slot.len, draft_meta.column_meta.len);
     assert_eq!(read_slot.num_values, draft_meta.column_meta.num_values);

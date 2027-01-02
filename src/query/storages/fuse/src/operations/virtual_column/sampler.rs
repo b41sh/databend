@@ -68,7 +68,7 @@ const MAX_PRESAMPLED_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 pub fn virtual_column_source_fields(table_schema: &TableSchemaRef) -> (TableSchemaRef, Vec<usize>) {
-    let (fields, indices) = crate::io::write::extract_variant_fields(table_schema);
+    let (fields, indices) = crate::io::extract_variant_fields(table_schema);
     (
         Arc::new(TableSchema {
             fields,
@@ -748,6 +748,7 @@ mod tests {
     use std::time::Instant;
 
     use databend_common_expression::ComputedExpr;
+    use databend_common_expression::TableDataType;
     use databend_common_expression::TableField;
     use databend_storages_common_table_meta::meta::Compression;
     use databend_storages_common_table_meta::meta::LegacyVirtualBlockMeta;

@@ -1430,16 +1430,7 @@ impl FuseTable {
 
         if let Some(virtual_block_meta) = virtual_block_meta {
             // Add bytes of virtual columns.
-            for slot in &virtual_block_meta.read_slots {
-                statistics.read_bytes += slot.len as usize;
-            }
-            for leaf in virtual_block_meta
-                .shredded
-                .iter()
-                .flat_map(|plan| &plan.leaves)
-            {
-                statistics.read_bytes += (leaf.end - leaf.start) as usize;
-            }
+            statistics.read_bytes += virtual_block_meta.sidecar_read_bytes() as usize;
 
             // Check whether source columns can be ignored. If not, add bytes of source columns.
             for source_column_id in &virtual_column.source_column_ids {
